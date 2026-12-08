@@ -27,7 +27,7 @@ under `template:`).
 |---|---|---|
 | `template.path` | **required** | directory with endpoint YAML + SQL, relative to `flapi.yaml`; scanned recursively |
 | `template.environment-whitelist` | `[]` (= no variables) | list of regexes for `{{env.NAME}}` in YAML **and** SQL templates. In YAML, an unlisted name stops startup. It must be in the main file, not in an include. |
-| `template.strict-endpoint-keys` | `false` | an endpoint-file key flAPI does not read (top level, or inside `mcp-tool`/`mcp-resource`/`mcp-prompt`) stops startup, `--validate-config` and reload, naming the file, the key and the known keys. Off: a load warning per key. |
+| `template.strict-endpoint-keys` | `false` | an endpoint-file key flAPI does not read (top level; `mcp-tool` and its `response`/`tracing`/`rate-limit`; `mcp-resource` and its `response`; `mcp-prompt`) stops startup, `--validate-config`, reload and the config service, naming the file, the key and the known keys. Off: a warning per key, also listed by `--validate-config`. |
 | `template.endpoint-extension-keys` | `[]` | top-level endpoint-file keys another tool reads; flAPI ignores them, never warns, and strict mode accepts them. A key flAPI reads itself (`auth`) is refused. |
 
 ```yaml

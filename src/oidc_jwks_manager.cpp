@@ -220,6 +220,31 @@ const std::string& AcceptedJwsAlgorithmsList() {
     return list;
 }
 
+const char* JwsAlgorithmName(JwsAlgorithm alg) {
+    return infoFor(alg).name;
+}
+
+bool IsCanonicalBase64Url(const std::string& text) {
+    static const std::string alphabet =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    if (text.empty() || text.size() % 4 == 1) {
+        return false;
+    }
+    for (char c : text) {
+        if (alphabet.find(c) == std::string::npos) {
+            return false;
+        }
+    }
+    const auto last = alphabet.find(text.back());
+    if (text.size() % 4 == 2) {
+        return (last & 0x0F) == 0;  // 1 byte in 2 chars: 4 unused bits
+    }
+    if (text.size() % 4 == 3) {
+        return (last & 0x03) == 0;  // 2 bytes in 3 chars: 2 unused bits
+    }
+    return true;
+}
+
 std::string JWKSKey::algorithmMismatch(JwsAlgorithm alg) const {
     const auto& info = infoFor(alg);
     if (kty != info.kty) {
@@ -298,50 +323,85 @@ bool OIDCJWKSManager::refreshJWKS(const std::string& jwks_url) {
     return true;
 }
 
-std::shared_ptr<const JWKSKey> OIDCJWKSManager::getKey(
+OIDCJWKSManager::KeyLookup OIDCJWKSManager::SelectKey(
+    const std::vector<std::shared_ptr<const JWKSKey>>& keys,
+    const std::string& kid, JwsAlgorithm alg) {
+
+    KeyLookup out;
+    std::vector<std::shared_ptr<const JWKSKey>> with_kid;
+    std::vector<std::shared_ptr<const JWKSKey>> fitting;
+    for (const auto& key : keys) {
+        if (key->kid == kid) {
+            with_kid.push_back(key);
+            if (key->algorithmMismatch(alg).empty()) {
+                fitting.push_back(key);
+            }
+        }
+    }
+    const std::string alg_name = JwsAlgorithmName(alg);
+    if (fitting.size() == 1) {
+        out.status = KeyLookup::Status::Found;
+        out.key = fitting.front();
+    } else if (fitting.size() > 1) {
+        out.status = KeyLookup::Status::Ambiguous;
+        out.problem = "JWKS has " + std::to_string(fitting.size()) + " keys with kid '" + kid +
+                      "' that fit " + alg_name + "; refusing the token rather than guessing";
+    } else if (with_kid.empty()) {
+        out.status = KeyLookup::Status::NotFound;
+        out.problem = "Key not found in JWKS: '" + kid + "' is not published by the issuer, or was "
+                      "skipped when the JWKS was loaded (a warning at load names the reason)";
+    } else {
+        out.status = KeyLookup::Status::Mismatch;
+        std::string described;
+        std::string reasons;
+        for (const auto& key : with_kid) {
+            described += (described.empty() ? "" : "; ") + key->describe();
+            reasons += (reasons.empty() ? "" : "; ") + key->algorithmMismatch(alg);
+        }
+        out.problem = "JWT alg '" + alg_name + "' does not match JWKS key '" + kid + "' (" +
+                      described + "): " + reasons;
+    }
+    return out;
+}
+
+OIDCJWKSManager::KeyLookup OIDCJWKSManager::getKey(
     const std::string& kid,
+    JwsAlgorithm alg,
     const std::string& jwks_url) {
 
+    KeyLookup lookup;
+    bool cached = false;
     {
         std::lock_guard<std::mutex> lock(cache_mutex_);
         auto it = jwks_cache_.find(jwks_url);
-        if (it != jwks_cache_.end()) {
-            // Check if cache is still valid
-            auto age = std::chrono::steady_clock::now() - it->second.refreshed_at;
-            if (age < std::chrono::hours(cache_ttl_hours_)) {
-                for (const auto& key : it->second.keys) {
-                    if (key->kid == kid) {
-                        CROW_LOG_DEBUG << "Found key in JWKS cache: " << kid;
-                        return key;
-                    }
-                }
-            }
+        if (it != jwks_cache_.end() &&
+            std::chrono::steady_clock::now() - it->second.refreshed_at < std::chrono::hours(cache_ttl_hours_)) {
+            lookup = SelectKey(it->second.keys, kid, alg);
+            cached = true;
         }
     }
+    // Found, or two fitting keys (a refetch would not make that less
+    // ambiguous): answer from the cache.
+    if (cached && (lookup.status == KeyLookup::Status::Found ||
+                   lookup.status == KeyLookup::Status::Ambiguous)) {
+        return lookup;
+    }
 
-    // Key not found in cache, try to refresh (for key rotation)
-    CROW_LOG_DEBUG << "Key not found in cache, attempting refresh: " << kid;
+    // No fitting key cached: refetch once (key rotation), then decide.
+    CROW_LOG_DEBUG << "No cached JWKS key fits kid '" << kid << "', refreshing";
     if (!refreshJWKS(jwks_url)) {
-        CROW_LOG_WARNING << "Failed to refresh JWKS, key not found: " << kid;
-        return nullptr;
+        KeyLookup failed;
+        failed.problem = "Key not found in JWKS: '" + kid + "'; the JWKS could not be fetched from " + jwks_url;
+        return failed;
     }
-
-    // Try again after refresh
-    {
-        std::lock_guard<std::mutex> lock(cache_mutex_);
-        auto it = jwks_cache_.find(jwks_url);
-        if (it != jwks_cache_.end()) {
-            for (const auto& key : it->second.keys) {
-                if (key->kid == kid) {
-                    CROW_LOG_DEBUG << "Found key after JWKS refresh: " << kid;
-                    return key;
-                }
-            }
-        }
+    std::lock_guard<std::mutex> lock(cache_mutex_);
+    auto it = jwks_cache_.find(jwks_url);
+    if (it == jwks_cache_.end()) {
+        KeyLookup failed;
+        failed.problem = "Key not found in JWKS: '" + kid + "'";
+        return failed;
     }
-
-    CROW_LOG_WARNING << "Key not found in JWKS even after refresh: " << kid;
-    return nullptr;
+    return SelectKey(it->second.keys, kid, alg);
 }
 
 bool OIDCJWKSManager::needsRefresh(const std::string& jwks_url) const {
@@ -390,7 +450,12 @@ std::optional<std::vector<std::shared_ptr<const JWKSKey>>> OIDCJWKSManager::fetc
         return std::nullopt;
     }
 
-    CROW_LOG_DEBUG << "Successfully fetched " << keys->size() << " keys from: " << jwks_url;
+    std::string inventory;
+    for (const auto& key : *keys) {
+        inventory += (inventory.empty() ? "" : ", ") + ("'" + key->kid + "' (" + key->describe() + ")");
+    }
+    CROW_LOG_INFO << "JWKS " << jwks_url << ": " << keys->size() << " signing key(s) loaded"
+                  << (inventory.empty() ? "" : ": " + inventory);
     return keys;
 }
 
@@ -424,7 +489,7 @@ std::optional<std::vector<std::shared_ptr<const JWKSKey>>> OIDCJWKSManager::Pars
             auto key = std::make_shared<JWKSKey>();
             key->kid = stringMember(jwk, "kid");
             if (key->kid.empty()) {
-                CROW_LOG_DEBUG << "Skipping JWK without 'kid' field";
+                CROW_LOG_WARNING << "JWKS: skipping a key without a 'kid'";
                 continue;
             }
             // A JWK without kty is invalid (RFC 7517 4.1); RSA was assumed
@@ -434,7 +499,8 @@ std::optional<std::vector<std::shared_ptr<const JWKSKey>>> OIDCJWKSManager::Pars
             key->alg = stringMember(jwk, "alg");
 
             if (key->use != "sig") {
-                CROW_LOG_DEBUG << "Skipping JWK '" << key->kid << "' with use '" << key->use << "'";
+                CROW_LOG_WARNING << "JWKS: skipping key '" << key->kid << "': use '" << key->use
+                                 << "' is not a signing key";
                 continue;
             }
 
@@ -449,19 +515,20 @@ std::optional<std::vector<std::shared_ptr<const JWKSKey>>> OIDCJWKSManager::Pars
                     }
                 }
                 if (!curve) {
-                    CROW_LOG_DEBUG << "Skipping EC JWK '" << key->kid << "' on unsupported curve '"
-                                   << key->crv << "' (supported: P-256, P-384)";
+                    CROW_LOG_WARNING << "JWKS: skipping EC key '" << key->kid << "': curve '"
+                                     << key->crv << "' is not supported (supported: P-256, P-384)";
                     continue;
                 }
                 key->evp_key = ecJwkToEVPKey(jwk, *curve);
             } else {
-                CROW_LOG_DEBUG << "Skipping JWK '" << key->kid << "' of unsupported type '"
-                               << key->kty << "'";
+                CROW_LOG_WARNING << "JWKS: skipping key '" << key->kid << "': key type '"
+                                 << key->kty << "' is not supported (supported: RSA, EC)";
                 continue;
             }
 
             if (!key->evp_key) {
-                CROW_LOG_WARNING << "Skipping JWK '" << key->kid << "': not a usable public key";
+                CROW_LOG_WARNING << "JWKS: skipping key '" << key->kid << "' (" << key->describe()
+                                 << "): not a valid public key";
                 continue;
             }
             keys.push_back(std::move(key));

@@ -69,28 +69,27 @@ std::optional<OIDCTokenClaims> OIDCAuthHandler::validateToken(const std::string&
         return std::nullopt;
     }
 
-    // Get provider metadata if not cached
-    if (!cached_metadata_) {
-        cached_metadata_ = getProviderMetadata();
-        if (!cached_metadata_) {
-            logError("Failed to get provider metadata");
-            return std::nullopt;
-        }
-    }
-
-    // The public key. getKey refetches the JWKS once when the kid is unknown
-    // (key rotation).
-    const auto key = jwks_manager_->getKey(kid, cached_metadata_->jwks_uri);
-    if (!key) {
-        logError("Key not found in JWKS: " + kid);
+    // One signature, one spelling: crow's decoder would also take padding,
+    // foreign characters and set unused bits (RFC 7515 2).
+    if (!IsCanonicalBase64Url(actual_token.substr(actual_token.rfind('.') + 1))) {
+        logError("JWT signature is not canonical base64url (unpadded, URL alphabet, RFC 7515)");
         return std::nullopt;
     }
 
-    if (const auto mismatch = key->algorithmMismatch(*accepted_alg); !mismatch.empty()) {
-        logError("JWT alg '" + alg + "' does not match JWKS key '" + kid + "' (" +
-                 key->describe() + "): " + mismatch);
+    const auto jwks_uri = cachedJwksUri();
+    if (!jwks_uri) {
+        logError("Failed to get provider metadata");
         return std::nullopt;
     }
+
+    // The key whose kid matches AND which fits the alg. getKey refetches the
+    // JWKS once when no cached key fits (key rotation).
+    const auto lookup = jwks_manager_->getKey(kid, *accepted_alg, *jwks_uri);
+    if (!lookup.key) {
+        logError(lookup.problem);
+        return std::nullopt;
+    }
+    const auto& key = lookup.key;
 
     // Verify JWT signature
     if (!verifySignature(actual_token, *accepted_alg, *key)) {
@@ -249,15 +248,22 @@ bool OIDCAuthHandler::validateAudience(const OIDCTokenClaims& claims) const {
     return false;
 }
 
-bool OIDCAuthHandler::refreshJWKS() {
+std::optional<std::string> OIDCAuthHandler::cachedJwksUri() {
+    // Requests run on several threads; the first ones race to fill this (#289).
+    // The discovery fetch runs under the lock, so it happens once.
+    std::lock_guard<std::mutex> lock(metadata_mutex_);
     if (!cached_metadata_) {
         cached_metadata_ = getProviderMetadata();
         if (!cached_metadata_) {
-            return false;
+            return std::nullopt;
         }
     }
+    return cached_metadata_->jwks_uri;
+}
 
-    return jwks_manager_->refreshJWKS(cached_metadata_->jwks_uri);
+bool OIDCAuthHandler::refreshJWKS() {
+    const auto jwks_uri = cachedJwksUri();
+    return jwks_uri && jwks_manager_->refreshJWKS(*jwks_uri);
 }
 
 std::string OIDCAuthHandler::extractTokenFromHeader(const std::string& auth_header) {

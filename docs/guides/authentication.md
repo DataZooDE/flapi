@@ -811,9 +811,12 @@ A token is accepted when:
 - its header has an `alg` of RS256, RS384, RS512, ES256 or ES384, and a `kid`
   found in the JWKS whose key fits that `alg`: an RSA key for RS*, an EC P-256
   key for ES256, an EC P-384 key for ES384, and only its own `alg` when the
-  key declares one. `none` and HS256/384/512 are refused before any key is
-  looked up. The JWKS is kept for `jwks-cache-hours` (default 24); a token
-  with an unknown `kid` refetches it, once per request and with no cooldown;
+  key declares one. An RSA and an EC key may share a `kid`; the one that fits
+  is used, and two that both fit are refused. `none` and HS256/384/512 are
+  refused before any key is looked up. The signature must be canonical
+  base64url (no `=` padding). The JWKS is kept for `jwks-cache-hours`
+  (default 24); a token whose `kid` has no fitting key refetches it, once per
+  request and with no cooldown;
 - `iss` equals `issuer-url` exactly, trailing slash included;
 - `aud` holds one of `allowed-audiences`. **Without `allowed-audiences`, any
   token from that issuer is accepted**, including ones minted for other
@@ -821,6 +824,23 @@ A token is accepted when:
 - it has an `exp` no older than `clock-skew-seconds` (default 300). A token
   without `exp` is refused unless `verify-expiration: false`;
 - it has a `sub`.
+
+To see which keys flAPI will use, look at the issuer's JWKS and at the log of
+the first OIDC request. Each key flAPI loads is listed at INFO, each key it
+cannot use is named with the reason at WARNING:
+
+```bash
+curl -s "$(curl -s https://kc.example.com/realms/acme/.well-known/openid-configuration | jq -r .jwks_uri)" \
+  | jq '.keys[] | {kid, kty, crv, alg, use}'
+```
+
+```
+JWKS https://kc.example.com/realms/acme/protocol/openid-connect/certs: 2 signing key(s) loaded: 'fbJt0CYH...' (kty RSA, alg RS256), 'sI8FqGn0...' (kty EC, crv P-256, alg ES256)
+JWKS: skipping key 'Xq1...': use 'enc' is not a signing key
+```
+
+A refused token is logged as `OIDC error: <reason>`; the reasons and their
+fixes are in the [troubleshooting table](../../plugins/flapi/skills/flapi-operate/references/troubleshooting.md).
 
 Claims become template variables like this:
 

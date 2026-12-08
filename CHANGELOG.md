@@ -12,10 +12,13 @@ All notable changes to flAPI are documented here. Versions follow `vYY.MM.DD` (t
   `Key not found in JWKS`. Tested end to end against a real Keycloak with ES256, ES384 and RS256
   signing keys.
 - **Unknown keys in endpoint files are reported.** A key flAPI does not read - at the top level, or
-  inside `mcp-tool`, `mcp-resource` or `mcp-prompt` - is logged as a warning when the file loads
-  (it used to be dropped without a word, so `allowed-role:` for `allowed-roles:` left a tool open).
-  New `template.strict-endpoint-keys: true` makes it a load error naming the file, the keys and the
-  known keys, at startup, `--validate-config`, reload and in the config service. Off by default.
+  in `mcp-tool`, `mcp-tool.response`, `mcp-tool.tracing`, `mcp-tool.rate-limit`, `mcp-resource`,
+  `mcp-resource.response` or `mcp-prompt` - is logged as a warning when the file loads and listed
+  by `--validate-config` whatever the log level. It used to be dropped without a word, so
+  `redact-column:` for `redact-columns:` switched redaction off. New
+  `template.strict-endpoint-keys: true` makes it a load error naming the file, the keys and the
+  known keys, at startup, `--validate-config`, reload and in the config service (packed bundles
+  included). Off by default.
 - **`template.endpoint-extension-keys`** registers top-level endpoint-file keys another tool reads
   (in code: `ConfigManager::registerEndpointExtensionKey()`); flAPI ignores them and strict mode
   accepts them.
@@ -28,6 +31,13 @@ All notable changes to flAPI are documented here. Versions follow `vYY.MM.DD` (t
   `alg` other than the one a JWK declares) is refused. ECDSA signatures must be the fixed-width
   `r||s` form JWS uses; DER is refused. EC points not on their curve are not loaded.
 - JWKS keys marked `"use": "enc"` are no longer used to verify signatures.
+- The key is chosen by `kid` **and** `alg`: an RSA and an EC key may share a `kid` (RFC 7517 4.5),
+  and two keys that both fit are refused rather than guessed.
+- The signature segment must be canonical base64url (no padding, URL alphabet, unused bits zero),
+  so one signature has one token spelling.
+- The JWKS load logs each skipped key and why at WARNING and the loaded keys at INFO; a refusal for
+  a missing key says it may have been skipped at load.
+- The first OIDC requests no longer race on the discovery document (#289).
 - A JWKS refresh on one request thread could free the key another thread was verifying with; keys
   are now shared, not borrowed. An unknown `kid` refetches the JWKS once per request, not up to
   three times.

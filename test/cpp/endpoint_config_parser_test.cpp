@@ -660,9 +660,22 @@ TEST_CASE("EndpointConfigParser: known endpoint key tables are sorted and unique
     for (const auto& [block, keys] : EndpointConfigParser::KnownBlockKeys()) {
         INFO(block);
         REQUIRE(sorted_unique(keys));
-        REQUIRE(std::find(EndpointConfigParser::KnownTopLevelKeys().begin(),
-                          EndpointConfigParser::KnownTopLevelKeys().end(),
-                          block) != EndpointConfigParser::KnownTopLevelKeys().end());
+        // Every block path starts at a top-level key, and its parent block
+        // lists the last segment.
+        const auto dot = block.rfind('.');
+        if (dot == std::string::npos) {
+            REQUIRE(std::find(EndpointConfigParser::KnownTopLevelKeys().begin(),
+                              EndpointConfigParser::KnownTopLevelKeys().end(),
+                              block) != EndpointConfigParser::KnownTopLevelKeys().end());
+        } else {
+            const auto parent = block.substr(0, dot);
+            const auto& blocks = EndpointConfigParser::KnownBlockKeys();
+            auto it = std::find_if(blocks.begin(), blocks.end(),
+                                   [&](const auto& entry) { return entry.first == parent; });
+            REQUIRE(it != blocks.end());
+            REQUIRE(std::find(it->second.begin(), it->second.end(), block.substr(dot + 1)) !=
+                    it->second.end());
+        }
     }
 }
 

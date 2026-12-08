@@ -283,6 +283,11 @@ struct EndpointConfig {
     // Path to the YAML configuration file for this endpoint (for reloading)
     std::string config_file_path;
 
+    // Keys in the endpoint file that flAPI does not read (with strict endpoint
+    // keys off), one message each. validateEndpointConfig reports them as
+    // warnings, so --validate-config and the config service show them.
+    std::vector<std::string> unknown_key_warnings;
+
     // MCP-specific metadata (optional)
     struct MCPToolInfo {
         std::string name;

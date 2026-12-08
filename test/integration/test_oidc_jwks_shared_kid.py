@@ -86,11 +86,14 @@ class Issuer:
         self.ec_first = (EcKey("shared-b"), RsaKey("shared-b"))
         self.twins = (EcKey("dup"), EcKey("dup"))
         self.keys = [*self.rsa_first, *self.ec_first, *self.twins]
+        self.discovery_fetches = 0
         issuer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):  # noqa: N802
                 if self.path == "/.well-known/openid-configuration":
+                    issuer.discovery_fetches += 1
+                    time.sleep(0.2)  # widen the window concurrent first requests race in
                     body = {"issuer": issuer.url, "jwks_uri": f"{issuer.url}/jwks",
                             "authorization_endpoint": f"{issuer.url}/authorize",
                             "token_endpoint": f"{issuer.url}/token",
@@ -219,3 +222,19 @@ def test_an_alg_no_key_with_that_kid_fits_is_refused(server, issuer):
     assert r.status_code == 401, r.text[:200]
     assert "OIDC error: JWT alg 'RS256' does not match JWKS key 'dup'" in server.log()[mark:], \
         server.log()[-2000:]
+
+
+def test_concurrent_first_requests_share_one_discovery(issuer):
+    """#289: the first requests ran discovery unsynchronised on several threads."""
+    from concurrent.futures import ThreadPoolExecutor
+    srv = Flapi(issuer)
+    try:
+        before = issuer.discovery_fetches
+        key = issuer.ec_first[0]
+        tokens = [issuer.token(key, sub=f"c{i}") for i in range(16)]
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            codes = list(pool.map(lambda t: srv.get(t).status_code, tokens))
+        assert codes == [200] * 16, f"{codes}\n{srv.log()[-2000:]}"
+        assert issuer.discovery_fetches - before == 1, issuer.discovery_fetches - before
+    finally:
+        srv.stop()

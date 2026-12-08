@@ -283,25 +283,31 @@ template:
 
 > **Implementation:** `src/config_manager.cpp` (`applyEnvironmentPolicy`), `src/extended_yaml_parser.cpp`, `src/sql_template_processor.cpp` | **Tests:** `test/integration/test_environment_whitelist.py`, `test/cpp/extended_yaml_parser_test.cpp`, `test/cpp/sql_template_processor_test.cpp`
 
-**Unknown endpoint keys.** A key in an endpoint file that flAPI does not read - at the top
-level, or inside `mcp-tool:`, `mcp-resource:` or `mcp-prompt:` - does nothing. A typo such as
-`allowed-role:` for `allowed-roles:` would leave a tool open to every caller. By default each
-such key is logged as a warning when the file loads:
+**Unknown endpoint keys.** A key in an endpoint file that flAPI does not read does nothing. A
+typo such as `redact-column:` for `redact-columns:` under `mcp-tool.response:` switches
+redaction off and returns the column. (`allowed-role:` for `allowed-roles:` fails closed
+instead: with MCP auth on, the tool then answers 403 to everyone.) flAPI checks the top level and
+these blocks: `mcp-tool`, `mcp-tool.response`, `mcp-tool.tracing`, `mcp-tool.rate-limit`,
+`mcp-resource`, `mcp-resource.response` and `mcp-prompt`. Other blocks (`request`, `auth`,
+`cache`, `heartbeat`, `operation`, prompt `arguments`) are not checked. By default each unknown
+key is logged as a warning when the file loads, and `--validate-config` lists it as a warning
+whatever the log level:
 
 ```
-Endpoint file '/srv/flapi/sqls/orders.yaml' has an unknown key 'mcp-tool.allowed-role'; nothing reads it. Set template.strict-endpoint-keys: true to make this an error.
+Endpoint file '/srv/flapi/sqls/orders.yaml' has an unknown key 'mcp-tool.response.redact-column'; nothing reads it. Set template.strict-endpoint-keys: true to make this an error.
 ```
 
 With `template.strict-endpoint-keys: true` it is a load error instead: startup,
-`--validate-config`, reload and the config service refuse the file, and the message names
-the file, every unknown key and the keys that are known there:
+`--validate-config`, reload and the config service (also in a packed bundle) refuse the file,
+and the message names the file, every unknown key and the keys that are known there:
 
 ```
 unknown key 'x-pack' in endpoint file '/srv/flapi/sqls/orders.yaml' (template.strict-endpoint-keys is true). Known keys: allow-shadowing, auth, cache, connection, description, heartbeat, mcp-prompt, mcp-resource, mcp-tool, method, operation, rate-limit, request, request-fields-validation, template-source, total-count, url-path, with-pagination. A key another tool reads belongs in template.endpoint-extension-keys.
 ```
 
 A key that another tool reads from the same files (a deployment tool's metadata, say) goes in
-`template.endpoint-extension-keys`; flAPI then ignores it without a warning, in either mode. A
+`template.endpoint-extension-keys`; flAPI then ignores it without a warning, in either mode.
+Extension keys are top-level keys only. A
 key flAPI reads itself cannot be listed there. A host that embeds flAPI can register such keys
 in code with `ConfigManager::registerEndpointExtensionKey()` before `loadConfig()`.
 

@@ -31,6 +31,15 @@ std::optional<JwsAlgorithm> ParseAcceptedJwsAlgorithm(const std::string& alg);
 /// "RS256, RS384, RS512, ES256, ES384" - for error messages.
 const std::string& AcceptedJwsAlgorithmsList();
 
+/// "ES256" for JwsAlgorithm::ES256.
+const char* JwsAlgorithmName(JwsAlgorithm alg);
+
+/// True when `text` is canonical unpadded base64url (RFC 7515 section 2):
+/// only [A-Za-z0-9_-], no '=', a length that is not 1 mod 4, and the unused
+/// low bits of the last character zero. So one byte string has exactly one
+/// accepted spelling. Empty text is not a signature and returns false.
+bool IsCanonicalBase64Url(const std::string& text);
+
 /**
  * Represents a single signing key from a JWKS: RSA, or EC on P-256 / P-384.
  */
@@ -112,17 +121,31 @@ public:
     bool refreshJWKS(const std::string& jwks_url);
 
     /**
-     * Get a specific key by kid (key ID)
-     * Will attempt to refresh if key not found (for key rotation)
+     * Get the key for a token by kid and alg (SelectKey over the cached JWKS).
+     * Refetches the JWKS once when no cached key fits (key rotation).
      *
      * Shared ownership: a refresh on another request thread replaces the
      * cached key list, and a raw pointer into the old list would dangle.
      *
      * @param kid Key ID to lookup
+     * @param alg The token's (allowlisted) algorithm
      * @param jwks_url URL to refresh from if needed
-     * @return The key or nullptr if not found
      */
-    std::shared_ptr<const JWKSKey> getKey(const std::string& kid, const std::string& jwks_url);
+    /// The outcome of looking up the key for a token.
+    struct KeyLookup {
+        enum class Status { Found, NotFound, Mismatch, Ambiguous };
+        Status status = Status::NotFound;
+        std::shared_ptr<const JWKSKey> key;  // set when Found
+        std::string problem;                 // why not, when not Found
+    };
+
+    /// The key to verify a token with: its `kid` matches AND it fits `alg`
+    /// (RFC 7517 4.5 lets keys of different types share a kid). More than one
+    /// fitting key is refused (Ambiguous) rather than guessed.
+    static KeyLookup SelectKey(const std::vector<std::shared_ptr<const JWKSKey>>& keys,
+                               const std::string& kid, JwsAlgorithm alg);
+
+    KeyLookup getKey(const std::string& kid, JwsAlgorithm alg, const std::string& jwks_url);
 
     /**
      * Check if JWKS cache needs refresh

@@ -5,6 +5,7 @@
 #include <optional>
 #include <memory>
 #include <chrono>
+#include <mutex>
 #include <crow.h>
 #include "oidc_discovery_client.hpp"
 #include "oidc_jwks_manager.hpp"
@@ -172,7 +173,11 @@ private:
     Config config_;
     std::unique_ptr<OIDCDiscoveryClient> discovery_client_;
     std::unique_ptr<OIDCJWKSManager> jwks_manager_;
-    std::optional<OIDCProviderMetadata> cached_metadata_;
+    std::optional<OIDCProviderMetadata> cached_metadata_;  // guarded by metadata_mutex_
+    std::mutex metadata_mutex_;
+
+    /// The issuer's jwks_uri, discovering it on first use (thread-safe).
+    std::optional<std::string> cachedJwksUri();
     ErrorCallback error_callback_;
 
     /**

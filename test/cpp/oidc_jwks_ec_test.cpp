@@ -259,3 +259,71 @@ TEST_CASE("a document that is not a JWKS is refused", "[oidc][jwks]") {
     REQUIRE(empty.has_value());
     CHECK(empty->empty());
 }
+
+TEST_CASE("RSA and EC keys sharing a kid: the key that fits the alg is chosen", "[oidc][jwks][security]") {
+    // RFC 7517 4.5 lets keys of different types share a kid. Both orders.
+    Pkey rsa(EVP_RSA_gen(2048));
+    Pkey p256(EVP_EC_gen("P-256"));
+    const std::string rsa_jwk = rsaJwk(rsa.p, "shared");
+    const std::string ec_jwk = ecJwk(p256.p, "shared", "P-256", 32);
+    for (const auto& document : {jwks(rsa_jwk + "," + ec_jwk), jwks(ec_jwk + "," + rsa_jwk)}) {
+        INFO(document.substr(0, 40));
+        auto keys = OIDCJWKSManager::ParseJWKS(document);
+        REQUIRE(keys.has_value());
+        REQUIRE(keys->size() == 2);
+
+        auto es = OIDCJWKSManager::SelectKey(*keys, "shared", JwsAlgorithm::ES256);
+        REQUIRE(es.status == OIDCJWKSManager::KeyLookup::Status::Found);
+        CHECK(es.key->kty == "EC");
+        CHECK(VerifyJwsSignature(JwsAlgorithm::ES256, *es.key, kInput,
+                                 derToRaw(signDer(p256.p, EVP_sha256(), kInput), 32)));
+
+        auto rs = OIDCJWKSManager::SelectKey(*keys, "shared", JwsAlgorithm::RS256);
+        REQUIRE(rs.status == OIDCJWKSManager::KeyLookup::Status::Found);
+        CHECK(rs.key->kty == "RSA");
+        CHECK(VerifyJwsSignature(JwsAlgorithm::RS256, *rs.key, kInput, signDer(rsa.p, EVP_sha256(), kInput)));
+
+        auto es384 = OIDCJWKSManager::SelectKey(*keys, "shared", JwsAlgorithm::ES384);
+        CHECK(es384.status == OIDCJWKSManager::KeyLookup::Status::Mismatch);
+        CHECK(es384.key == nullptr);
+        CHECK(es384.problem.rfind("JWT alg 'ES384' does not match JWKS key 'shared' (", 0) == 0);
+    }
+}
+
+TEST_CASE("two keys that fit the same kid and alg are refused, not guessed", "[oidc][jwks][security]") {
+    Pkey a(EVP_EC_gen("P-256"));
+    Pkey b(EVP_EC_gen("P-256"));
+    auto keys = OIDCJWKSManager::ParseJWKS(jwks(ecJwk(a.p, "dup", "P-256", 32) + "," +
+                                                ecJwk(b.p, "dup", "P-256", 32)));
+    REQUIRE(keys.has_value());
+    auto lookup = OIDCJWKSManager::SelectKey(*keys, "dup", JwsAlgorithm::ES256);
+    CHECK(lookup.status == OIDCJWKSManager::KeyLookup::Status::Ambiguous);
+    CHECK(lookup.key == nullptr);
+    CHECK(lookup.problem ==
+          "JWKS has 2 keys with kid 'dup' that fit ES256; refusing the token rather than guessing");
+
+    auto missing = OIDCJWKSManager::SelectKey(*keys, "nope", JwsAlgorithm::ES256);
+    CHECK(missing.status == OIDCJWKSManager::KeyLookup::Status::NotFound);
+    CHECK(missing.problem.rfind("Key not found in JWKS: 'nope'", 0) == 0);
+}
+
+TEST_CASE("only canonical unpadded base64url passes", "[oidc][jwks][security]") {
+    CHECK(IsCanonicalBase64Url("AAAA"));
+    CHECK(IsCanonicalBase64Url("AA"));    // 1 byte, unused bits zero
+    CHECK(IsCanonicalBase64Url("AAE"));   // 2 bytes, unused bits zero
+    CHECK(IsCanonicalBase64Url("-_-_"));
+    CHECK_FALSE(IsCanonicalBase64Url(""));
+    CHECK_FALSE(IsCanonicalBase64Url("A"));      // length 1 mod 4
+    CHECK_FALSE(IsCanonicalBase64Url("AB"));     // unused bits set
+    CHECK_FALSE(IsCanonicalBase64Url("AAB"));    // unused bits set
+    CHECK_FALSE(IsCanonicalBase64Url("AA=="));   // padding
+    CHECK_FALSE(IsCanonicalBase64Url("AA+/"));   // standard alphabet
+    CHECK_FALSE(IsCanonicalBase64Url("AA A"));
+    CHECK_FALSE(IsCanonicalBase64Url(std::string("AA\0A", 4)));
+
+    // Every real signature length round-trips: 64 (ES256), 96 (ES384), 256 (RS256).
+    for (std::size_t n : {64u, 96u, 256u, 1u, 2u}) {
+        std::string raw(n, '\xff');
+        CHECK(IsCanonicalBase64Url(b64url(raw)));
+    }
+}

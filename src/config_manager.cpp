@@ -4143,6 +4143,7 @@ EndpointConfig ConfigManager::deserializeEndpointConfigFromYaml(const std::strin
 ConfigManager::ValidationResult ConfigManager::validateEndpointConfig(const EndpointConfig& config) const {
     ValidationResult result;
     result.valid = true;
+    result.warnings = config.unknown_key_warnings;
     
     // Use endpoint's self-validation for type-specific checks
     auto self_errors = config.validateSelf();
@@ -4403,6 +4404,18 @@ void ConfigManager::persistEndpointConfigToFile(const EndpointConfig& config, co
 ConfigManager::ValidationResult ConfigManager::validateEndpointConfigFromYaml(const std::string& yaml_content) const {
     try {
         EndpointConfig config = deserializeEndpointConfigFromYaml(yaml_content);
+        // The same key check the loader runs (the config service lands here in
+        // a packed bundle, where there is no directory for a scratch file).
+        auto* mutable_this = const_cast<ConfigManager*>(this);
+        EndpointConfigParser parser(mutable_this->yaml_parser, mutable_this);
+        const auto keys = parser.findUnknownKeys(YAML::Load(yaml_content), "");
+        if (!keys.error.empty()) {
+            ValidationResult result;
+            result.valid = false;
+            result.errors.push_back(keys.error);
+            return result;
+        }
+        config.unknown_key_warnings = keys.warnings;
         return validateEndpointConfig(config);
     } catch (const std::exception& e) {
         ValidationResult result;

@@ -79,11 +79,25 @@ public:
     static const std::vector<std::string>& KnownTopLevelKeys();
 
     /**
-     * @brief The keys flAPI reads inside the mcp-tool, mcp-resource and
-     * mcp-prompt blocks, sorted. A typo there (`allowed-role`) would otherwise
-     * leave a tool open to every caller without a word.
+     * @brief The keys flAPI reads inside the blocks of an endpoint file, by
+     * dotted block path (`mcp-tool`, `mcp-tool.response`, ...), keys sorted.
+     * A typo there would otherwise do nothing without a word - and
+     * `mcp-tool.response.redact-column` would switch redaction off.
      */
     static const std::vector<std::pair<std::string, std::vector<std::string>>>& KnownBlockKeys();
+
+    /**
+     * @brief Keys nothing reads in an endpoint document. Under
+     * template.strict-endpoint-keys `error` holds the load error (and
+     * `warnings` is empty); otherwise `warnings` holds one message per key.
+     * `source_file` names the file in the messages; empty for a document
+     * that came as a string.
+     */
+    struct UnknownKeys {
+        std::vector<std::string> warnings;
+        std::string error;
+    };
+    UnknownKeys findUnknownKeys(const YAML::Node& yaml_node, const std::string& source_file) const;
 
     /**
      * @brief Empty when `key` may be registered as an endpoint extension key;
@@ -138,11 +152,10 @@ private:
     );
 
     /**
-     * @brief Warn about, or under template.strict-endpoint-keys throw for,
-     * keys nothing reads: top-level keys outside KnownTopLevelKeys() and the
-     * extension keys, and keys in the mcp-* blocks outside KnownBlockKeys().
+     * @brief Log a warning for each key nothing reads (and return them), or
+     * under template.strict-endpoint-keys throw the load error.
      */
-    void checkUnknownKeys(const YAML::Node& yaml_node, const std::string& source_file) const;
+    std::vector<std::string> checkUnknownKeys(const YAML::Node& yaml_node, const std::string& source_file) const;
 
     /**
      * @brief Parse REST endpoint specific fields

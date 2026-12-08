@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cctype>
 #include <stdexcept>
+#include <optional>
 
 #include "mcp_description_scanner.hpp"
 #include "mustache_syntax_check.hpp"
@@ -113,6 +114,22 @@ std::vector<std::string> unknownKeys(const YAML::Node& node, const std::vector<s
     return unknown;
 }
 
+// The node at a dotted block path ("mcp-tool.response"), or nullopt.
+// Recursion instead of reassigning a YAML::Node: assignment writes through to
+// the node it refers to.
+std::optional<YAML::Node> blockAt(const YAML::Node& node, const std::string& path) {
+    const auto dot = path.find('.');
+    const std::string head = path.substr(0, dot);
+    if (!node.IsMap() || !node[head].IsDefined()) {
+        return std::nullopt;
+    }
+    const YAML::Node child = node[head];
+    if (dot == std::string::npos) {
+        return child;
+    }
+    return blockAt(child, path.substr(dot + 1));
+}
+
 }  // namespace
 
 const std::vector<std::string>& EndpointConfigParser::KnownTopLevelKeys() {
@@ -127,11 +144,17 @@ const std::vector<std::string>& EndpointConfigParser::KnownTopLevelKeys() {
 }
 
 const std::vector<std::pair<std::string, std::vector<std::string>>>& EndpointConfigParser::KnownBlockKeys() {
+    // Every block the parser reads with a fixed set of keys, by dotted path.
+    // scripts/check_known_config_keys.sh keeps this in step with the parser.
     static const std::vector<std::pair<std::string, std::vector<std::string>>> blocks = {
         {"mcp-tool", {"allowed-roles", "async", "async-after-ms", "description", "name",
                       "rate-limit", "response", "result-mime-type", "tracing"}},
+        {"mcp-tool.response", {"max-rows", "redact-columns", "sample"}},
+        {"mcp-tool.tracing", {"capture"}},
+        {"mcp-tool.rate-limit", {"enabled", "interval", "max"}},
         {"mcp-resource", {"allowed-roles", "description", "mime-type", "name", "response",
                           "uri-template"}},
+        {"mcp-resource.response", {"max-rows", "redact-columns"}},
         {"mcp-prompt", {"allowed-roles", "arguments", "description", "name", "template"}},
     };
     return blocks;
@@ -148,15 +171,19 @@ std::string EndpointConfigParser::ExtensionKeyProblem(const std::string& key) {
     return "";
 }
 
-void EndpointConfigParser::checkUnknownKeys(const YAML::Node& yaml_node,
-                                            const std::string& source_file) const {
+EndpointConfigParser::UnknownKeys EndpointConfigParser::findUnknownKeys(
+    const YAML::Node& yaml_node, const std::string& source_file) const {
     const bool strict = config_manager_ && config_manager_->getTemplateConfig().strict_endpoint_keys;
     const std::vector<std::string> extension_keys =
         config_manager_ ? config_manager_->getEndpointExtensionKeys() : std::vector<std::string>{};
     const std::string where = source_file.empty()
         ? std::string("the endpoint configuration")
         : "endpoint file '" + source_file + "'";
+    const std::string subject = source_file.empty()
+        ? std::string("The endpoint configuration")
+        : "Endpoint file '" + source_file + "'";
 
+    UnknownKeys out;
     std::vector<std::string> problems;
     auto report = [&](const std::vector<std::string>& unknown, const std::string& known_label,
                       std::vector<std::string> known, const std::string& hint) {
@@ -165,10 +192,9 @@ void EndpointConfigParser::checkUnknownKeys(const YAML::Node& yaml_node,
         }
         if (!strict) {
             for (const auto& key : unknown) {
-                CROW_LOG_WARNING << "Endpoint file '" << (source_file.empty() ? "<string>" : source_file)
-                                 << "' has an unknown key '" << key << "'; nothing reads it. "
-                                 << "Set template.strict-endpoint-keys: true to make this an error"
-                                 << (hint.empty() ? "" : ", or " + hint) << ".";
+                out.warnings.push_back(subject + " has an unknown key '" + key + "'; nothing reads it. " +
+                                       "Set template.strict-endpoint-keys: true to make this an error" +
+                                       (hint.empty() ? "" : ", or " + hint) + ".");
             }
             return;
         }
@@ -186,23 +212,35 @@ void EndpointConfigParser::checkUnknownKeys(const YAML::Node& yaml_node,
                   : "list a key another tool reads in template.endpoint-extension-keys");
 
     for (const auto& [block, known] : KnownBlockKeys()) {
-        if (!yaml_node.IsMap() || !yaml_node[block].IsDefined()) {
+        // A block that is absent or not a map is skipped (the parser reports
+        // a wrongly typed block itself).
+        const auto node = blockAt(yaml_node, block);
+        if (!node) {
             continue;
         }
-        std::vector<std::string> unknown = unknownKeys(yaml_node[block], known);
+        std::vector<std::string> unknown = unknownKeys(*node, known);
         for (auto& key : unknown) {
             key = block + "." + key;
         }
         report(unknown, "Known keys in " + block, known, "");
     }
 
-    if (!problems.empty()) {
-        std::string message;
-        for (const auto& p : problems) {
-            message += (message.empty() ? "" : " ") + p;
-        }
-        throw std::runtime_error(message);
+    for (const auto& p : problems) {
+        out.error += (out.error.empty() ? "" : " ") + p;
     }
+    return out;
+}
+
+std::vector<std::string> EndpointConfigParser::checkUnknownKeys(const YAML::Node& yaml_node,
+                                                                const std::string& source_file) const {
+    auto keys = findUnknownKeys(yaml_node, source_file);
+    if (!keys.error.empty()) {
+        throw std::runtime_error(keys.error);
+    }
+    for (const auto& warning : keys.warnings) {
+        CROW_LOG_WARNING << warning;
+    }
+    return keys.warnings;
 }
 
 EndpointConfigParser::EndpointType EndpointConfigParser::detectEndpointType(
@@ -235,7 +273,7 @@ void EndpointConfigParser::parseEndpointFromYaml(
     
     // Parse type-specific fields with error handling
     try {
-        checkUnknownKeys(yaml_node, source_file);
+        auto unknown_key_warnings = checkUnknownKeys(yaml_node, source_file);
 
         if (type.is_rest_endpoint) {
             parseRestEndpointFields(yaml_node, config);
@@ -290,6 +328,7 @@ void EndpointConfigParser::parseEndpointFromYaml(
             }
         }
 
+        config.unknown_key_warnings = std::move(unknown_key_warnings);
         result.success = true;
         
     } catch (const std::exception& e) {
