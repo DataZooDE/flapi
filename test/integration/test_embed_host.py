@@ -55,10 +55,10 @@ class EmbedHost:
         self.log_path = workdir / "embed_host.log"
         self.process = None
 
-    def start(self, config: str = "flapi.yaml"):
+    def start(self, config: str = "flapi.yaml", *extra_args: str):
         self._log = open(self.log_path, "w")
         self.process = subprocess.Popen(
-            [str(embed_host_binary()), "--config", config, "--port", str(self.port)],
+            [str(embed_host_binary()), "--config", config, "--port", str(self.port), *extra_args],
             cwd=self.workdir,
             stdout=self._log,
             stderr=subprocess.STDOUT,
@@ -187,3 +187,138 @@ def test_a_port_in_use_stops_the_host(workdir):
         host.process.wait(timeout=30)
     assert host.stop() == 1
     assert "embed_host: the server could not start:" in host.log()
+
+
+# --- lifecycle and ownership of the host's instance ------------------------------------------
+
+SCRATCH_INIT = "    init: ATTACH ':memory:' AS flapi_scratch\n"
+
+
+def attach_scratch_in_init(workdir, name="flapi.yaml"):
+    """The connection init ATTACHes into the host's instance - what flAPI must undo."""
+    config = (workdir / name).read_text()
+    config = config.replace("    properties: {}\n", "    properties: {}\n" + SCRATCH_INIT)
+    assert SCRATCH_INIT in config
+    (workdir / name).write_text(config)
+
+
+def run_until_serving_then_stop(host):
+    host.wait_until_serving()
+    response = requests.get(f"{host.base_url}/orders", timeout=10)
+    assert response.status_code == 200, response.text + host.log()
+    assert response.json()["data"] == HOST_ROWS
+    assert host.stop() == 0, host.log()
+    return host.log()
+
+
+def test_a_failed_construction_leaves_nothing_in_the_host_database(workdir):
+    # The first configuration gets past the database setup (its init ATTACHes
+    # flapi_scratch into the host's instance) and then fails building the server:
+    # two endpoints name one Secrets Manager secret but disagree on its region.
+    attach_scratch_in_init(workdir)
+    bad = (workdir / "flapi.yaml").read_text().replace("path: './sqls'", "path: './sqls_bad'")
+    (workdir / "bad.yaml").write_text(bad)
+    shutil.copytree(workdir / "sqls", workdir / "sqls_bad")
+    for name, region in (("one", "eu-central-1"), ("two", "us-east-1")):
+        (workdir / "sqls_bad" / f"{name}.yaml").write_text(
+            f"url-path: /{name}\nmethod: GET\ntemplate-source: orders.sql\nconnection: [host]\n"
+            "auth:\n  enabled: true\n  type: basic\n  from-aws-secretmanager:\n"
+            f"    secret-name: shared/users\n    region: {region}\n")
+
+    host = EmbedHost(workdir, find_free_port()).start("flapi.yaml", "--try-config", "bad.yaml")
+    log = run_until_serving_then_stop(host)
+
+    assert ("embed_host: first attempt failed: Error while setting up the server, Details: "
+            "auth.from-aws-secretmanager: ") in log, log
+    assert "both name secret 'shared/users' but differ in region" in log, log
+    # Rolled back: the host's instance is as it was, so the second Embedder's
+    # init can ATTACH flapi_scratch again ...
+    assert "embed_host: host databases after the first attempt: memory\n" in log, log
+    # ... and a normal shutdown DETACHes it too.
+    assert "embed_host: host databases after flAPI: memory\n" in log, log
+
+
+HARDENING = "duckdb-hardening:\n  external-access: restricted\n"
+
+
+def test_hardening_does_not_lock_the_host_database_unless_the_host_opts_in(workdir):
+    (workdir / "flapi.yaml").write_text((workdir / "flapi.yaml").read_text() + HARDENING)
+    host = EmbedHost(workdir, find_free_port()).start()
+    log = run_until_serving_then_stop(host)
+
+    assert "embed_host: host lock_configuration=false" in log, log
+    assert (
+        "flAPI is embedded: duckdb-hardening resolves to restricted (duckdb-hardening.external-access: "
+        "restricted), but flAPI does not lock the host's DuckDB instance (SET GLOBAL enable_external_access, "
+        "allowed_directories, lock_configuration); the host does that, or opts in with "
+        "Embedder::Options::harden_host_database. Template statements are still checked."
+    ) in log, log
+
+
+def test_hardening_locks_the_host_database_when_the_host_opts_in(workdir):
+    (workdir / "flapi.yaml").write_text((workdir / "flapi.yaml").read_text() + HARDENING)
+    host = EmbedHost(workdir, find_free_port()).start("flapi.yaml", "--harden-host-database")
+    log = run_until_serving_then_stop(host)
+
+    assert "embed_host: host lock_configuration=true" in log, log
+    assert "flAPI does not lock the host's DuckDB instance" not in log, log
+
+
+def test_one_embedder_at_a_time_and_serve_runs_once(workdir):
+    host = EmbedHost(workdir, find_free_port()).start("flapi.yaml", "--lifecycle-checks")
+    log = run_until_serving_then_stop(host)
+
+    assert ("embed_host: second Embedder: only one flapi::Embedder can exist in a process at a time; "
+            "destroy the first one before creating another") in log, log
+    assert ("embed_host: second serve(): flapi::Embedder::serve() was already called; "
+            "an Embedder serves once") in log, log
+    # The refused second Embedder did not touch the live one's state, and once
+    # the first is gone a new one can be built on the same instance.
+    assert "embed_host: a new Embedder after the first: constructed" in log, log
+
+
+def test_destroying_the_embedder_while_it_serves_waits_for_serve(workdir):
+    attach_scratch_in_init(workdir)
+    host = EmbedHost(workdir, find_free_port()).start("flapi.yaml", "--destroy-while-serving")
+    log = run_until_serving_then_stop(host)
+
+    assert "embed_host: Embedder destroyed while serving" in log, log
+    assert "embed_host: host databases after flAPI: memory\n" in log, log
+
+
+EXTENSION_ENDPOINT = (
+    "url-path: /packed\nmethod: GET\ntemplate-source: orders.sql\nconnection: [host]\n"
+    "x-erpl-pack: demo\n"
+)
+
+
+def test_a_registered_endpoint_extension_key_loads(workdir):
+    (workdir / "sqls" / "packed.yaml").write_text(EXTENSION_ENDPOINT)
+    host = EmbedHost(workdir, find_free_port()).start("flapi.yaml", "--extension-key", "x-erpl-pack")
+    host.wait_until_serving()
+    try:
+        response = requests.get(f"{host.base_url}/packed", timeout=10)
+        assert response.status_code == 200, response.text + host.log()
+        assert response.json()["data"] == HOST_ROWS
+    finally:
+        assert host.stop() == 0, host.log()
+
+
+def test_an_empty_endpoint_extension_key_is_refused(workdir):
+    host = EmbedHost(workdir, find_free_port()).start("flapi.yaml", "--extension-key", "")
+    host.process.wait(timeout=30)
+    assert host.stop() == 1
+    assert "embed_host: registerEndpointExtensionKey: an extension key must be a non-empty string" in host.log()
+
+
+@pytest.mark.xfail(strict=True, reason="template.strict-endpoint-keys arrives with flapi#288; "
+                                       "remove this marker when rebasing onto it")
+def test_strict_endpoint_keys_still_refuse_a_misspelled_extension_key(workdir):
+    config = (workdir / "flapi.yaml").read_text().replace(
+        "  path: './sqls'\n", "  path: './sqls'\n  strict-endpoint-keys: true\n")
+    (workdir / "flapi.yaml").write_text(config)
+    (workdir / "sqls" / "packed.yaml").write_text(EXTENSION_ENDPOINT.replace("x-erpl-pack", "x-erpl-pak"))
+    host = EmbedHost(workdir, find_free_port()).start("flapi.yaml", "--extension-key", "x-erpl-pack")
+    host.process.wait(timeout=30)
+    assert host.stop() == 1, host.log()
+    assert "x-erpl-pak" in host.log()

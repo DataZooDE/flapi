@@ -2,6 +2,7 @@
 
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace duckdb {
 class DuckDB;
@@ -37,6 +38,13 @@ public:
         int port = 0;
         /// Non-empty overrides the configuration's bind host.
         std::string host;
+        /// Top-level endpoint-file keys the host reads from the same files;
+        /// flAPI ignores them (ConfigManager::registerEndpointExtensionKey),
+        /// registered before the configuration is loaded.
+        std::vector<std::string> endpoint_extension_keys;
+        /// Let duckdb-hardening lock the host's instance when it resolves to
+        /// restricted. Off: flAPI leaves the instance's settings to the host.
+        bool harden_host_database = false;
     };
 
     /// Loads the configuration and prepares flAPI on `db`: connection inits,
