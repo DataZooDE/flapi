@@ -4,12 +4,14 @@
 //
 // It opens an in-memory DuckDB, creates and fills `host_orders` in it, then
 // hands the instance to flAPI, which serves the configuration's endpoints over
-// that table, plus a route of its own (/host/ping). SIGINT/SIGTERM stop it. test/integration/test_embed_host.py
-// drives it as a real process.
+// that table, plus a route of its own (/host/ping). SIGINT/SIGTERM stop it.
+// test/integration/test_embed_host.py drives it as a real process.
 //
 // Options the tests use to exercise the embedding contract:
 //   --try-config <yaml>      first build an Embedder from this configuration
 //                            and report how that went, then go on as usual
+//   --try-throwing-routes    first build an Embedder whose register_routes
+//                            throws, and report how that went
 //   --extension-key <key>    Options::endpoint_extension_keys (repeatable)
 //   --harden-host-database   Options::harden_host_database
 //   --lifecycle-checks       try a second live Embedder, serve() twice, and a
@@ -23,6 +25,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <thread>
 
@@ -50,7 +53,7 @@ void onSignal(int) {
 
 int usage() {
     std::cerr << "usage: embed_host --config <flapi.yaml> --port <port> [--try-config <yaml>] "
-                 "[--extension-key <key>]... [--harden-host-database] [--lifecycle-checks] "
+                 "[--try-throwing-routes] [--extension-key <key>]... [--harden-host-database] [--lifecycle-checks] "
                  "[--destroy-while-serving]\n";
     return 2;
 }
@@ -71,6 +74,7 @@ std::string hostSetting(duckdb::DuckDB& db, const std::string& name) {
 int main(int argc, char* argv[]) {
     flapi::Embedder::Options options;
     std::string try_config;
+    bool try_throwing_routes = false;
     bool lifecycle_checks = false;
     bool destroy_while_serving = false;
     for (int i = 1; i < argc; ++i) {
@@ -84,6 +88,8 @@ int main(int argc, char* argv[]) {
             try_config = argv[++i];
         } else if (flag == "--extension-key" && has_value) {
             options.endpoint_extension_keys.push_back(argv[++i]);
+        } else if (flag == "--try-throwing-routes") {
+            try_throwing_routes = true;
         } else if (flag == "--harden-host-database") {
             options.harden_host_database = true;
         } else if (flag == "--lifecycle-checks") {
@@ -117,9 +123,16 @@ int main(int argc, char* argv[]) {
         CROW_ROUTE(app, "/host/ping")([] { return crow::response(200, "text/plain", "pong"); });
     };
 
-    if (!try_config.empty()) {
+    if (!try_config.empty() || try_throwing_routes) {
         auto first = options;
-        first.config_file = try_config;
+        if (!try_config.empty()) {
+            first.config_file = try_config;
+        }
+        if (try_throwing_routes) {
+            first.register_routes = [](flapi::FlapiApp&) {
+                throw std::runtime_error("the host's routes failed on purpose");
+            };
+        }
         try {
             flapi::Embedder attempt(db, first);
             std::cerr << "embed_host: first attempt succeeded\n";

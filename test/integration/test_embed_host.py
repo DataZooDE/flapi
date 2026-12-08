@@ -374,3 +374,33 @@ def test_an_invalid_mcp_path_stops_the_host(workdir):
         "mcp.path must be a URL path such as /mcp: '/' followed by letters, digits, '-', '_', '.' "
         "or '/', got 'agents'"
     ) in host.log()
+
+
+def test_a_throwing_register_routes_leaves_nothing_in_the_host_database(workdir):
+    attach_scratch_in_init(workdir)
+    host = EmbedHost(workdir, find_free_port()).start("flapi.yaml", "--try-throwing-routes")
+    log = run_until_serving_then_stop(host)
+
+    assert ("embed_host: first attempt failed: Error while setting up the server, Details: "
+            "the host's routes failed on purpose") in log, log
+    assert "embed_host: host databases after the first attempt: memory\n" in log, log
+    assert "embed_host: host databases after flAPI: memory\n" in log, log
+
+
+def test_the_protected_resource_metadata_names_the_configured_mcp_path(workdir):
+    # RFC 9728: the `resource` an OAuth client checks against the URL it connected to.
+    config = (workdir / "flapi.yaml").read_text().replace(
+        "mcp:\n  enabled: true\n",
+        "mcp:\n  enabled: true\n  path: /agents/mcp\n  auth:\n    enabled: true\n    type: oidc\n"
+        "    oidc:\n      provider-type: generic\n      issuer-url: 'http://127.0.0.1:9/realms/test'\n"
+        "      client-id: flapi\n")
+    assert "type: oidc" in config
+    (workdir / "flapi.yaml").write_text(config)
+    host = EmbedHost(workdir, find_free_port()).start()
+    try:
+        host.wait_until_serving()
+        r = requests.get(f"{host.base_url}/.well-known/oauth-protected-resource", timeout=10)
+        assert r.status_code == 200, r.text + host.log()
+        assert r.json()["resource"] == f"http://127.0.0.1:{host.port}/agents/mcp"
+    finally:
+        assert host.stop() == 0, host.log()
