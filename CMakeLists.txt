@@ -358,6 +358,7 @@ add_library(flapi-lib STATIC
     src/audit_logger.cpp
     src/bundle_locator.cpp
     src/auth_middleware.cpp
+    src/embedder.cpp
     src/cache_manager.cpp
     src/cache_refresh_command.cpp
     src/database_health.cpp
@@ -602,6 +603,8 @@ if(BUILD_TESTING)
     else()
         # Build tests for all platforms and configurations
         add_subdirectory(test/cpp)
+        # A host program embedding flAPI (flapi::Embedder); test_embed_host.py runs it.
+        add_subdirectory(examples/embed_host)
     endif()
 endif()
 
