@@ -13,6 +13,7 @@
 #include "config_service.hpp"
 #include "database_manager.hpp"
 #include "heartbeat_worker.hpp"
+#include "shared_database_manager.hpp"
 
 using namespace flapi;
 namespace fs = std::filesystem;
@@ -59,7 +60,7 @@ cache:
     }
 
     ~SharedCatalog() {
-        auto db = DatabaseManager::getInstance();
+        auto db = flapi::test::SharedDatabaseManager();
         db->reset();
         std::error_code ec;
         fs::remove_all(_dir, ec);
@@ -101,7 +102,7 @@ private:
 };
 
 int64_t countRows(const std::string& table) {
-    auto db = DatabaseManager::getInstance();
+    auto db = flapi::test::SharedDatabaseManager();
     auto result = db->executeQuery("SELECT count(*) AS n FROM " + table, {}, false);
     auto json = crow::json::load(result.data.dump());
     REQUIRE(json);
@@ -113,7 +114,7 @@ int64_t countRows(const std::string& table) {
 
 TEST_CASE("flapi cache refresh: refreshes the selected caches once and exits", "[cache_refresh_command][ducklake]") {
     SharedCatalog catalog("flapi_refresh_cmd");
-    auto db = DatabaseManager::getInstance();
+    auto db = flapi::test::SharedDatabaseManager();
     db->reset();
 
     SECTION("one endpoint: exit 0, summary names the table, rows are in the catalog") {
@@ -121,7 +122,7 @@ TEST_CASE("flapi cache refresh: refreshes the selected caches once and exits", "
         std::ostringstream out;
         CacheRefreshOptions options;
         options.endpoints = {"/nums"};
-        REQUIRE(RunCacheRefreshCommand(cm, options, out) == 0);
+        REQUIRE(RunCacheRefreshCommand(cm, flapi::test::SharedDatabaseManager(), options, out) == 0);
         INFO(out.str());
         REQUIRE(out.str().find("\"nums_cache\"") != std::string::npos);
         REQUIRE(out.str().find("\"ok\"") != std::string::npos);
@@ -133,7 +134,7 @@ TEST_CASE("flapi cache refresh: refreshes the selected caches once and exits", "
         std::ostringstream out;
         CacheRefreshOptions options;
         options.all = true;
-        REQUIRE(RunCacheRefreshCommand(cm, options, out) == 1);
+        REQUIRE(RunCacheRefreshCommand(cm, flapi::test::SharedDatabaseManager(), options, out) == 1);
         INFO(out.str());
         REQUIRE(out.str().find("\"broken_cache\"") != std::string::npos);
         REQUIRE(out.str().find("\"failed\"") != std::string::npos);
@@ -145,13 +146,13 @@ TEST_CASE("flapi cache refresh: refreshes the selected caches once and exits", "
         std::ostringstream out;
         CacheRefreshOptions options;
         options.endpoints = {"/nope"};
-        REQUIRE(RunCacheRefreshCommand(cm, options, out) == 2);
+        REQUIRE(RunCacheRefreshCommand(cm, flapi::test::SharedDatabaseManager(), options, out) == 2);
     }
 
     SECTION("no selection is a usage error") {
         auto cm = catalog.config("");
         std::ostringstream out;
-        REQUIRE(RunCacheRefreshCommand(cm, CacheRefreshOptions{}, out) == 2);
+        REQUIRE(RunCacheRefreshCommand(cm, flapi::test::SharedDatabaseManager(), CacheRefreshOptions{}, out) == 2);
     }
 
     SECTION("a read-only configuration refuses to refresh") {
@@ -159,14 +160,14 @@ TEST_CASE("flapi cache refresh: refreshes the selected caches once and exits", "
         std::ostringstream out;
         CacheRefreshOptions options;
         options.all = true;
-        REQUIRE(RunCacheRefreshCommand(cm, options, out) == 2);
+        REQUIRE(RunCacheRefreshCommand(cm, flapi::test::SharedDatabaseManager(), options, out) == 2);
         REQUIRE(out.str().find("read-only") != std::string::npos);
     }
 }
 
 TEST_CASE("ducklake.read-only serves another process's cache and cannot change it", "[ducklake][read_only]") {
     SharedCatalog catalog("flapi_ducklake_reader");
-    auto db = DatabaseManager::getInstance();
+    auto db = flapi::test::SharedDatabaseManager();
     db->reset();
 
     // Writer: a one-shot refresh builds the cache, then releases the catalog.
@@ -175,7 +176,7 @@ TEST_CASE("ducklake.read-only serves another process's cache and cannot change i
         std::ostringstream out;
         CacheRefreshOptions options;
         options.endpoints = {"/nums"};
-        REQUIRE(RunCacheRefreshCommand(writer, options, out) == 0);
+        REQUIRE(RunCacheRefreshCommand(writer, flapi::test::SharedDatabaseManager(), options, out) == 0);
         db->reset();
     }
 
@@ -204,7 +205,7 @@ TEST_CASE("ducklake.read-only serves another process's cache and cannot change i
     }
 
     SECTION("the config service refuses cache mutations with 409") {
-        CacheConfigHandler handler(reader);
+        CacheConfigHandler handler(reader, flapi::test::SharedDatabaseManager());
         crow::request req;
         REQUIRE(handler.refreshCache(req, "/nums").code == 409);
         REQUIRE(handler.performGarbageCollection(req, "/nums").code == 409);

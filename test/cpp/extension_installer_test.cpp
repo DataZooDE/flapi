@@ -11,6 +11,7 @@
 #include "database_manager.hpp"
 #include "extension_installer.hpp"
 #include "test_utils.hpp"
+#include "shared_database_manager.hpp"
 
 #ifdef _WIN32
 #define setenv(name, value, overwrite) _putenv_s(name, value)
@@ -190,7 +191,7 @@ TEST_CASE("Offline mode fails fast on a missing extension and names the fix", "[
     TempTestConfig temp(baseConfig("duckdb:\n  default-extensions: [flapi_test_missing_ext]\n"), "ext_offline_missing");
     EnvGuard off("FLAPI_EXTENSIONS_OFFLINE", std::string("1"));
     auto cm = temp.createConfigManager();
-    auto db = DatabaseManager::getInstance();
+    auto db = flapi::test::SharedDatabaseManager();
     db->reset();
     try {
         db->initializeDBManagerFromConfig(cm);
@@ -211,7 +212,7 @@ TEST_CASE("Online mode still only warns about an extension it cannot load", "[ex
     EnvGuard off("FLAPI_EXTENSIONS_OFFLINE", std::nullopt);
     TempTestConfig temp(baseConfig("duckdb:\n  default-extensions: [flapi_test_missing_ext]\n"), "ext_online_missing");
     auto cm = temp.createConfigManager();
-    auto db = DatabaseManager::getInstance();
+    auto db = flapi::test::SharedDatabaseManager();
     db->reset();
     REQUIRE_NOTHROW(db->initializeDBManagerFromConfig(cm));
     db->reset();

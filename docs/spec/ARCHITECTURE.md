@@ -41,7 +41,7 @@ graph TB
 
     subgraph "Core Services"
         ConfigManager[ConfigManager<br/>Facade]
-        DatabaseManager[DatabaseManager<br/>Singleton]
+        DatabaseManager[DatabaseManager]
         CacheManager[CacheManager]
     end
 
@@ -113,7 +113,7 @@ Business logic for handling requests:
 ### Layer 4: Core Services
 Shared services and state management:
 - **ConfigManager** - Configuration facade (see [components/config-system.md](./components/config-system.md))
-- **DatabaseManager** - Singleton for DuckDB access (see [components/query-execution.md](./components/query-execution.md))
+- **DatabaseManager** - DuckDB access, one per server, injected (see [components/query-execution.md](./components/query-execution.md))
 - **CacheManager** - DuckLake caching (see [components/caching.md](./components/caching.md))
 
 ### Layer 5: Execution Layer
@@ -284,6 +284,8 @@ flAPI can be extended through:
 2. **Custom Validators** - Add validation types beyond built-in
 3. **Authentication Providers** - OIDC, custom token validation
 4. **Cache Strategies** - Custom refresh logic via templates
+5. **Embedding** - A C++ program runs flAPI on its own DuckDB instance with
+   `flapi::Embedder` (`src/include/embedder.hpp`); `examples/embed_host` is a working host
 
 ## Related Documentation
 

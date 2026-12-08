@@ -159,3 +159,27 @@ def test_a_configuration_error_stops_the_host(workdir):
     host.process.wait(timeout=30)
     assert host.stop() == 1
     assert "embed_host: Error while loading configuration, Details:" in host.log()
+
+
+def test_a_failing_connection_init_stops_the_host(workdir):
+    config = (workdir / "flapi.yaml").read_text()
+    config = config.replace("    properties: {}\n", "    properties: {}\n    init: SELECT * FROM no_such_table\n")
+    assert "no_such_table" in config
+    (workdir / "flapi.yaml").write_text(config)
+
+    host = EmbedHost(workdir, find_free_port()).start()
+    host.process.wait(timeout=30)
+    assert host.stop() == 1
+    assert "embed_host: Error creating database, Details: connection 'host' init:" in host.log()
+
+
+def test_a_port_in_use_stops_the_host(workdir):
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as held:
+        held.bind(("0.0.0.0", 0))
+        held.listen(1)
+        host = EmbedHost(workdir, held.getsockname()[1]).start()
+        host.process.wait(timeout=30)
+    assert host.stop() == 1
+    assert "embed_host: the server could not start:" in host.log()

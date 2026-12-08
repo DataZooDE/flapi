@@ -53,9 +53,9 @@ namespace {
 /// is. Read from CacheManager's in-memory stats, never from DuckLake, so the
 /// metrics endpoint stays cheap and works while the catalog is busy.
 crow::json::wvalue buildCacheMetricsJson(const std::shared_ptr<ConfigManager>& config_manager,
+                                         const std::shared_ptr<DatabaseManager>& db_manager,
                                          const std::string& endpoint_filter) {
     std::vector<crow::json::wvalue> rows;
-    auto db_manager = DatabaseManager::getInstance();
     auto cache_manager = db_manager ? db_manager->getCacheManager() : nullptr;
     if (!cache_manager) {
         return crow::json::wvalue(rows);
@@ -147,9 +147,9 @@ crow::json::wvalue buildCacheMetricsJson(const std::shared_ptr<ConfigManager>& c
 
 /// The cache catalog/schema/table a cached endpoint's serving template reads,
 /// exactly as the request path supplies them.
-void addCacheTargetParams(const std::shared_ptr<ConfigManager>& config_manager, const EndpointConfig& endpoint,
+void addCacheTargetParams(const std::shared_ptr<ConfigManager>& config_manager,
+                          const std::shared_ptr<DatabaseManager>& db_manager, const EndpointConfig& endpoint,
                           std::map<std::string, std::string>& params) {
-    auto db_manager = DatabaseManager::getInstance();
     if (auto cache_manager = db_manager ? db_manager->getCacheManager() : nullptr) {
         cache_manager->addQueryCacheParamsIfNecessary(config_manager, endpoint, params);
     }
@@ -191,7 +191,8 @@ void appendScriptIssues(const DatabaseManager::ScriptValidation& validation, con
 
 } // namespace
 
-crow::json::wvalue buildMetricsJson(const std::shared_ptr<ConfigManager>& config_manager, const std::string& filter) {
+crow::json::wvalue buildMetricsJson(const std::shared_ptr<ConfigManager>& config_manager,
+                                    const std::shared_ptr<DatabaseManager>& db_manager, const std::string& filter) {
     crow::json::wvalue metrics;
 
     // Tracing. Exported vs dropped is the signal that matters: a
@@ -233,7 +234,7 @@ crow::json::wvalue buildMetricsJson(const std::shared_ptr<ConfigManager>& config
     }
 
     metrics["requests"] = RuntimeMetrics::instance().toJson(filter);
-    metrics["caches"] = buildCacheMetricsJson(config_manager, filter);
+    metrics["caches"] = buildCacheMetricsJson(config_manager, db_manager, filter);
 
     return metrics;
 }
@@ -414,16 +415,19 @@ crow::json::wvalue FilesystemHandler::buildFileNode(const std::filesystem::path&
 }
 
 // SchemaHandler
-SchemaHandler::SchemaHandler(std::shared_ptr<ConfigManager> config_manager)
-    : config_manager_(config_manager) {}
+SchemaHandler::SchemaHandler(std::shared_ptr<ConfigManager> config_manager,
+                             std::shared_ptr<DatabaseManager> db_manager)
+    : config_manager_(config_manager), db_manager_(std::move(db_manager)) {}
 
 // TemplateHandler
-TemplateHandler::TemplateHandler(std::shared_ptr<ConfigManager> config_manager)
-    : config_manager_(config_manager) {}
+TemplateHandler::TemplateHandler(std::shared_ptr<ConfigManager> config_manager,
+                                 std::shared_ptr<DatabaseManager> db_manager)
+    : config_manager_(config_manager), db_manager_(std::move(db_manager)) {}
 
 // CacheConfigHandler
-CacheConfigHandler::CacheConfigHandler(std::shared_ptr<ConfigManager> config_manager)
-    : config_manager_(config_manager) {}
+CacheConfigHandler::CacheConfigHandler(std::shared_ptr<ConfigManager> config_manager,
+                                       std::shared_ptr<DatabaseManager> db_manager)
+    : config_manager_(config_manager), db_manager_(std::move(db_manager)) {}
 
 // EndpointConfigHandler
 EndpointConfigHandler::EndpointConfigHandler(std::shared_ptr<ConfigManager> config_manager)
@@ -438,14 +442,16 @@ ProjectConfigHandler::ProjectConfigHandler(std::shared_ptr<ConfigManager> config
 // ============================================================================
 
 ConfigService::ConfigService(std::shared_ptr<ConfigManager> config_manager,
-                           bool enabled,
-                           const std::string& auth_token)
+                             std::shared_ptr<DatabaseManager> db_manager,
+                             bool enabled,
+                             const std::string& auth_token)
     : config_manager(config_manager),
-      audit_handler_(std::make_unique<AuditLogHandler>(config_manager)),
+      db_manager(db_manager),
+      audit_handler_(std::make_unique<AuditLogHandler>(config_manager, db_manager)),
       filesystem_handler_(std::make_unique<FilesystemHandler>(config_manager)),
-      schema_handler_(std::make_unique<SchemaHandler>(config_manager)),
-      template_handler_(std::make_unique<TemplateHandler>(config_manager)),
-      cache_handler_(std::make_unique<CacheConfigHandler>(config_manager)),
+      schema_handler_(std::make_unique<SchemaHandler>(config_manager, db_manager)),
+      template_handler_(std::make_unique<TemplateHandler>(config_manager, db_manager)),
+      cache_handler_(std::make_unique<CacheConfigHandler>(config_manager, db_manager)),
       endpoint_handler_(std::make_unique<EndpointConfigHandler>(config_manager)),
       project_handler_(std::make_unique<ProjectConfigHandler>(config_manager)),
       doc_generator_(nullptr),
@@ -1210,7 +1216,7 @@ CROW_ROUTE(app, "/api/v1/_config/cache/audit")
 
             // ?endpoint=/path narrows the requests and caches blocks to one route / tool.
             const char* filter_param = req.url_params.get("endpoint");
-            crow::json::wvalue metrics = buildMetricsJson(config_manager, filter_param ? filter_param : "");
+            crow::json::wvalue metrics = buildMetricsJson(config_manager, db_manager, filter_param ? filter_param : "");
 
             // dumpJson, not dump(): crow prints doubles with 21 significant
             // digits, so a rounded 7.496 came out as 7.49600000000000044.
@@ -1231,7 +1237,7 @@ CROW_ROUTE(app, "/api/v1/_config/cache/audit")
             health["server"]["version"] = FLAPI_VERSION;
 
             // Database status
-            auto db_manager = DatabaseManager::getInstance();
+            auto db_manager = this->db_manager;
             health["database"]["status"] = db_manager ? "connected" : "disconnected";
             const bool database_fatal = DatabaseHealth::IsFatal();
             if (database_fatal) {
@@ -1380,8 +1386,9 @@ CROW_ROUTE(app, "/api/v1/_config/cache/audit")
 // AuditLogHandler Implementation
 // ============================================================================
 
-AuditLogHandler::AuditLogHandler(std::shared_ptr<ConfigManager> config_manager)
-    : config_manager_(config_manager) {}
+AuditLogHandler::AuditLogHandler(std::shared_ptr<ConfigManager> config_manager,
+                                 std::shared_ptr<DatabaseManager> db_manager)
+    : config_manager_(config_manager), db_manager_(std::move(db_manager)) {}
 
 namespace {
 // The audit query, falling back for a catalog whose audit table predates the
@@ -1420,7 +1427,7 @@ crow::response AuditLogHandler::getCacheAuditLog(const std::string& path) {
             return crow::response(400, "DuckLake not enabled");
         }
 
-        auto db_manager = DatabaseManager::getInstance();
+        auto db_manager = db_manager_;
         const std::string catalog = ducklake_config.alias;
         
         // Filter on the endpoint's own url-path, which is what each sync event
@@ -1442,7 +1449,7 @@ crow::response AuditLogHandler::getAllCacheAuditLogs(const std::string& table, c
             return crow::response(400, "DuckLake not enabled");
         }
 
-        auto db_manager = DatabaseManager::getInstance();
+        auto db_manager = db_manager_;
         const std::string catalog = ducklake_config.alias;
         
         std::string audit_query = buildAuditQuery(catalog, "", table, sync_type);
@@ -2945,7 +2952,7 @@ crow::response TemplateHandler::expandTemplate(const crow::request& req, const s
             if (!endpoint->cache.enabled || endpoint->cache.table.empty()) {
                 return crow::response(400, "Cache not enabled for this endpoint");
             }
-            auto db_manager = DatabaseManager::getInstance();
+            auto db_manager = db_manager_;
             auto cache_manager = db_manager ? db_manager->getCacheManager() : nullptr;
             if (!cache_manager || !config_manager_->getDuckLakeConfig().enabled) {
                 return crow::response(400, "DuckLake not enabled");
@@ -3130,7 +3137,7 @@ crow::response TemplateHandler::expandTemplate(const crow::request& req, const s
                 // 3. Validate SQL by expanding and checking with DuckDB
                 if (is_valid) {
                     try {
-                        addCacheTargetParams(config_manager_, *endpoint, params);
+                        addCacheTargetParams(config_manager_, db_manager_, *endpoint, params);
                         // Rendered as the serving path renders it: typed
                         // `{{ params.x }}` become `?` placeholders. The pasted
                         // rendering reported `c = ALFKI` binder errors for SQL
@@ -3149,7 +3156,7 @@ crow::response TemplateHandler::expandTemplate(const crow::request& req, const s
                         // as EXPLAIN does) inside a rolled-back transaction;
                         // nothing runs. A cached endpoint reading a cache that is
                         // not built yet is a warning, not an error.
-                        auto db_manager = DatabaseManager::getInstance();
+                        auto db_manager = db_manager_;
                         const auto cache_table = cacheTableOf(*config_manager_, *endpoint);
                         const auto validation = db_manager->validateScript(
                             prepared.sql, nullptr, cache_table ? &*cache_table : nullptr);
@@ -3186,7 +3193,7 @@ crow::response TemplateHandler::expandTemplate(const crow::request& req, const s
         // DatabaseManager::executeQueryOnce); without it a cached endpoint
         // expanded to `FROM ..` - the SQL a user reads to debug a cached
         // endpoint was not the SQL that runs.
-        addCacheTargetParams(config_manager_, *endpoint, params);
+        addCacheTargetParams(config_manager_, db_manager_, *endpoint, params);
         // Rendered as the serving path renders it (executeQueryOnce): a typed
         // `{{ params.x }}` is a `?` placeholder whose value is BOUND, listed in
         // `bindings`. Pasting the value in showed SQL that never runs -
@@ -3362,7 +3369,7 @@ crow::response TemplateHandler::testTemplate(const crow::request& req, const std
         }
 
         // Get database manager instance
-        auto db_manager = DatabaseManager::getInstance();
+        auto db_manager = db_manager_;
 
         // Execute the query with a limit for safety
         params["limit"] = "10";  // Force a limit for test queries
@@ -3703,7 +3710,7 @@ crow::response CacheConfigHandler::refreshCache(const crow::request& req, const 
             return refreshError(400, "Cache is not enabled for this endpoint", path);
         }
 
-        auto db_manager = DatabaseManager::getInstance();
+        auto db_manager = db_manager_;
         auto cache_manager = db_manager->getCacheManager();
         if (!cache_manager) {
             return refreshError(500, "Cache manager is not initialized", "");
@@ -3828,7 +3835,7 @@ crow::response CacheConfigHandler::dropCacheTable(const crow::request& req) {
                              "; only a table no endpoint uses can be dropped");
         }
     }
-    auto db_manager = DatabaseManager::getInstance();
+    auto db_manager = db_manager_;
     auto cache_manager = db_manager ? db_manager->getCacheManager() : nullptr;
     if (!cache_manager) {
         return error(500, "internal_error", "Cache manager is not initialized");
@@ -3902,7 +3909,7 @@ crow::response CacheConfigHandler::compactCache(const crow::request& req) {
             table = lookup.endpoint->cache.table;
         }
     }
-    auto db_manager = DatabaseManager::getInstance();
+    auto db_manager = db_manager_;
     auto cache_manager = db_manager ? db_manager->getCacheManager() : nullptr;
     if (!cache_manager) {
         return error(500, "internal_error", "Cache manager is not initialized");
@@ -3948,7 +3955,7 @@ crow::response CacheConfigHandler::performGarbageCollection(const crow::request&
             return crow::response(400, "Cache is not enabled for this endpoint");
         }
 
-        auto db_manager = DatabaseManager::getInstance();
+        auto db_manager = db_manager_;
         auto cache_manager = db_manager->getCacheManager();
         if (!cache_manager) {
             return crow::response(500, "Cache manager is not initialized");
@@ -4029,7 +4036,7 @@ crow::response SchemaHandler::getSchema(const crow::request& req) {
                       << ", connection: " << specific_connection;
         
         // Get database manager instance
-        auto db_manager = DatabaseManager::getInstance();
+        auto db_manager = db_manager_;
         if (!db_manager) {
             CROW_LOG_ERROR << "DatabaseManager instance is null";
             return crow::response(500, "Internal server error: Database manager not initialized");
@@ -4343,7 +4350,7 @@ crow::response SchemaHandler::refreshSchema(const crow::request& req) {
         CROW_LOG_INFO << "Schema refresh requested";
         
         // Get database manager instance
-        auto db_manager = DatabaseManager::getInstance();
+        auto db_manager = db_manager_;
         if (!db_manager) {
             CROW_LOG_ERROR << "DatabaseManager instance is null during schema refresh";
             return crow::response(500, "Internal server error: Database manager not initialized");

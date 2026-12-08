@@ -252,14 +252,8 @@ bool CredentialManager::hasAzureCredentials() const {
     return _azure_credentials.has_value();
 }
 
-bool CredentialManager::configureDuckDB() {
-    auto db_manager = DatabaseManager::getInstance();
-    if (!db_manager) {
-        CROW_LOG_WARNING << "CredentialManager::configureDuckDB: DatabaseManager not initialized";
-        return false;
-    }
-
-    auto conn = db_manager->getConnection();
+bool CredentialManager::configureDuckDB(DatabaseManager& db_manager) {
+    auto conn = db_manager.getConnection();
     if (!conn) {
         CROW_LOG_WARNING << "CredentialManager::configureDuckDB: Could not get DuckDB connection";
         return false;

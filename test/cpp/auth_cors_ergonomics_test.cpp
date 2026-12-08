@@ -150,7 +150,7 @@ TEST_CASE("401 challenges name the endpoint's scheme and carry a JSON body", "[a
     temp.writeEndpoint("p.yaml", endpointYaml("/p", ""));
     auto cm = temp.createConfigManager();
     AuthMiddleware middleware;
-    middleware.initialize(cm);
+    middleware.initialize(cm, nullptr);
 
     auto none = call(middleware, "/p", "");
     REQUIRE(none.code == 401);
@@ -179,7 +179,7 @@ TEST_CASE("An auth block with only roles inherits the global credentials", "[aut
     REQUIRE(ep->auth.roles == std::vector<std::string>{"admin"});
 
     AuthMiddleware middleware;
-    middleware.initialize(cm);
+    middleware.initialize(cm, nullptr);
     REQUIRE(call(middleware, "/admin", token({"admin"})).code == 200);
     REQUIRE(call(middleware, "/admin", token({"reader"})).code == 403);
     REQUIRE(call(middleware, "/admin", "").code == 401);

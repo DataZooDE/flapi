@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include "shared_database_manager.hpp"
 
 using namespace flapi;
 namespace fs = std::filesystem;
@@ -68,11 +69,11 @@ connections:
         config_manager = std::make_shared<ConfigManager>(config_path);
         config_manager->loadConfig();
         
-        db_manager = DatabaseManager::getInstance();
+        db_manager = flapi::test::SharedDatabaseManager();
         db_manager->initializeDBManagerFromConfig(config_manager);
         
         // Create schema handler
-        schema_handler = std::make_unique<SchemaHandler>(config_manager);
+        schema_handler = std::make_unique<SchemaHandler>(config_manager, db_manager);
     }
 
     void TearDown() {

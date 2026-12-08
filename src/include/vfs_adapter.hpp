@@ -237,6 +237,18 @@ class DatabaseInstance;
 
 namespace flapi {
 
+class DatabaseManager;
+
+/**
+ * The database DuckDBVFSProvider reads remote files through once it is running
+ * (its secrets and httpfs settings apply), instead of the bootstrap instance.
+ * Process-wide because the file providers are: set by DatabaseManager when it
+ * finishes initialising and cleared when it closes. Holds no ownership.
+ */
+void SetVfsDatabase(const std::shared_ptr<DatabaseManager>& db_manager);
+/// Clears the VFS database if it is `db_manager` (or already gone).
+void ClearVfsDatabase(const DatabaseManager* db_manager);
+
 /**
  * File provider implementation using DuckDB's virtual file system.
  * Supports remote storage via httpfs extension (S3, GCS, Azure, HTTP/HTTPS).

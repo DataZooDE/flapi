@@ -8,6 +8,10 @@
 #include "duckdb.h"
 
 namespace flapi {
+class DatabaseManager;
+}
+
+namespace flapi {
 
 /**
  * Credential type for cloud providers.
@@ -147,7 +151,7 @@ public:
      *
      * @return true if configuration was successful
      */
-    bool configureDuckDB();
+    bool configureDuckDB(DatabaseManager& db_manager);
 
     /**
      * Apply the credentials to an existing connection (used for the bootstrap

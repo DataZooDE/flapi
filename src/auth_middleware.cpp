@@ -469,9 +469,10 @@ std::optional<SecretUser> AwsHelper::findUser(const std::string& secret_name, co
 }
 
 // ------------------------------------------------------------------------------------------------
-void AuthMiddleware::initialize(std::shared_ptr<ConfigManager> config_manager) {
+void AuthMiddleware::initialize(std::shared_ptr<ConfigManager> config_manager,
+                                std::shared_ptr<DatabaseManager> db_manager) {
     this->config_manager = config_manager;
-    this->db_manager = DatabaseManager::getInstance();
+    this->db_manager = std::move(db_manager);
     this->aws_helper = std::make_shared<AwsHelper>(db_manager);
 
     initializeAwsSecretsManager();

@@ -210,17 +210,21 @@ struct WriteResult {
 
 ## DatabaseManager
 
-`DatabaseManager` (src/database_manager.cpp) is a singleton that manages DuckDB connections.
-
-### Singleton Pattern
+`DatabaseManager` (src/database_manager.cpp) manages the DuckDB instance and its connections.
+There is no global one: the server (or `flapi::Embedder`) creates it and passes it to the
+components that need it.
 
 ```cpp
 class DatabaseManager : public std::enable_shared_from_this<DatabaseManager> {
 public:
-    static std::shared_ptr<DatabaseManager> getInstance();
-
     DatabaseManager(const DatabaseManager&) = delete;
     DatabaseManager& operator=(const DatabaseManager&) = delete;
+
+    // Opens the database the configuration names.
+    void initializeDBManagerFromConfig(std::shared_ptr<ConfigManager> config_manager);
+    // Uses a DuckDB instance a host program opened (flapi::Embedder).
+    void initializeDBManagerFromHostDatabase(std::shared_ptr<ConfigManager> config_manager,
+                                             duckdb::DuckDB& host_db);
 
 private:
     duckdb_database db;
@@ -465,6 +469,6 @@ the ambient context there is either absent or stale from an unrelated request.
 
 ## Related Documentation
 
-- [DESIGN_DECISIONS.md](../DESIGN_DECISIONS.md#1-singleton-pattern-for-databasemanager) - Why singleton
+- [DESIGN_DECISIONS.md](../DESIGN_DECISIONS.md#1-one-injected-databasemanager-no-singleton) - Why it is injected
 - [DESIGN_DECISIONS.md](../DESIGN_DECISIONS.md#4-mustache-for-sql-templates) - Why Mustache
 - [caching.md](./caching.md) - Cache query execution

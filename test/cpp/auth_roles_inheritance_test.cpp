@@ -111,7 +111,7 @@ TEST_CASE("REST auth.roles is parsed and enforced: 401 vs 403 vs 200", "[auth][r
     REQUIRE(ep->auth.roles == std::vector<std::string>{"admin"});
 
     AuthMiddleware middleware;
-    middleware.initialize(cm);
+    middleware.initialize(cm, nullptr);
 
     SECTION("no credentials -> 401") {
         auto out = call(middleware, "/admin", "");
@@ -162,7 +162,7 @@ TEST_CASE("REST auth.roles applies to bearer tokens too", "[auth][roles]") {
     REQUIRE(ep->auth.type == "bearer");
 
     AuthMiddleware middleware;
-    middleware.initialize(cm);
+    middleware.initialize(cm, nullptr);
 
     const auto admin = bearerToken("a-long-enough-test-secret", "tests", "ann", {"admin"});
     const auto user = bearerToken("a-long-enough-test-secret", "tests", "ben", {"user"});
@@ -183,7 +183,7 @@ TEST_CASE("auth type jwt on an in-code endpoint is dispatched as bearer", "[auth
     cm->addEndpoint(ep);
 
     AuthMiddleware middleware;
-    middleware.initialize(cm);
+    middleware.initialize(cm, nullptr);
     const auto token = bearerToken("a-long-enough-test-secret", "tests", "ann", {"x"});
     auto out = call(middleware, "/jwt", "Bearer " + token);
     REQUIRE(out.authenticated);
@@ -230,7 +230,7 @@ auth:
     }
 
     AuthMiddleware middleware;
-    middleware.initialize(cm);
+    middleware.initialize(cm, nullptr);
 
     SECTION("inheriting endpoint: 401 without, 403 wrong role, 200 right role") {
         REQUIRE(call(middleware, "/inherits", "").code == 401);
@@ -295,7 +295,7 @@ TEST_CASE("An auth block without enabled is on when it configures authentication
         REQUIRE_FALSE(cm->getEndpointForPathAndMethod("/empty", "GET")->auth.enabled);
 
         AuthMiddleware middleware;
-        middleware.initialize(cm);
+        middleware.initialize(cm, nullptr);
         REQUIRE(call(middleware, "/typed", "").code == 401);
         REQUIRE(call(middleware, "/typed", basicHeader("ivan", "ivan-pw")).code == 200);
         REQUIRE(call(middleware, "/off", "").code == 200);
@@ -317,7 +317,7 @@ auth:
         REQUIRE(own->auth.enabled);
         REQUIRE(own->auth.declared);
         AuthMiddleware middleware;
-        middleware.initialize(cm);
+        middleware.initialize(cm, nullptr);
         REQUIRE(call(middleware, "/own", "").code == 401);
     }
     SECTION("a global block without enabled") {
@@ -336,7 +336,7 @@ auth:
         REQUIRE(ep->auth.enabled);
         REQUIRE(ep->auth.inherited);
         AuthMiddleware middleware;
-        middleware.initialize(cm);
+        middleware.initialize(cm, nullptr);
         REQUIRE(call(middleware, "/e", "").code == 401);
         REQUIRE(call(middleware, "/e", basicHeader("gina", "gina-pw")).code == 200);
     }

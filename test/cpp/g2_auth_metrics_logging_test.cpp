@@ -166,7 +166,7 @@ TEST_CASE("Basic auth: a reloaded config with a new password invalidates the cac
     temp.writeEndpoint("secure.yaml", basicEndpoint(pbkdf2Hash("first", "salt-one-16bytes", 1000)));
     auto cm = temp.createConfigManager();
     AuthMiddleware middleware;
-    middleware.initialize(cm);
+    middleware.initialize(cm, nullptr);
 
     REQUIRE(callBasic(middleware, "/secure", basicHeader("alice", "first")) == 200);
     REQUIRE(PasswordVerificationCache::instance().size() >= 1);

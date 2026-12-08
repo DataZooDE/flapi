@@ -209,7 +209,7 @@ The MCP server exposes two categories of tools:
 
 ### First Connection
 
-**MCP Endpoint:** `POST /mcp/jsonrpc`
+**MCP Endpoint:** `POST /mcp/jsonrpc`, also served at `POST /mcp` (the same endpoint; `GET` and `DELETE` behave the same on both)
 
 To establish a session, send an `initialize` request:
 

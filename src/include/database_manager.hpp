@@ -10,6 +10,10 @@
 
 #include "duckdb/main/secret/secret_manager.hpp"
 
+namespace duckdb {
+class DuckDB;
+}
+
 #include "config_manager.hpp"
 #include "cache_manager.hpp"
 #include "sql_template_processor.hpp"
@@ -48,8 +52,6 @@ public:
     DatabaseManager(const DatabaseManager&) = delete; 
     DatabaseManager& operator=(const DatabaseManager&) = delete; 
 
-    static std::shared_ptr<DatabaseManager> getInstance(); // Singleton access method
-
     // Check if the database has been initialized
     bool isInitialized() const;
 
@@ -64,6 +66,13 @@ public:
     void shutdown();
 
     void initializeDBManagerFromConfig(std::shared_ptr<ConfigManager> config_manager);
+
+    /// As initializeDBManagerFromConfig, on a DuckDB instance the host opened and
+    /// owns (flapi::Embedder): nothing is opened, and the instance's open-time
+    /// settings, TimeZone and extension directory are left as the host set them.
+    /// flAPI shares the DatabaseInstance, so it stays valid while flAPI uses it.
+    void initializeDBManagerFromHostDatabase(std::shared_ptr<ConfigManager> config_manager,
+                                             duckdb::DuckDB& host_db);
 
     /// duckdb-hardening (#253). Called once, at the very end of startup - after the
     /// DuckLake ATTACH, credential setup and the APIServer's own init statements are
@@ -260,6 +269,11 @@ private:
 
     // Shared by reset() and shutdown(). Requires db_mutex to be held.
     void closeDatabaseLocked(bool graceful);
+    // Everything initialisation does once `db` is open. Requires db_mutex to be held.
+    void initializeOpenDatabaseLocked(std::shared_ptr<ConfigManager> config_manager);
+
+    // The instance is the host's (initializeDBManagerFromHostDatabase).
+    bool host_owned_ = false;
 
     duckdb_database db; // Database handle
 

@@ -359,6 +359,7 @@ add_library(flapi-lib STATIC
     src/bundle_locator.cpp
     src/auth_middleware.cpp
     src/embedder.cpp
+    src/server_startup.cpp
     src/cache_manager.cpp
     src/cache_refresh_command.cpp
     src/database_health.cpp

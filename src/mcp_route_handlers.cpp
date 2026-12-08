@@ -1,4 +1,5 @@
 #include "mcp_route_handlers.hpp"
+#include "mcp_constants.hpp"
 #include "template_secrets.hpp"
 #include "request_context.hpp"
 #include "trace_context.hpp"
@@ -439,10 +440,8 @@ void MCPRouteHandlers::registerRoutes(flapi::FlapiApp& app, int port) {
     CROW_LOG_INFO << "Registering MCP routes with application...";
     CROW_LOG_INFO << "MCP Route Handlers registerRoutes called - tools: " << tool_definitions_.size() << ", resources: " << resource_definitions_.size();
 
-    // MCP JSON-RPC endpoint (main protocol endpoint)
-    CROW_ROUTE(app, "/mcp/jsonrpc")
-        .methods("POST"_method)
-        ([this](const crow::request& req) -> crow::response {
+    // MCP JSON-RPC endpoint (main protocol endpoint), registered below.
+    const auto handle_jsonrpc = [this](const crow::request& req) -> crow::response {
             try {
                 CROW_LOG_DEBUG << "MCP JSON-RPC route handler called";
 
@@ -628,7 +627,7 @@ void MCPRouteHandlers::registerRoutes(flapi::FlapiApp& app, int port) {
                 CROW_LOG_ERROR << "Error handling MCP request: " << e.what();
                 return createJsonRpcErrorResponse("", -32603, "Internal JSON-RPC error: " + std::string(e.what()), std::nullopt);
             }
-        });
+        };
 
     // RFC 9728 OAuth 2.0 Protected Resource Metadata. Lets a standard OAuth
     // client (Claude, VS Code, Goose, ...) discover which authorization server
@@ -696,18 +695,14 @@ void MCPRouteHandlers::registerRoutes(flapi::FlapiApp& app, int port) {
 
     // GET on the MCP endpoint would be the legacy SSE stream, which flAPI does
     // not implement; the 2026-07-28 transport also removed it. Respond 405.
-    CROW_ROUTE(app, "/mcp/jsonrpc")
-        .methods("GET"_method)
-        ([]() -> crow::response {
+    const auto handle_get = []() -> crow::response {
             crow::response resp(405);
             resp.set_header("Allow", "POST, DELETE");
             return resp;
-        });
+        };
 
     // MCP session cleanup endpoint (DELETE request to close session)
-    CROW_ROUTE(app, "/mcp/jsonrpc")
-        .methods("DELETE"_method)
-        ([this](const crow::request& req) -> crow::response {
+    const auto handle_delete = [this](const crow::request& req) -> crow::response {
             try {
                 CROW_LOG_DEBUG << "MCP session cleanup endpoint called";
 
@@ -751,7 +746,15 @@ void MCPRouteHandlers::registerRoutes(flapi::FlapiApp& app, int port) {
                 error_response["error"]["message"] = std::string("Internal error during session cleanup: ") + e.what();
                 return crow::response(500, error_response.dump());
             }
-        });
+        };
+
+    // The MCP endpoint answers at /mcp, the path MCP clients expect, and at
+    // /mcp/jsonrpc, where it has always been.
+    for (const char* path : mcp::constants::kMcpEndpointPaths) {
+        app.route_dynamic(path).methods("POST"_method)(handle_jsonrpc);
+        app.route_dynamic(path).methods("GET"_method)(handle_get);
+        app.route_dynamic(path).methods("DELETE"_method)(handle_delete);
+    }
 
     // Try to refresh MCP entities now that configuration should be loaded
     refreshMCPEntities();

@@ -275,18 +275,17 @@ bool DirectoryEmbedFileSystem::FileExists(const std::string& filename,
     return _local->FileExists(MapPath(filename), opener);
 }
 
-bool RegisterEmbeddedFileSystem(const std::string& config_dir) {
+bool RegisterEmbeddedFileSystem(DatabaseManager& db_manager, const std::string& config_dir) {
     auto entries = FileProviderFactory::GetBundleContents();
     if (entries == nullptr && config_dir.empty()) {
         return false;
     }
 
-    auto dbm = DatabaseManager::getInstance();
-    if (!dbm || !dbm->isInitialized()) {
+    if (!db_manager.isInitialized()) {
         return false;
     }
 
-    auto conn = dbm->getConnection();
+    auto conn = db_manager.getConnection();
     if (conn == nullptr) {
         return false;
     }

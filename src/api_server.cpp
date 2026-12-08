@@ -97,7 +97,7 @@ APIServer::APIServer(std::shared_ptr<ConfigManager> cm,
     CROW_LOG_INFO << "APIServer MCP Route Handlers status: " << (mcpRouteHandlers ? "initialized" : "failed to initialize");
 
     // Initialize ConfigService with token authentication
-    configService = std::make_shared<ConfigService>(configManager, config_service_enabled, config_service_token);
+    configService = std::make_shared<ConfigService>(configManager, dbManager, config_service_enabled, config_service_token);
     
     createApp();
     setupRoutes();
@@ -116,7 +116,7 @@ void APIServer::createApp()
     // Configure middlewares
     app.get_middleware<RequestContextMiddleware>().setConfigManager(configManager);
     app.get_middleware<RateLimitMiddleware>().setConfig(configManager);
-    app.get_middleware<AuthMiddleware>().initialize(configManager);
+    app.get_middleware<AuthMiddleware>().initialize(configManager, dbManager);
 }
 
 void APIServer::setupRoutes() {

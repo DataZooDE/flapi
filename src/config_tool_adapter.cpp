@@ -728,7 +728,7 @@ ConfigToolResult ConfigToolAdapter::executeGetSchema(const crow::json::wvalue& a
     if (!db_manager_) {
         return createErrorResult(-32603, "Database service unavailable");
     }
-    SchemaHandler handler(config_manager_);
+    SchemaHandler handler(config_manager_, db_manager_);
     return fromHandler("flapi_get_schema", handler.getSchema(handlerRequest()));
 }
 
@@ -741,7 +741,7 @@ ConfigToolResult ConfigToolAdapter::executeRefreshSchema(const crow::json::wvalu
     if (!db_manager_) {
         return createErrorResult(-32603, "Database service unavailable");
     }
-    SchemaHandler handler(config_manager_);
+    SchemaHandler handler(config_manager_, db_manager_);
     return fromHandler("flapi_refresh_schema", handler.refreshSchema(handlerRequest()));
 }
 
@@ -773,7 +773,7 @@ ConfigToolResult ConfigToolAdapter::executeGetTemplate(const crow::json::wvalue&
     const auto secrets =
         collectTemplateSecrets(config_manager_.get(), *resolved, no_params);
 
-    TemplateHandler handler(config_manager_);
+    TemplateHandler handler(config_manager_, db_manager_);
     return fromHandler("flapi_get_template",
                        handler.getEndpointTemplateBySlug(handlerRequest(),
                                                          resolved->getSlug()), &secrets);
@@ -816,7 +816,7 @@ ConfigToolResult ConfigToolAdapter::executeUpdateTemplate(const crow::json::wval
     const auto secrets =
         collectTemplateSecrets(config_manager_.get(), *resolved, no_params);
 
-    TemplateHandler handler(config_manager_);
+    TemplateHandler handler(config_manager_, db_manager_);
     return fromHandler("flapi_update_template",
                        handler.updateEndpointTemplateBySlug(handlerRequest(payload.dump()), slug), &secrets);
 }
@@ -866,7 +866,7 @@ ConfigToolResult ConfigToolAdapter::executeExpandTemplate(const crow::json::wval
         secrets = collectTemplateSecrets(config_manager_.get(), *ep, rendered_params);
     }
 
-    TemplateHandler handler(config_manager_);
+    TemplateHandler handler(config_manager_, db_manager_);
     return fromHandler("flapi_expand_template",
                        handler.expandTemplateBySlug(handlerRequest(payload.dump()), slug), &secrets);
 }
@@ -914,7 +914,7 @@ ConfigToolResult ConfigToolAdapter::executeTestTemplate(const crow::json::wvalue
         secrets = collectTemplateSecrets(config_manager_.get(), *ep, rendered_params);
     }
 
-    TemplateHandler handler(config_manager_);
+    TemplateHandler handler(config_manager_, db_manager_);
     return fromHandler("flapi_test_template",
                        handler.testTemplateBySlug(handlerRequest(payload.dump()), slug), &secrets);
 }
@@ -1456,7 +1456,7 @@ ConfigToolResult ConfigToolAdapter::executeGetCacheStatus(const crow::json::wval
         secrets = collectTemplateSecrets(config_manager_.get(), *ep, no_params);
     }
 
-    CacheConfigHandler handler(config_manager_);
+    CacheConfigHandler handler(config_manager_, db_manager_);
     return fromHandler("flapi_get_cache_status",
                        handler.getCacheConfig(handlerRequest(), endpoint_path), &secrets);
 }
@@ -1481,7 +1481,7 @@ ConfigToolResult ConfigToolAdapter::executeRefreshCache(const crow::json::wvalue
         secrets = collectTemplateSecrets(config_manager_.get(), *ep, no_params);
     }
 
-    CacheConfigHandler handler(config_manager_);
+    CacheConfigHandler handler(config_manager_, db_manager_);
     return fromHandler("flapi_refresh_cache",
                        handler.refreshCache(handlerRequest(), endpoint_path), &secrets);
 }
@@ -1507,7 +1507,7 @@ ConfigToolResult ConfigToolAdapter::executeGetCacheAudit(const crow::json::wvalu
         secrets = collectTemplateSecrets(config_manager_.get(), *ep, no_params);
     }
 
-    AuditLogHandler handler(config_manager_);
+    AuditLogHandler handler(config_manager_, db_manager_);
     return fromHandler("flapi_get_cache_audit",
                        handler.getCacheAuditLog(endpoint_path), &secrets);
 }
@@ -1521,7 +1521,7 @@ ConfigToolResult ConfigToolAdapter::executeGetMetrics(const crow::json::wvalue& 
     if (!error_msg.empty()) {
         return createErrorResult(-32602, error_msg);
     }
-    return ConfigToolResult{true, QueryResult::dumpJson(buildMetricsJson(config_manager_, filter)), "", 0};
+    return ConfigToolResult{true, QueryResult::dumpJson(buildMetricsJson(config_manager_, db_manager_, filter)), "", 0};
 }
 
 ConfigToolResult ConfigToolAdapter::executeRunCacheGC(const crow::json::wvalue& args) {
@@ -1550,7 +1550,7 @@ ConfigToolResult ConfigToolAdapter::executeRunCacheGC(const crow::json::wvalue& 
         secrets = collectTemplateSecrets(config_manager_.get(), *ep, no_params);
     }
 
-    CacheConfigHandler handler(config_manager_);
+    CacheConfigHandler handler(config_manager_, db_manager_);
     return fromHandler("flapi_run_cache_gc",
                        handler.performGarbageCollection(handlerRequest(), endpoint_path), &secrets);
 }
