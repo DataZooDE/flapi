@@ -1106,6 +1106,8 @@ protected:
     DuckDBConfig duckdb_config;
     TemplateConfig template_config;
     std::vector<std::string> registered_endpoint_extension_keys_;
+    // Throws when mcp.path or the /mcp/jsonrpc alias is a configured endpoint's url-path.
+    void checkMcpPathAgainstEndpoints() const;
     HttpsConfig https_config;
     CorsConfig cors_config;
     GlobalHeartbeatConfig global_heartbeat_config;

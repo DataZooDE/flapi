@@ -647,7 +647,7 @@ void MCPRouteHandlers::registerRoutes(flapi::FlapiApp& app, int port) {
                 ? (std::string(req.get_header_value("X-Forwarded-Proto").empty() ? "http" : req.get_header_value("X-Forwarded-Proto"))
                    + "://"
                    + (req.get_header_value("Host").empty() ? ("localhost:" + std::to_string(port_)) : req.get_header_value("Host"))
-                   + "/mcp/jsonrpc")
+                   + config_manager_->getMCPConfig().path)
                 : auth.canonical_resource_uri;
             crow::json::wvalue servers = crow::json::wvalue::list();
             servers[0] = auth.oidc->issuer_url;

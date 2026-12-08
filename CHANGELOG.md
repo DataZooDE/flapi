@@ -22,6 +22,18 @@ All notable changes to flAPI are documented here. Versions follow `vYY.MM.DD` (t
 - **`template.endpoint-extension-keys`** registers top-level endpoint-file keys another tool reads
   (in code: `ConfigManager::registerEndpointExtensionKey()`); flAPI ignores them and strict mode
   accepts them.
+- **MCP is served at `/mcp`, configurable with `mcp.path`.** `/mcp/jsonrpc` keeps answering as an
+  alias. `mcp.path` must be a plain URL path (no trailing `/`, no empty, `.` or `..` segment), not one
+  of flAPI's own routes (`/health`, `/doc`, `/config`, `/api/v1/_config`, `/.well-known`, `/mcp/health`,
+  ...), and neither it nor `/mcp/jsonrpc` may be an endpoint's `url-path`.
+- **`flapi::Embedder`** runs flAPI inside a C++ host program on the host's own DuckDB instance,
+  with the host's routes registered next to flAPI's (`src/include/embedder.hpp`,
+  `examples/embed_host`).
+
+### Changes
+
+- The RFC 9728 `/.well-known/oauth-protected-resource` document names `mcp.path` (default
+  `/mcp`) as the `resource`, not `/mcp/jsonrpc`, unless `mcp.auth.canonical-resource-uri` is set.
 
 ### Security
 
@@ -48,6 +60,10 @@ All notable changes to flAPI are documented here. Versions follow `vYY.MM.DD` (t
   `"alg": "RS256"` no longer accepts RS384/RS512 tokens.
 - Endpoint files with keys flAPI does not read now log a warning per key at load. Fix the typo, or
   list keys another tool reads in `template.endpoint-extension-keys`.
+- **An endpoint whose `url-path` is `/mcp` now stops startup**: MCP answers there by default and
+  would hide it. Change the endpoint's `url-path`, or move MCP with `mcp.path`.
+- An OAuth client that pinned the protected resource to `.../mcp/jsonrpc` should connect to
+  `.../mcp`, or set `mcp.auth.canonical-resource-uri`.
 
 ## v26.11.26 — auth.* identity values stay inside their SQL literal, OIDC works again, and a task guide for every feature
 

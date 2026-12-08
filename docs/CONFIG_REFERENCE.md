@@ -701,7 +701,7 @@ Configures the Model Context Protocol (MCP) server.
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `mcp.enabled` | boolean | `true` | Enable MCP server |
-| `mcp.path` | string | `/mcp` | URL path of the MCP JSON-RPC endpoint: `/` followed by letters, digits, `-`, `_`, `.` or `/`. `/mcp/jsonrpc` always answers as well |
+| `mcp.path` | string | `/mcp` | URL path of the MCP JSON-RPC endpoint: `/` followed by letters, digits, `-`, `_`, `.` or `/`, with no trailing `/` and no empty, `.` or `..` segment. Not one of flAPI's own routes (`/health`, `/doc`, `/doc.yaml`, `/config`, `/api/v1/_config`, `/api/v1/doc.yaml`, `/.well-known`, `/mcp/health`, or anything below them), and neither it nor `/mcp/jsonrpc` may be an endpoint's `url-path`; each stops startup. `/mcp/jsonrpc` always answers as well. The RFC 9728 `/.well-known/oauth-protected-resource` document names it as the `resource` (unless `mcp.auth.canonical-resource-uri` is set) |
 | `mcp.instructions` | string | - | Inline instructions for LLM clients |
 | `mcp.instructions-file` | string | - | Path to instructions markdown file |
 | `mcp.strict-descriptions` | boolean | `false` | Reject tool descriptions containing control characters, JSON-breakout patterns, or role-override phrases ("ignore previous instructions") at config-load time |
