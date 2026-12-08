@@ -701,13 +701,14 @@ Configures the Model Context Protocol (MCP) server.
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `mcp.enabled` | boolean | `true` | Enable MCP server |
+| `mcp.path` | string | `/mcp` | URL path of the MCP JSON-RPC endpoint: `/` followed by letters, digits, `-`, `_`, `.` or `/`. `/mcp/jsonrpc` always answers as well |
 | `mcp.instructions` | string | - | Inline instructions for LLM clients |
 | `mcp.instructions-file` | string | - | Path to instructions markdown file |
 | `mcp.strict-descriptions` | boolean | `false` | Reject tool descriptions containing control characters, JSON-breakout patterns, or role-override phrases ("ignore previous instructions") at config-load time |
 
 > **MCP has no port or host of its own.** It is served by the same server as the
 > REST API, on the HTTP port and host (`http-port`, `-p/--port`/`FLAPI_PORT`,
-> `--host`/`FLAPI_HOST`), at `/mcp/jsonrpc`. `mcp.port`, `mcp.host` and
+> `--host`/`FLAPI_HOST`), at `mcp.path` (default `/mcp`) and at `/mcp/jsonrpc`. `mcp.port`, `mcp.host` and
 > `mcp.allow-list-changed-notifications` were documented in earlier versions but
 > never took effect; flAPI now logs a warning when any of them is set.
 

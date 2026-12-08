@@ -72,6 +72,8 @@ private:
     void finish(crow::response& res, context& ctx);
 
     std::shared_ptr<ConfigManager> config_manager_;
+    // mcp.path: requests to it (or /mcp/jsonrpc) carry SEP-414 trace context in the body.
+    std::string mcp_path_ = "/mcp";
     // Copied at bootstrap so the hot path touches no shared_ptr and no config
     // lookup. Route exclusion is matched against the raw path.
     std::vector<std::string> excluded_routes_;

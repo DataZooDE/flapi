@@ -541,6 +541,9 @@ struct MCPAuthConfig {
 
 struct MCPConfig {
     bool enabled = true;
+    // Where the MCP JSON-RPC endpoint is served (mcp.path). /mcp/jsonrpc always
+    // answers as well, where flAPI served it before the path was configurable.
+    std::string path = "/mcp";
     MCPAuthConfig auth;
     std::string instructions;           // Inline instructions content
     std::string instructions_file;      // Path to markdown file (optional)

@@ -17,7 +17,8 @@ user-invocable: false
 
 **flAPI:** v26.11.26 | **Skill:** Develop | **See also:** `flapi-rest`, `flapi-auth`, `flapi-live-config`, `flapi-testing`, `flapi-operate`
 
-MCP is served on the **same port as REST**, at `POST /mcp/jsonrpc` (JSON-RPC 2.0).
+MCP is served on the **same port as REST**, at `POST /mcp` (JSON-RPC 2.0; `mcp.path` moves it)
+and always at `POST /mcp/jsonrpc` too.
 An endpoint YAML with an `mcp-tool:` block is a tool. If it also has `url-path:`, it is a
 REST endpoint too. One SQL template serves both.
 
@@ -190,6 +191,7 @@ connections:
       ATTACH IF NOT EXISTS './data/northwind.sqlite' AS nw (TYPE sqlite, READ_ONLY);
 mcp:
   enabled: true                      # default true
+  path: /mcp                         # default /mcp; /mcp/jsonrpc always answers too
   instructions-file: ./mcp_instructions.md   # relative to flapi.yaml; `instructions:` inline wins over it
   strict-descriptions: true          # refuse to start on a flagged description
   page-size: 0                       # >0 paginates tools/list etc. with nextCursor

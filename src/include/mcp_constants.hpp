@@ -11,9 +11,9 @@ constexpr const char* JSONRPC_VERSION = "2.0";
 constexpr const char* MCP_SESSION_HEADER = "Mcp-Session-Id";
 constexpr int DEFAULT_SESSION_TIMEOUT_MINUTES = 30;
 
-// The paths the MCP JSON-RPC endpoint answers at: /mcp, where MCP clients look
-// for it, and /mcp/jsonrpc, where flAPI has always served it.
-inline constexpr std::array<const char*, 2> kMcpEndpointPaths = {"/mcp", "/mcp/jsonrpc"};
+// The MCP JSON-RPC endpoint answers at mcp.path (default /mcp) and always at
+// this path too, where flAPI served it before mcp.path existed.
+constexpr const char* MCP_LEGACY_PATH = "/mcp/jsonrpc";
 
 // MCP Protocol Version Constants
 constexpr const char* MCP_LATEST_PROTOCOL_VERSION = "2025-11-25";

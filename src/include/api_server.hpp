@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 
 #include <crow.h>
 #include "crow/middlewares/cors.h"
@@ -30,10 +31,13 @@ class HeartbeatWorker; // forward declaration
 class APIServer 
 {
 public:
-    explicit APIServer(std::shared_ptr<ConfigManager> config_manager, 
-                      std::shared_ptr<DatabaseManager> db_manager, 
+    /// `host_routes` (flapi::Embedder) registers a host program's own routes,
+    /// before the catch-all endpoint route.
+    explicit APIServer(std::shared_ptr<ConfigManager> config_manager,
+                      std::shared_ptr<DatabaseManager> db_manager,
                       bool config_service_enabled = false,
-                      const std::string& config_service_token = "");
+                      const std::string& config_service_token = "",
+                      std::function<void(FlapiApp&)> host_routes = {});
     ~APIServer();
 
     crow::response getConfig();
@@ -82,7 +86,7 @@ private:
     void warmEndpoint(const EndpointConfig& endpoint);
 
     void createApp();
-    void setupRoutes();
+    void setupRoutes(const std::function<void(FlapiApp&)>& host_routes);
     void setupCORS();
     void setupHeartbeat();
     void handleDynamicRequest(const crow::request& req, crow::response& res);

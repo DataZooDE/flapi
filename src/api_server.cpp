@@ -8,6 +8,7 @@
 #include <yaml-cpp/yaml.h>
 
 #include "api_server.hpp"
+#include "mcp_constants.hpp"
 #include <limits>
 #include "usable_cpus.hpp"
 #include "database_health.hpp"
@@ -34,7 +35,8 @@ namespace flapi {
 APIServer::APIServer(std::shared_ptr<ConfigManager> cm, 
                      std::shared_ptr<DatabaseManager> db_manager, 
                      bool config_service_enabled,
-                     const std::string& config_service_token)
+                     const std::string& config_service_token,
+                     std::function<void(FlapiApp&)> host_routes)
     : configManager(cm), dbManager(db_manager), openAPIDocGenerator(std::make_shared<OpenAPIDocGenerator>(cm, db_manager)), requestHandler(dbManager, cm), startedAt(std::chrono::steady_clock::now())
 {
     // Initialize MCP session manager
@@ -100,7 +102,7 @@ APIServer::APIServer(std::shared_ptr<ConfigManager> cm,
     configService = std::make_shared<ConfigService>(configManager, dbManager, config_service_enabled, config_service_token);
     
     createApp();
-    setupRoutes();
+    setupRoutes(host_routes);
     setupCORS();
     setupHeartbeat();
 
@@ -119,7 +121,7 @@ void APIServer::createApp()
     app.get_middleware<AuthMiddleware>().initialize(configManager, dbManager);
 }
 
-void APIServer::setupRoutes() {
+void APIServer::setupRoutes(const std::function<void(FlapiApp&)>& host_routes) {
     CROW_LOG_INFO << "Setting up routes...";
     CROW_LOG_INFO << "APIServer setupRoutes called - MCP Route Handlers available: " << (mcpRouteHandlers ? "yes" : "no");
 
@@ -232,6 +234,11 @@ void APIServer::setupRoutes() {
         mcpRouteHandlers->registerRoutes(app, configManager->getHttpPort());
     } else {
         CROW_LOG_WARNING << "MCP Route Handlers not initialized, skipping MCP route registration";
+    }
+
+    // A host program's own routes (flapi::Embedder), before the catch-all.
+    if (host_routes) {
+        host_routes(app);
     }
 
     // Endpoint route (supports GET, POST, PUT, PATCH, DELETE)
@@ -864,13 +871,17 @@ void APIServer::run(int port) {
     auto announced = std::make_shared<std::atomic<bool>>(false);
     {
         const std::string scheme = https.enabled ? "https" : "http";
-        app.tick(std::chrono::milliseconds(50), [this, announced, scheme, bind_host]() {
+        const std::string mcp_path = configManager->getMCPConfig().path;
+        app.tick(std::chrono::milliseconds(50), [this, announced, scheme, bind_host, mcp_path]() {
             if (announced->exchange(true)) {
                 return;
             }
             const std::string base = scheme + "://" + bind_host + ":" + std::to_string(app.port());
             CROW_LOG_INFO << "flAPI server listening on " << base
-                          << " (REST API; MCP at " << base << "/mcp/jsonrpc)";
+                          << " (REST API; MCP at " << base << mcp_path
+                          << (mcp_path == mcp::constants::MCP_LEGACY_PATH ? std::string()
+                                                                          : " and " + base + mcp::constants::MCP_LEGACY_PATH)
+                          << ")";
         });
     }
 

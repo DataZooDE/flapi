@@ -19,6 +19,7 @@
 #include "path_validator.hpp"
 #include "password_hasher.hpp"
 #include <tuple>
+#include <algorithm>
 #include <cctype>
 #include <algorithm>
 #include <stdexcept>
@@ -998,6 +999,19 @@ void ConfigManager::parseMCPConfig() {
             CROW_LOG_WARNING << "mcp." << ignored.key << " is set but ignored: "
                              << ignored.why << ". Remove it from the configuration.";
         }
+    }
+    if (mcp["path"]) {
+        const auto path = safeGet<std::string>(mcp, "path", "mcp.path");
+        const bool valid = path.size() > 1 && path.front() == '/' &&
+                           std::all_of(path.begin(), path.end(), [](unsigned char c) {
+                               return std::isalnum(c) || c == '/' || c == '-' || c == '_' || c == '.';
+                           });
+        if (!valid) {
+            throw ConfigurationError("mcp.path must be a URL path such as /mcp: '/' followed by letters, digits, "
+                                     "'-', '_', '.' or '/', got '" + path + "'",
+                                     "mcp.path");
+        }
+        mcp_config.path = path;
     }
     mcp_config.strict_descriptions = safeGet<bool>(mcp, "strict-descriptions", "mcp.strict-descriptions", false);
     mcp_config.page_size = safeGet<int>(mcp, "page-size", "mcp.page-size", 0);
