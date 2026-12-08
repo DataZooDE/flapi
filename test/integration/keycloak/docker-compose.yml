@@ -1,0 +1,22 @@
+# A real Keycloak for test_oidc_keycloak_ec.py. Adapted from
+# DataZooDE/quack-oauth test/integration/keycloak (same image and import flow).
+# The realm signs with ES256, ES384 and RS256 keys; see realm-export.json.
+# No container_name and a configurable host port, so two runs (or another
+# project's Keycloak on 8080) do not collide; the test picks a free port and
+# a unique compose project name.
+services:
+  keycloak:
+    image: quay.io/keycloak/keycloak:25.0
+    command:
+      - start-dev
+      - --import-realm
+      - --http-port=8080
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+    ports:
+      - "127.0.0.1:${KEYCLOAK_PORT:-8080}:8080"
+    volumes:
+      - ./realm-export.json:/opt/keycloak/data/import/realm.json:ro
+    # No container healthcheck: the image's busybox has no curl. The test
+    # polls the realm's discovery document from the host instead.
