@@ -1,17 +1,23 @@
 """Unknown keys in an endpoint file: a warning by default, a load error in strict mode.
 
 An endpoint YAML key that nothing reads used to be dropped without a word. A
-typo such as `allowed-role:` (for `allowed-roles:`) under `mcp-tool:` then
-silently left the tool open to every caller, and a key meant for another tool
-(a gateway that reads pack metadata from the same files) could not be told
-apart from a typo.
+typo such as `redact-column:` (for `redact-columns:`) under
+`mcp-tool.response:` then silently switched redaction off and returned the
+column, and a key meant for another tool (a gateway that reads pack metadata
+from the same files) could not be told apart from a typo. (`allowed-role:` for
+`allowed-roles:` fails closed when MCP auth is on - the tool answers 403 to
+everyone - which is confusing rather than dangerous.)
 
 Now:
 - by default an unknown key is logged as a warning and the file still loads
-  (the same rule as unknown top-level keys in flapi.yaml, #160);
+  (the same rule as unknown top-level keys in flapi.yaml, #160), and
+  `--validate-config` lists it whatever the log level;
 - `template.strict-endpoint-keys: true` makes it a load error that names the
   file, the key and the keys that are known there - at startup, on
-  `--validate-config` and on reload;
+  `--validate-config`, on reload and in the config service's validate call,
+  also in a packed bundle. Checked: the top level, the mcp-tool /
+  mcp-resource / mcp-prompt blocks and their response, tracing and
+  rate-limit blocks;
 - `template.endpoint-extension-keys` registers top-level keys that other tools
   read, so strict mode accepts them (a host embedding flAPI can also register
   them through `ConfigManager::registerEndpointExtensionKey`).
@@ -134,7 +140,7 @@ class TestStrictModeRefusesUnknownKeys:
         assert unknown_top_level(project, "x-gateway-pack") in out, out[-2000:]
 
     def test_a_typo_inside_mcp_tool_is_named_with_its_block(self):
-        # `allowed-role` (singular) is not read: the tool would be open to all.
+        # `allowed-role` (singular) is not read: with MCP auth on, nobody gets in.
         yaml = (ENDPOINT + "mcp-tool:\n  name: pack\n  description: The answer.\n"
                 "  allowed-role: [analyst]\n")
         project, _ = make_project(yaml, strict=True)
@@ -231,3 +237,122 @@ class TestShippedExamplesAreStrictClean:
         strict_out = results[True].stdout + results[True].stderr
         assert "unknown key" not in strict_out, strict_out[-3000:]
         assert results[True].returncode == results[False].returncode, strict_out[-3000:]
+
+
+class TestNestedBlocks:
+    """The blocks inside mcp-tool / mcp-resource whose keys flAPI reads."""
+
+    REDACT_TYPO = (ENDPOINT + "mcp-tool:\n  name: pack\n  description: The answer.\n"
+                   "  response:\n    redact-column: [answer]\n")
+
+    def test_a_redact_columns_typo_is_refused_in_strict_mode(self):
+        project, _ = make_project(self.REDACT_TYPO, strict=True)
+        r = run_flapi(project, "--validate-config", "--log-level", "error")
+        out = r.stdout + r.stderr
+        assert r.returncode == 1, out[-2000:]
+        assert (f"unknown key 'mcp-tool.response.redact-column' in endpoint file "
+                f"'{endpoint_file(project)}' (template.strict-endpoint-keys is true). "
+                f"Known keys in mcp-tool.response: max-rows, redact-columns, sample.") in out, out[-2000:]
+
+    def test_a_redact_columns_typo_warns_with_strict_off(self):
+        project, port = make_project(self.REDACT_TYPO)
+        srv = Server(project, port)
+        try:
+            assert (f"Endpoint file '{endpoint_file(project)}' has an unknown key "
+                    f"'mcp-tool.response.redact-column'; nothing reads it") in srv.log(), srv.log()[-2000:]
+        finally:
+            srv.stop()
+
+    @pytest.mark.parametrize("block, typo, known", [
+        ("mcp-tool", "  tracing:\n    captur: payload\n", ("mcp-tool.tracing", "capture")),
+        ("mcp-tool", "  rate-limit:\n    maximum: 5\n", ("mcp-tool.rate-limit", "enabled, interval, max")),
+        ("mcp-resource", "  response:\n    max-row: 5\n", ("mcp-resource.response", "max-rows, redact-columns")),
+    ])
+    def test_other_nested_typos_are_refused_in_strict_mode(self, block, typo, known):
+        yaml = ENDPOINT + f"{block}:\n  name: pack\n  description: The answer.\n" + typo
+        project, _ = make_project(yaml, strict=True)
+        r = run_flapi(project, "--validate-config", "--log-level", "error")
+        out = r.stdout + r.stderr
+        assert r.returncode == 1, out[-2000:]
+        key = typo.strip().splitlines()[-1].split(":")[0].strip()
+        assert f"unknown key '{known[0]}.{key}'" in out, out[-2000:]
+        assert f"Known keys in {known[0]}: {known[1]}." in out, out[-2000:]
+
+
+class TestValidateConfigListsUnknownKeys:
+    def test_warnings_are_printed_at_log_level_error(self):
+        # A CI gate runs --validate-config quietly; the unknown key must still show.
+        project, _ = make_project(ENDPOINT + "x-gateway-pack: sap-finance\n", strict=False)
+        r = run_flapi(project, "--validate-config", "--log-level", "error")
+        out = r.stdout + r.stderr
+        assert r.returncode == 0, out[-2000:]
+        assert (f"Endpoint file '{endpoint_file(project)}' has an unknown key "
+                f"'x-gateway-pack'; nothing reads it") in out, out[-2000:]
+        assert "1 warning(s)" in out, out[-2000:]
+
+
+class TestConfigServiceInAPackedBundle:
+    """The config service validates a YAML body from a string when there is no
+    directory to write a scratch file to - a packed bundle. That path skipped
+    the key check, so it called valid what the loader refuses."""
+
+    TOKEN = "strict-keys-bundle-token-0123456789"
+
+    def _bundle(self, strict):
+        project, _ = make_project(ENDPOINT, strict=strict)
+        out = os.path.join(project, "bundled")
+        r = subprocess.run([flapi_binary(), "pack", "--in", project, "--out", out],
+                           capture_output=True, text=True, timeout=120)
+        assert r.returncode == 0, r.stdout + r.stderr
+        clean = tempfile.mkdtemp(prefix="flapi_strict_bundle_run_")
+        port = free_port()
+        log = os.path.join(clean, "server.log")
+        proc = subprocess.Popen(
+            [out, "--port", str(port), "--config-service", "--config-service-token", self.TOKEN],
+            cwd=clean, stdout=open(log, "w"), stderr=subprocess.STDOUT, preexec_fn=os.setsid,
+            env={k: v for k, v in os.environ.items() if not k.startswith("FLAPI_")}
+                | {"DATAZOO_DISABLE_TELEMETRY": "1"})
+        deadline = time.time() + 90
+        while time.time() < deadline and proc.poll() is None:
+            try:
+                if requests.get(f"http://127.0.0.1:{port}/health/live", timeout=2).ok:
+                    return proc, port
+            except requests.RequestException:
+                pass
+            time.sleep(0.2)
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        pytest.fail(f"bundled flapi did not start:\n{open(log).read()[-3000:]}")
+
+    def _validate(self, port, yaml):
+        return requests.post(f"http://127.0.0.1:{port}/api/v1/_config/endpoints/-pack/validate",
+                             headers={"X-Config-Token": self.TOKEN}, data=yaml, timeout=30)
+
+    @staticmethod
+    def _stop(proc):
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait(timeout=30)
+
+    def test_strict_mode_refuses_an_unknown_key(self):
+        proc, port = self._bundle(strict=True)
+        try:
+            r = self._validate(port, ENDPOINT + "x-typo: 1\n")
+            assert r.status_code == 400, r.text
+            body = r.json()
+            assert body["valid"] is False, body
+            assert any("unknown key 'x-typo'" in e and "template.strict-endpoint-keys is true" in e
+                       for e in body["errors"]), body
+            assert self._validate(port, ENDPOINT).status_code == 200
+        finally:
+            self._stop(proc)
+
+    def test_strict_off_warns(self):
+        proc, port = self._bundle(strict=False)
+        try:
+            r = self._validate(port, ENDPOINT + "x-typo: 1\n")
+            assert r.status_code == 200, r.text
+            assert any("has an unknown key 'x-typo'" in w for w in r.json().get("warnings", [])), r.text
+        finally:
+            self._stop(proc)

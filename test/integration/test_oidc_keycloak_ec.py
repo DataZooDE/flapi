@@ -336,3 +336,40 @@ class TestForgedTokensAreRefused:
         sig = r.to_bytes(32, "big") + s.to_bytes(32, "big")
         server.refused_with(signing_input + "." + _b64url(sig),
                             "JWT signature verification failed")
+
+
+B64URL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+
+class TestTheSignatureSegmentIsCanonicalBase64url:
+    """One signature, one token string (RFC 7515 2: base64url without padding).
+
+    A lenient decoder accepts padding, maps foreign characters to zero bits and
+    ignores the unused low bits of the last character, so the same signature
+    bytes could be written as several different token strings - which matters
+    to anything that caches or deduplicates by the token text.
+    """
+
+    EXPECTED = "JWT signature is not canonical base64url"
+
+    def test_the_untouched_token_is_accepted(self, server, keycloak):
+        assert server.get(keycloak.token("flapi-es256")).status_code == 200
+
+    def test_padding_is_refused(self, server, keycloak):
+        token = keycloak.token("flapi-es256")
+        assert len(token.split(".")[2]) % 4 != 0
+        server.refused_with(token + "=" * (-len(token.split(".")[2]) % 4), self.EXPECTED)
+
+    def test_unused_low_bits_set_are_refused(self, server, keycloak):
+        # ES256: 64 bytes = 86 characters; the last carries 2 bits + 4 unused.
+        token = keycloak.token("flapi-es256")
+        head, payload, sig = token.split(".")
+        assert len(sig) == 86
+        last = B64URL[B64URL.index(sig[-1]) ^ 0x01]
+        assert _unb64url(sig[:-1] + last) == _unb64url(sig), "same bytes, different text"
+        server.refused_with(f"{head}.{payload}.{sig[:-1]}{last}", self.EXPECTED)
+
+    def test_a_standard_alphabet_character_is_refused(self, server, keycloak):
+        token = keycloak.token("flapi-es256")
+        head, payload, sig = token.split(".")
+        server.refused_with(f"{head}.{payload}.+{sig[1:]}", self.EXPECTED)
