@@ -808,10 +808,12 @@ auth:
 
 A token is accepted when:
 
-- its header has a `kid` found in the JWKS and an `alg` of RS256, RS384 or
-  RS512 (EC keys such as ES256 are refused). The JWKS is kept for
-  `jwks-cache-hours` (default 24); a token with an unknown `kid` refetches it,
-  up to three times per request and with no cooldown;
+- its header has an `alg` of RS256, RS384, RS512, ES256 or ES384, and a `kid`
+  found in the JWKS whose key fits that `alg`: an RSA key for RS*, an EC P-256
+  key for ES256, an EC P-384 key for ES384, and only its own `alg` when the
+  key declares one. `none` and HS256/384/512 are refused before any key is
+  looked up. The JWKS is kept for `jwks-cache-hours` (default 24); a token
+  with an unknown `kid` refetches it, once per request and with no cooldown;
 - `iss` equals `issuer-url` exactly, trailing slash included;
 - `aud` holds one of `allowed-audiences`. **Without `allowed-audiences`, any
   token from that issuer is accepted**, including ones minted for other
@@ -999,8 +1001,9 @@ server.
 ## Limits you should know
 
 - Bearer checks no `aud`, and a token without `exp` never expires.
-- OIDC accepts RS256, RS384 and RS512 only, and exactly one `iss` per block,
-  so it cannot accept tokens from several Entra ID tenants.
+- OIDC accepts RS256, RS384, RS512, ES256 and ES384 only (no PS256, ES512 or
+  EdDSA), and exactly one `iss` per block, so it cannot accept tokens from
+  several Entra ID tenants.
 - An OIDC `groups` claim grants nothing.
 - Only `sub`/user name, email and roles reach templates; custom claims such as
   `tid` do not.

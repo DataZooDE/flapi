@@ -262,7 +262,9 @@ auth:
 ```
 
 Keys discovered from `<issuer-url>/.well-known/openid-configuration`; JWKS
-cached. Other keys read: `client-secret`, `email-claim`, `groups-claim`,
+cached. Accepted `alg`: RS256, RS384, RS512 (RSA keys), ES256 (EC P-256) and
+ES384 (EC P-384); `none` and HS* are refused, and an `alg` that does not fit
+the key its `kid` names is refused. Other keys read: `client-secret`, `email-claim`, `groups-claim`,
 `scopes`, `enable-client-credentials`, `enable-refresh-tokens` (groups are not
 merged into roles). A global `auth:` block with `type: oidc` protects every
 endpoint without its own block (see the gotchas); an endpoint with `type: oidc`

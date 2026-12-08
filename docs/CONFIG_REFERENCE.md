@@ -242,6 +242,8 @@ Defines where endpoint configurations and SQL templates are located.
 |-----------|------|---------|-------------|
 | `template.path` | string | **required** | Directory containing endpoint YAML and SQL files |
 | `template.environment-whitelist` | array[string] | `[]` | Regex patterns (full match, case-sensitive) for the environment variables `{{env.NAME}}` may read. **Empty or missing allows none.** |
+| `template.strict-endpoint-keys` | boolean | `false` | An endpoint-file key flAPI does not read is a load error instead of a warning (see below) |
+| `template.endpoint-extension-keys` | array[string] | `[]` | Top-level endpoint-file keys that another tool reads; flAPI ignores them and strict mode accepts them |
 
 **Example:**
 
@@ -280,6 +282,37 @@ template:
 - `${NAME}` is **not** a supported syntax; write `{{env.NAME}}`. In YAML files, spaces inside the braces are accepted (`{{ env.NAME }}`); the triple-brace `{{{ env.NAME }}}` form is SQL-template syntax and is left for the template pass.
 
 > **Implementation:** `src/config_manager.cpp` (`applyEnvironmentPolicy`), `src/extended_yaml_parser.cpp`, `src/sql_template_processor.cpp` | **Tests:** `test/integration/test_environment_whitelist.py`, `test/cpp/extended_yaml_parser_test.cpp`, `test/cpp/sql_template_processor_test.cpp`
+
+**Unknown endpoint keys.** A key in an endpoint file that flAPI does not read - at the top
+level, or inside `mcp-tool:`, `mcp-resource:` or `mcp-prompt:` - does nothing. A typo such as
+`allowed-role:` for `allowed-roles:` would leave a tool open to every caller. By default each
+such key is logged as a warning when the file loads:
+
+```
+Endpoint file '/srv/flapi/sqls/orders.yaml' has an unknown key 'mcp-tool.allowed-role'; nothing reads it. Set template.strict-endpoint-keys: true to make this an error.
+```
+
+With `template.strict-endpoint-keys: true` it is a load error instead: startup,
+`--validate-config`, reload and the config service refuse the file, and the message names
+the file, every unknown key and the keys that are known there:
+
+```
+unknown key 'x-pack' in endpoint file '/srv/flapi/sqls/orders.yaml' (template.strict-endpoint-keys is true). Known keys: allow-shadowing, auth, cache, connection, description, heartbeat, mcp-prompt, mcp-resource, mcp-tool, method, operation, rate-limit, request, request-fields-validation, template-source, total-count, url-path, with-pagination. A key another tool reads belongs in template.endpoint-extension-keys.
+```
+
+A key that another tool reads from the same files (a deployment tool's metadata, say) goes in
+`template.endpoint-extension-keys`; flAPI then ignores it without a warning, in either mode. A
+key flAPI reads itself cannot be listed there. A host that embeds flAPI can register such keys
+in code with `ConfigManager::registerEndpointExtensionKey()` before `loadConfig()`.
+
+```yaml
+template:
+  path: ./sqls
+  strict-endpoint-keys: true
+  endpoint-extension-keys: [x-pack]
+```
+
+> **Implementation:** `src/endpoint_config_parser.cpp` (`checkUnknownKeys`, `KnownTopLevelKeys`, `KnownBlockKeys`) | **Tests:** `test/integration/test_endpoint_strict_keys.py`, `test/cpp/endpoint_config_parser_test.cpp`
 
 ### 2.3 Connections
 

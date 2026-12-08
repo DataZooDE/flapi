@@ -15,16 +15,32 @@
 namespace flapi {
 
 /**
- * Represents a single key from JWKS
+ * The JWS algorithms a JWKS-verified token may use, and nothing else.
+ *
+ * An explicit allowlist, checked before any key is looked up: `none` and the
+ * HMAC family (HS256/384/512) are never accepted for a token verified against
+ * a JWKS. HMAC there would mean using public key material as a shared secret
+ * (the classic algorithm-confusion attack). PS* and ES512 are not offered.
+ */
+enum class JwsAlgorithm { RS256, RS384, RS512, ES256, ES384 };
+
+/// The algorithm for a JWT header `alg` value, or nullopt if it is not on
+/// the allowlist. Case-sensitive, as RFC 7515 requires.
+std::optional<JwsAlgorithm> ParseAcceptedJwsAlgorithm(const std::string& alg);
+
+/// "RS256, RS384, RS512, ES256, ES384" - for error messages.
+const std::string& AcceptedJwsAlgorithmsList();
+
+/**
+ * Represents a single signing key from a JWKS: RSA, or EC on P-256 / P-384.
  */
 struct JWKSKey {
     std::string kid;              // Key ID
-    std::string kty;              // Key type (RSA)
-    std::string use;              // Use (sig for signature)
-    std::string alg;              // Algorithm (RS256, RS384, RS512)
-    std::string n;                // Modulus (base64url encoded)
-    std::string e;                // Exponent (base64url encoded)
-    EVP_PKEY* evp_key = nullptr;  // OpenSSL EVP_PKEY for verification
+    std::string kty;              // Key type: "RSA" or "EC"
+    std::string use;              // "sig" (keys with another `use` are not loaded)
+    std::string alg;              // Declared `alg`, empty when the JWK has none
+    std::string crv;              // EC only: "P-256" or "P-384"
+    EVP_PKEY* evp_key = nullptr;  // OpenSSL public key for verification
 
     JWKSKey() = default;
 
@@ -34,16 +50,13 @@ struct JWKSKey {
         }
     }
 
-    // Prevent copying
     JWKSKey(const JWKSKey&) = delete;
     JWKSKey& operator=(const JWKSKey&) = delete;
 
-    // Allow moving
     JWKSKey(JWKSKey&& other) noexcept
         : kid(std::move(other.kid)), kty(std::move(other.kty)),
           use(std::move(other.use)), alg(std::move(other.alg)),
-          n(std::move(other.n)), e(std::move(other.e)),
-          evp_key(other.evp_key) {
+          crv(std::move(other.crv)), evp_key(other.evp_key) {
         other.evp_key = nullptr;
     }
 
@@ -56,14 +69,31 @@ struct JWKSKey {
             kty = std::move(other.kty);
             use = std::move(other.use);
             alg = std::move(other.alg);
-            n = std::move(other.n);
-            e = std::move(other.e);
+            crv = std::move(other.crv);
             evp_key = other.evp_key;
             other.evp_key = nullptr;
         }
         return *this;
     }
+
+    /// Empty when a token signed with `alg` may be verified with this key;
+    /// otherwise why not. RS* needs an RSA key, ES256 an EC P-256 key, ES384
+    /// an EC P-384 key, and a key that declares its own `alg` takes only that.
+    std::string algorithmMismatch(JwsAlgorithm alg) const;
+
+    /// "kty EC, crv P-256, alg ES256" - for error messages.
+    std::string describe() const;
 };
+
+/**
+ * Verify a JWS signature over `signing_input` (the `header.payload` text).
+ * `signature` is the base64url-DECODED third segment. ECDSA signatures must be
+ * the fixed-width r||s form JWS uses (RFC 7518 section 3.4); DER is refused,
+ * so a signature has exactly one accepted encoding. The caller has already
+ * checked algorithm and key with JWKSKey::algorithmMismatch.
+ */
+bool VerifyJwsSignature(JwsAlgorithm alg, const JWKSKey& key,
+                        const std::string& signing_input, const std::string& signature);
 
 /**
  * OIDCJWKSManager manages JWKS (JSON Web Key Set) fetching and caching
@@ -84,11 +114,15 @@ public:
     /**
      * Get a specific key by kid (key ID)
      * Will attempt to refresh if key not found (for key rotation)
+     *
+     * Shared ownership: a refresh on another request thread replaces the
+     * cached key list, and a raw pointer into the old list would dangle.
+     *
      * @param kid Key ID to lookup
      * @param jwks_url URL to refresh from if needed
-     * @return Pointer to key or nullptr if not found
+     * @return The key or nullptr if not found
      */
-    const JWKSKey* getKey(const std::string& kid, const std::string& jwks_url);
+    std::shared_ptr<const JWKSKey> getKey(const std::string& kid, const std::string& jwks_url);
 
     /**
      * Check if JWKS cache needs refresh
@@ -112,31 +146,26 @@ public:
      */
     void setCacheTTL(int hours) { cache_ttl_hours_ = hours; }
 
+    /**
+     * Parse a JWKS document. Loads the RSA and EC (P-256, P-384) signing keys;
+     * skips, with a debug log line, keys without a `kid`, keys whose `use` is
+     * not `sig`, other key types and curves, and keys whose material does not
+     * form a valid public key (an EC point not on its curve, for instance).
+     * nullopt only when the document itself is not a JWKS.
+     */
+    static std::optional<std::vector<std::shared_ptr<const JWKSKey>>> ParseJWKS(
+        const std::string& json_content);
+
 private:
     struct JWKSCache {
-        std::vector<JWKSKey> keys;
+        std::vector<std::shared_ptr<const JWKSKey>> keys;
         std::chrono::steady_clock::time_point refreshed_at;
     };
 
     /**
      * Fetch JWKS from remote endpoint
      */
-    std::optional<std::vector<JWKSKey>> fetchJWKS(const std::string& jwks_url);
-
-    /**
-     * Parse JWKS JSON response
-     */
-    std::optional<std::vector<JWKSKey>> parseJWKSResponse(const std::string& json_content);
-
-    /**
-     * Convert JWK to EVP_PKEY for OpenSSL verification
-     */
-    EVP_PKEY* jwkToEVPKey(const crow::json::rvalue& jwk);
-
-    /**
-     * Base64URL decode helper
-     */
-    std::string base64urlDecode(const std::string& input);
+    std::optional<std::vector<std::shared_ptr<const JWKSKey>>> fetchJWKS(const std::string& jwks_url);
 
     mutable std::mutex cache_mutex_;
     std::unordered_map<std::string, JWKSCache> jwks_cache_;

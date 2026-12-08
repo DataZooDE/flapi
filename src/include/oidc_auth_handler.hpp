@@ -72,7 +72,8 @@ private:
 
 /**
  * OIDCAuthHandler validates OIDC/OAuth 2.0 tokens
- * Supports RSA signature verification and claims validation
+ * Verifies RS256/384/512 and ES256/384 signatures against the issuer's JWKS
+ * (nothing else: see JwsAlgorithm) and validates the claims
  */
 class OIDCAuthHandler {
 public:
@@ -205,8 +206,8 @@ private:
      */
     bool verifySignature(
         const std::string& token_to_verify,
-        const std::string& algorithm,
-        const JWKSKey* key
+        JwsAlgorithm algorithm,
+        const JWKSKey& key
     );
 
     /**

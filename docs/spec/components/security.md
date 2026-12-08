@@ -166,7 +166,11 @@ A placeholder still present after substitution is a startup error naming the key
 
 **OIDC components:**
 - `OIDCDiscoveryClient` - Fetches `.well-known/openid-configuration`
-- `OIDCJWKSManager` - Caches and refreshes JWKS keys
+- `OIDCJWKSManager` - Caches and refreshes JWKS keys: RSA, and EC on P-256 / P-384 (`ParseJWKS`)
+- `VerifyJwsSignature` / `JwsAlgorithm` - the explicit `alg` allowlist (RS256, RS384, RS512, ES256,
+  ES384). `OIDCAuthHandler::validateToken` checks `alg` against it before looking up the `kid`
+  (so `none` and HS* never reach a key), then checks that the key fits the `alg`
+  (`JWKSKey::algorithmMismatch`), then verifies. ECDSA signatures are the JWS `r||s` form only.
 - `OIDCProviderPresets` - Pre-configured settings for Google, Microsoft, etc.
 
 ### AWS Secrets Manager Integration

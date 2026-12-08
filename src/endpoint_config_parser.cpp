@@ -42,7 +42,7 @@ EndpointConfigParser::ParseResult EndpointConfigParser::parseFromFile(
         }
         
         // Parse the endpoint configuration with path resolution
-        parseEndpointFromYaml(yaml_node, endpoint_dir, result);
+        parseEndpointFromYaml(yaml_node, endpoint_dir, result, yaml_file_path.string());
         
         // Store the config file path for reloading
         if (result.success) {
@@ -82,6 +82,129 @@ EndpointConfigParser::ParseResult EndpointConfigParser::parseFromString(
     return result;
 }
 
+namespace {
+
+std::string joinKeys(const std::vector<std::string>& keys, const std::string& quote = "") {
+    std::string out;
+    for (const auto& key : keys) {
+        out += (out.empty() ? "" : ", ") + quote + key + quote;
+    }
+    return out;
+}
+
+bool contains(const std::vector<std::string>& keys, const std::string& key) {
+    return std::find(keys.begin(), keys.end(), key) != keys.end();
+}
+
+// Unknown scalar keys of a map node, sorted.
+std::vector<std::string> unknownKeys(const YAML::Node& node, const std::vector<std::string>& known,
+                                     const std::vector<std::string>& extra = {}) {
+    std::vector<std::string> unknown;
+    if (!node.IsMap()) {
+        return unknown;
+    }
+    for (const auto& entry : node) {
+        const std::string key = entry.first.IsScalar() ? entry.first.Scalar() : "<non-scalar key>";
+        if (!contains(known, key) && !contains(extra, key)) {
+            unknown.push_back(key);
+        }
+    }
+    std::sort(unknown.begin(), unknown.end());
+    return unknown;
+}
+
+}  // namespace
+
+const std::vector<std::string>& EndpointConfigParser::KnownTopLevelKeys() {
+    // Every top-level key parseEndpointFromYaml and the ConfigManager helpers it
+    // calls read. scripts/check_known_config_keys.sh keeps this in step.
+    static const std::vector<std::string> keys = {
+        "allow-shadowing", "auth", "cache", "connection", "description", "heartbeat",
+        "mcp-prompt", "mcp-resource", "mcp-tool", "method", "operation", "rate-limit",
+        "request", "request-fields-validation", "template-source", "total-count",
+        "url-path", "with-pagination"};
+    return keys;
+}
+
+const std::vector<std::pair<std::string, std::vector<std::string>>>& EndpointConfigParser::KnownBlockKeys() {
+    static const std::vector<std::pair<std::string, std::vector<std::string>>> blocks = {
+        {"mcp-tool", {"allowed-roles", "async", "async-after-ms", "description", "name",
+                      "rate-limit", "response", "result-mime-type", "tracing"}},
+        {"mcp-resource", {"allowed-roles", "description", "mime-type", "name", "response",
+                          "uri-template"}},
+        {"mcp-prompt", {"allowed-roles", "arguments", "description", "name", "template"}},
+    };
+    return blocks;
+}
+
+std::string EndpointConfigParser::ExtensionKeyProblem(const std::string& key) {
+    if (key.empty()) {
+        return "an extension key must be a non-empty string";
+    }
+    if (contains(KnownTopLevelKeys(), key)) {
+        return "'" + key + "' is an endpoint key flAPI reads itself; extension keys are for "
+               "keys only other tools read";
+    }
+    return "";
+}
+
+void EndpointConfigParser::checkUnknownKeys(const YAML::Node& yaml_node,
+                                            const std::string& source_file) const {
+    const bool strict = config_manager_ && config_manager_->getTemplateConfig().strict_endpoint_keys;
+    const std::vector<std::string> extension_keys =
+        config_manager_ ? config_manager_->getEndpointExtensionKeys() : std::vector<std::string>{};
+    const std::string where = source_file.empty()
+        ? std::string("the endpoint configuration")
+        : "endpoint file '" + source_file + "'";
+
+    std::vector<std::string> problems;
+    auto report = [&](const std::vector<std::string>& unknown, const std::string& known_label,
+                      std::vector<std::string> known, const std::string& hint) {
+        if (unknown.empty()) {
+            return;
+        }
+        if (!strict) {
+            for (const auto& key : unknown) {
+                CROW_LOG_WARNING << "Endpoint file '" << (source_file.empty() ? "<string>" : source_file)
+                                 << "' has an unknown key '" << key << "'; nothing reads it. "
+                                 << "Set template.strict-endpoint-keys: true to make this an error"
+                                 << (hint.empty() ? "" : ", or " + hint) << ".";
+            }
+            return;
+        }
+        std::sort(known.begin(), known.end());
+        problems.push_back(std::string(unknown.size() == 1 ? "unknown key " : "unknown keys ") +
+                           joinKeys(unknown, "'") + " in " + where +
+                           " (template.strict-endpoint-keys is true). " + known_label + ": " +
+                           joinKeys(known) + "." + (hint.empty() ? "" : " " + hint));
+    };
+
+    std::vector<std::string> top_known = KnownTopLevelKeys();
+    top_known.insert(top_known.end(), extension_keys.begin(), extension_keys.end());
+    report(unknownKeys(yaml_node, KnownTopLevelKeys(), extension_keys), "Known keys", top_known,
+           strict ? "A key another tool reads belongs in template.endpoint-extension-keys."
+                  : "list a key another tool reads in template.endpoint-extension-keys");
+
+    for (const auto& [block, known] : KnownBlockKeys()) {
+        if (!yaml_node.IsMap() || !yaml_node[block].IsDefined()) {
+            continue;
+        }
+        std::vector<std::string> unknown = unknownKeys(yaml_node[block], known);
+        for (auto& key : unknown) {
+            key = block + "." + key;
+        }
+        report(unknown, "Known keys in " + block, known, "");
+    }
+
+    if (!problems.empty()) {
+        std::string message;
+        for (const auto& p : problems) {
+            message += (message.empty() ? "" : " ") + p;
+        }
+        throw std::runtime_error(message);
+    }
+}
+
 EndpointConfigParser::EndpointType EndpointConfigParser::detectEndpointType(
     const YAML::Node& yaml_node
 ) const {
@@ -96,7 +219,8 @@ EndpointConfigParser::EndpointType EndpointConfigParser::detectEndpointType(
 void EndpointConfigParser::parseEndpointFromYaml(
     const YAML::Node& yaml_node,
     const std::filesystem::path& endpoint_dir,
-    ParseResult& result
+    ParseResult& result,
+    const std::string& source_file
 ) {
     // Detect endpoint type
     EndpointType type = detectEndpointType(yaml_node);
@@ -111,6 +235,8 @@ void EndpointConfigParser::parseEndpointFromYaml(
     
     // Parse type-specific fields with error handling
     try {
+        checkUnknownKeys(yaml_node, source_file);
+
         if (type.is_rest_endpoint) {
             parseRestEndpointFields(yaml_node, config);
         }

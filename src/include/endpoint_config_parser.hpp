@@ -69,6 +69,28 @@ public:
      */
     ParseResult parseFromString(const std::string& yaml_content);
 
+    /**
+     * @brief Every top-level key an endpoint file may carry that flAPI reads,
+     * sorted. Keys outside this list (and outside the registered extension
+     * keys) are warned about, or refused under template.strict-endpoint-keys.
+     * scripts/check_known_config_keys.sh fails when the parser reads a
+     * top-level key missing here.
+     */
+    static const std::vector<std::string>& KnownTopLevelKeys();
+
+    /**
+     * @brief The keys flAPI reads inside the mcp-tool, mcp-resource and
+     * mcp-prompt blocks, sorted. A typo there (`allowed-role`) would otherwise
+     * leave a tool open to every caller without a word.
+     */
+    static const std::vector<std::pair<std::string, std::vector<std::string>>>& KnownBlockKeys();
+
+    /**
+     * @brief Empty when `key` may be registered as an endpoint extension key;
+     * otherwise why not (empty, or a key flAPI reads itself).
+     */
+    static std::string ExtensionKeyProblem(const std::string& key);
+
 private:
     ExtendedYamlParser& yaml_parser_;
     ConfigManager* config_manager_;
@@ -111,8 +133,16 @@ private:
     void parseEndpointFromYaml(
         const YAML::Node& yaml_node,
         const std::filesystem::path& endpoint_dir,
-        ParseResult& result
+        ParseResult& result,
+        const std::string& source_file = ""
     );
+
+    /**
+     * @brief Warn about, or under template.strict-endpoint-keys throw for,
+     * keys nothing reads: top-level keys outside KnownTopLevelKeys() and the
+     * extension keys, and keys in the mcp-* blocks outside KnownBlockKeys().
+     */
+    void checkUnknownKeys(const YAML::Node& yaml_node, const std::string& source_file) const;
 
     /**
      * @brief Parse REST endpoint specific fields
