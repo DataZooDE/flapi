@@ -1,6 +1,9 @@
 #include "embedder.hpp"
 
+#include <atomic>
+#include <condition_variable>
 #include <filesystem>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
 
@@ -14,77 +17,154 @@
 
 namespace flapi {
 
+namespace {
+
+// flAPI's process-wide state (logging, tracing, credentials, the VFS database,
+// the connection pool generation) has room for one Embedder.
+std::atomic<bool> g_embedder_live{false};
+
+// Whether serve() is running. Shared with serve(), which may still be returning
+// while the Embedder is destroyed.
+struct ServeState {
+    std::mutex mutex;
+    std::condition_variable done;
+    bool serving = false;
+};
+
+}  // namespace
+
 struct Embedder::Impl {
     // Declared first, destroyed last: spans are flushed after the server is gone.
     TracingGuard tracing_guard;
     std::shared_ptr<ConfigManager> config_manager;
     std::shared_ptr<DatabaseManager> db_manager;
     std::shared_ptr<APIServer> server;
+    std::atomic<bool> serve_called{false};
+    std::shared_ptr<ServeState> serve_state = std::make_shared<ServeState>();
+
+    void build(duckdb::DuckDB& db, const Options& options);
 };
 
-Embedder::Embedder(duckdb::DuckDB& db, Options options) : impl_(std::make_unique<Impl>()) {
-    // The host owns telemetry consent.
+void Embedder::Impl::build(duckdb::DuckDB& db, const Options& options) {
     GlobalTelemetry().setEnabled(false);
 
-    auto config_manager = std::make_shared<ConfigManager>(std::filesystem::path(options.config_file));
+    auto config = std::make_shared<ConfigManager>(std::filesystem::path(options.config_file));
+    for (const auto& key : options.endpoint_extension_keys) {
+        config->registerEndpointExtensionKey(key);
+    }
     try {
-        config_manager->loadConfig();
+        config->loadConfig();
     } catch (const std::exception& e) {
         throw std::runtime_error("Error while loading configuration, Details: " + std::string(e.what()));
     }
     if (options.port > 0) {
-        config_manager->setHttpPort(options.port);
+        config->setHttpPort(options.port);
     }
     if (!options.host.empty()) {
-        config_manager->setHttpHost(options.host);
+        config->setHttpHost(options.host);
     }
-    Tracing().configure(config_manager->getTracingConfig());
+    Tracing().configure(config->getTracingConfig());
     LoadCloudCredentialsFromEnvironment();
 
     // The same database startup as the `flapi` server, on the host's instance.
-    auto db_manager = std::make_shared<DatabaseManager>();
+    auto database = std::make_shared<DatabaseManager>();
     try {
-        db_manager->initializeDBManagerFromHostDatabase(config_manager, db);
+        database->initializeDBManagerFromHostDatabase(config, db);
     } catch (const std::exception& e) {
         throw std::runtime_error("Error creating database, Details: " + std::string(e.what()));
     }
-    PrepareDatabaseForServing(config_manager, *db_manager);
     try {
-        db_manager->applyExternalAccessPolicy();
-    } catch (const std::exception& e) {
-        db_manager->shutdown();
-        // e.what() starts with "external access policy:"; a statement in it may carry a signed URL.
-        throw std::runtime_error("duckdb-hardening: " + RedactUrlsInText(e.what()));
+        PrepareDatabaseForServing(config, *database);
+        try {
+            database->applyExternalAccessPolicy(options.harden_host_database);
+        } catch (const std::exception& e) {
+            // e.what() starts with "external access policy:"; a statement in it may carry a signed URL.
+            throw std::runtime_error("duckdb-hardening: " + RedactUrlsInText(e.what()));
+        }
+        try {
+            server = std::make_shared<APIServer>(config, database);
+        } catch (const std::exception& e) {
+            throw std::runtime_error("Error while setting up the server, Details: " + std::string(e.what()));
+        }
+    } catch (...) {
+        // The host keeps its instance: take back what flAPI attached to it. reset()
+        // also drops the CacheManager, whose back-reference keeps the manager alive.
+        server.reset();
+        database->reset();
+        throw;
     }
+    config_manager = config;
+    db_manager = database;
+}
 
-    impl_->config_manager = config_manager;
-    impl_->db_manager = db_manager;
-    impl_->server = std::make_shared<APIServer>(config_manager, db_manager);
+Embedder::Embedder(duckdb::DuckDB& db, Options options) {
+    bool expected = false;
+    if (!g_embedder_live.compare_exchange_strong(expected, true)) {
+        throw std::logic_error(
+            "only one flapi::Embedder can exist in a process at a time; destroy the first one before creating "
+            "another");
+    }
+    try {
+        impl_ = std::make_unique<Impl>();
+        impl_->build(db, options);
+    } catch (...) {
+        impl_.reset();
+        g_embedder_live.store(false);
+        throw;
+    }
 }
 
 Embedder::~Embedder() {
     stop();
-    // Release flAPI's share of the instance: DETACH what flAPI attached. The host's
-    // database stays open.
+    {
+        auto state = impl_->serve_state;
+        std::unique_lock<std::mutex> lock(state->mutex);
+        state->done.wait(lock, [&] { return !state->serving; });
+    }
     impl_->server.reset();
-    impl_->db_manager->shutdown();
+    // DETACH what flAPI attached; the host's database stays open. reset(), not
+    // shutdown(): it also breaks the CacheManager -> DatabaseManager cycle.
+    impl_->db_manager->reset();
+    impl_.reset();
+    g_embedder_live.store(false);
 }
 
 void Embedder::serve() {
+    if (impl_->serve_called.exchange(true)) {
+        throw std::logic_error("flapi::Embedder::serve() was already called; an Embedder serves once");
+    }
+    // Local references: once `serving` is false again, the Embedder may be gone.
+    auto state = impl_->serve_state;
+    auto server = impl_->server;
+    auto config = impl_->config_manager;
+    auto database = impl_->db_manager;
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->serving = true;
+    }
+
     std::thread warmup;
-    if (auto cache_manager = impl_->db_manager->getCacheManager()) {
-        warmup = cache_manager->warmUpCachesAsync(impl_->config_manager);
+    if (auto cache_manager = database->getCacheManager()) {
+        warmup = cache_manager->warmUpCachesAsync(config);
     }
     std::string failure;
     try {
-        impl_->server->run(impl_->config_manager->getHttpPort());
+        server->run(config->getHttpPort());
     } catch (const std::exception& e) {
         failure = e.what();
     }
     // Drains the handler pool and interrupts cache refreshes, so the warm-up ends.
-    impl_->server->stop();
+    server->stop();
     if (warmup.joinable()) {
         warmup.join();
+    }
+    server.reset();
+    config.reset();
+    database.reset();
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->serving = false;
+        state->done.notify_all();
     }
     if (!failure.empty()) {
         throw std::runtime_error("the server could not start: " + failure);

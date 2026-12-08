@@ -81,7 +81,11 @@ public:
     /// needs, sets allowed_directories/allowed_paths, turns enable_external_access off
     /// and locks the configuration. Logs the policy either way. Throws when a step of
     /// the restricted policy fails: a half-applied policy must not serve.
-    void applyExternalAccessPolicy();
+    /// On a host's instance (initializeDBManagerFromHostDatabase) the SET GLOBAL
+    /// steps run only with `harden_host_database`: they cannot be undone and would
+    /// lock the host's instance. Without it a warning says so; flAPI's own check of
+    /// template statements applies either way.
+    void applyExternalAccessPolicy(bool harden_host_database = false);
 
     /// The prefixes `restricted` allows, as they will be handed to DuckDB.
     struct ExternalAccessAllowList {
@@ -274,6 +278,9 @@ private:
 
     // The instance is the host's (initializeDBManagerFromHostDatabase).
     bool host_owned_ = false;
+    // Databases flAPI attached to the host's instance (connection inits, DuckLake);
+    // closeDatabaseLocked DETACHes them, also after a failed startup.
+    std::vector<std::string> host_attached_;
 
     duckdb_database db; // Database handle
 

@@ -95,6 +95,13 @@ private:
 // bundle's EmbeddedFileSystem when one was set via FileProviderFactory, else
 // (when `config_dir` is given) a DirectoryEmbedFileSystem over it. No-op when
 // the DatabaseManager isn't initialised yet. Returns true if one was registered.
+// Replaces an embed:// filesystem registered earlier on the same instance.
 bool RegisterEmbeddedFileSystem(DatabaseManager& db_manager, const std::string& config_dir = "");
+
+// Removes the embed:// filesystems flAPI registers, if present. A host's
+// instance outlives flAPI (flapi::Embedder), and one flAPI registered must not
+// stay behind on it.
+void UnregisterEmbeddedFileSystems(::duckdb::FileSystem& fs);
+void UnregisterEmbeddedFileSystems(::duckdb::DatabaseInstance& instance);
 
 }  // namespace flapi

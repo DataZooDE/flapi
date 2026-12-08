@@ -275,6 +275,19 @@ bool DirectoryEmbedFileSystem::FileExists(const std::string& filename,
     return _local->FileExists(MapPath(filename), opener);
 }
 
+void UnregisterEmbeddedFileSystems(::duckdb::FileSystem& fs) {
+    const auto registered = fs.ListSubSystems();
+    for (const std::string name : {"embed", "embed-directory"}) {
+        if (std::find(registered.begin(), registered.end(), name) != registered.end()) {
+            fs.UnregisterSubSystem(name);
+        }
+    }
+}
+
+void UnregisterEmbeddedFileSystems(::duckdb::DatabaseInstance& instance) {
+    UnregisterEmbeddedFileSystems(::duckdb::FileSystem::GetFileSystem(instance));
+}
+
 bool RegisterEmbeddedFileSystem(DatabaseManager& db_manager, const std::string& config_dir) {
     auto entries = FileProviderFactory::GetBundleContents();
     if (entries == nullptr && config_dir.empty()) {
@@ -297,6 +310,8 @@ bool RegisterEmbeddedFileSystem(DatabaseManager& db_manager, const std::string& 
     }
 
     auto& fs = ::duckdb::FileSystem::GetFileSystem(*conn_wrapper->context);
+    // A host's instance may still carry the one an earlier flAPI registered.
+    UnregisterEmbeddedFileSystems(fs);
     if (entries != nullptr) {
         fs.RegisterSubSystem(::duckdb::make_uniq<EmbeddedFileSystem>(entries));
     } else {

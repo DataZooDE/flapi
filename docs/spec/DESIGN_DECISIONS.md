@@ -29,7 +29,10 @@ APIServer server(config_manager, db_manager);
 - (+) No hidden global state between components
 - (-) Some state is still process-wide: logging, tracing, telemetry, cloud credentials, the
   file providers the configuration is read through (and the database they use for remote
-  reads, `SetVfsDatabase`). One flAPI server per process.
+  reads, `SetVfsDatabase`). One flAPI server per process; `flapi::Embedder` enforces it
+  (a second live one throws), and a new one can be built once the first is destroyed.
+- (-) `CacheManager` holds its `DatabaseManager` by `shared_ptr`: only `reset()` breaks that
+  cycle, so a host that outlives flAPI tears it down with `reset()`, not `shutdown()`.
 
 **Source files:** `src/include/database_manager.hpp`, `src/database_manager.cpp`, `src/embedder.cpp`
 

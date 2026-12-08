@@ -27,6 +27,7 @@
 #include "extension_installer.hpp"
 #include "external_access_policy.hpp"
 #include "vfs_adapter.hpp"
+#include "duckdb_embed_fs.hpp"
 #include <regex>
 #include <chrono>
 #include <thread>
@@ -36,6 +37,32 @@
 
 namespace flapi {
 
+
+namespace {
+
+// The non-internal databases attached to the instance, in attach order.
+std::vector<std::string> AttachedDatabaseNames(duckdb_database db) {
+    std::vector<std::string> names;
+    duckdb_connection conn = nullptr;
+    if (duckdb_connect(db, &conn) != DuckDBSuccess) {
+        return names;
+    }
+    duckdb_result result;
+    if (duckdb_query(conn, "SELECT database_name FROM duckdb_databases() WHERE NOT internal ORDER BY database_oid",
+                     &result) == DuckDBSuccess) {
+        for (idx_t row = 0; row < duckdb_row_count(&result); ++row) {
+            if (char* name = duckdb_value_varchar(&result, 0, row)) {
+                names.emplace_back(name);
+                duckdb_free(name);
+            }
+        }
+    }
+    duckdb_destroy_result(&result);
+    duckdb_disconnect(&conn);
+    return names;
+}
+
+}  // namespace
 
 DatabaseManager::DatabaseManager() {
     // Initialize the database handle to nullptr
@@ -111,13 +138,26 @@ void DatabaseManager::closeDatabaseLocked(bool graceful) {
                                  << ducklake_config.alias << ": " << error;
             }
         }
-        if (host_owned_) {
-            // not ours to checkpoint
-        } else if (run("CHECKPOINT;", error)) {
-            CROW_LOG_INFO << "Checkpointed database";
-        } else {
-            CROW_LOG_WARNING << "Failed to checkpoint database: " << error;
+        if (!host_owned_) {
+            if (run("CHECKPOINT;", error)) {
+                CROW_LOG_INFO << "Checkpointed database";
+            } else {
+                CROW_LOG_WARNING << "Failed to checkpoint database: " << error;
+            }
         }
+    }
+    // The host's instance outlives flAPI, and a host may build flAPI on it again:
+    // take back what flAPI added to it - also after a startup that failed part-way.
+    if (host_owned_) {
+        for (auto it = host_attached_.rbegin(); it != host_attached_.rend(); ++it) {
+            std::string error;
+            const std::string detach = "DETACH DATABASE IF EXISTS " + sql::QuoteIdentifier(*it) + ";";
+            if (!run(detach.c_str(), error)) {
+                CROW_LOG_WARNING << "Failed to detach '" << *it << "' from the host's DuckDB instance: " << error;
+            }
+        }
+        host_attached_.clear();
+        UnregisterEmbeddedFileSystems(*reinterpret_cast<duckdb::DatabaseWrapper*>(db)->database->instance);
     }
 
     ClearVfsDatabase(this);
@@ -302,18 +342,32 @@ void DatabaseManager::initializeDBManagerFromHostDatabase(std::shared_ptr<Config
         CROW_LOG_WARNING << "flAPI is embedded and uses the host's DuckDB instance: duckdb.db_path and the "
                             "duckdb settings [" << list << "] in the configuration are not applied";
     }
-    // A C API handle that shares the host's DatabaseInstance: duckdb_close()
-    // releases this share and leaves the host's database open.
+    // A C API handle that shares the host's DatabaseInstance, built the way
+    // duckdb_open_internal() builds one (duckdb/main/capi/duckdb-c.cpp) but on an
+    // existing instance: duckdb_close() deletes the wrapper and releases this
+    // share only; the host's database stays open.
     auto* wrapper = new duckdb::DatabaseWrapper();
     wrapper->database = duckdb::make_shared_ptr<duckdb::DuckDB>(*host_db.instance);
     db = reinterpret_cast<duckdb_database>(wrapper);
     host_owned_ = true;
+    // What the connection inits and DuckLake ATTACH is DETACHed again on close.
+    const auto before = AttachedDatabaseNames(db);
+    const auto remember_attached = [&] {
+        host_attached_.clear();
+        for (const auto& name : AttachedDatabaseNames(db)) {
+            if (std::find(before.begin(), before.end(), name) == before.end()) {
+                host_attached_.push_back(name);
+            }
+        }
+    };
     try {
         initializeOpenDatabaseLocked(config_manager);
     } catch (...) {
+        remember_attached();
         closeDatabaseLocked(/*graceful=*/false);
         throw;
     }
+    remember_attached();
 }
 
 void DatabaseManager::initializeOpenDatabaseLocked(std::shared_ptr<ConfigManager> config_manager) {
@@ -682,7 +736,7 @@ std::vector<std::string> DatabaseManager::ComputeExternalAccessPreload(const Con
     return preload;
 }
 
-void DatabaseManager::applyExternalAccessPolicy() {
+void DatabaseManager::applyExternalAccessPolicy(bool harden_host_database) {
     if (!config_manager || db == nullptr) {
         throw std::runtime_error("external access policy: the database is not initialised");
     }
@@ -706,6 +760,18 @@ void DatabaseManager::applyExternalAccessPolicy() {
     if (!restricted) {
         SetExternalAccessRestricted(false);
         CROW_LOG_INFO << "external access: full (" << reason << ")";
+        return;
+    }
+    if (host_owned_ && !harden_host_database) {
+        // SET GLOBAL ... lock_configuration cannot be undone: it would lock the
+        // host's instance for the rest of its life. flAPI's own template check
+        // does not touch the instance, so it stays on.
+        SetExternalAccessRestricted(true);
+        CROW_LOG_WARNING << "flAPI is embedded: duckdb-hardening resolves to restricted (" << reason
+                         << "), but flAPI does not lock the host's DuckDB instance (SET GLOBAL "
+                            "enable_external_access, allowed_directories, lock_configuration); the host does "
+                            "that, or opts in with Embedder::Options::harden_host_database. Template statements "
+                            "are still checked.";
         return;
     }
 

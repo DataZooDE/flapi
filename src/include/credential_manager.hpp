@@ -8,10 +8,8 @@
 #include "duckdb.h"
 
 namespace flapi {
-class DatabaseManager;
-}
 
-namespace flapi {
+class DatabaseManager;
 
 /**
  * Credential type for cloud providers.
