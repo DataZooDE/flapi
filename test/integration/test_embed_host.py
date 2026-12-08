@@ -314,8 +314,8 @@ def test_a_host_route_is_served_next_to_the_endpoints(embed_host):
 
 
 async def _list_tools(url):
-    async with streamablehttp_client(url) as (read, write, _):
-        async with ClientSession(read, write) as session:
+    async with _streamable_http_client(url) as streams:
+        async with ClientSession(streams[0], streams[1]) as session:
             await session.initialize()
             return [tool.name for tool in (await session.list_tools()).tools]
 
