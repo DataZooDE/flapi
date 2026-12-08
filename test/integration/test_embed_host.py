@@ -17,7 +17,11 @@ import time
 import pytest
 import requests
 from mcp import ClientSession
-from mcp.client.streamable_http import streamablehttp_client
+
+try:  # mcp 1.x
+    from mcp.client.streamable_http import streamablehttp_client as _streamable_http_client
+except ImportError:  # mcp 2.x renamed it
+    from mcp.client.streamable_http import streamable_http_client as _streamable_http_client
 
 from conftest import find_free_port, get_flapi_binary
 
@@ -115,14 +119,14 @@ def test_rest_endpoint_serves_the_host_table(embed_host):
 
 @pytest.mark.asyncio
 async def test_mcp_tools_list_and_call_at_mcp(embed_host):
-    async with streamablehttp_client(f"{embed_host.base_url}/mcp") as (read, write, _):
-        async with ClientSession(read, write) as session:
+    async with _streamable_http_client(f"{embed_host.base_url}/mcp") as streams:
+        async with ClientSession(streams[0], streams[1]) as session:
             await session.initialize()
             tools = await session.list_tools()
             assert "list_orders" in [tool.name for tool in tools.tools]
 
             result = await session.call_tool("list_orders", {})
-            assert not result.isError, result
+            assert not getattr(result, "is_error", getattr(result, "isError", None)), result  # mcp 2.x / 1.x
             text = "".join(part.text for part in result.content if getattr(part, "text", None))
             for row in HOST_ROWS:
                 assert row["customer"] in text
