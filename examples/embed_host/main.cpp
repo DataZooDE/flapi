@@ -4,7 +4,7 @@
 //
 // It opens an in-memory DuckDB, creates and fills `host_orders` in it, then
 // hands the instance to flAPI, which serves the configuration's endpoints over
-// that table. SIGINT/SIGTERM stop it. test/integration/test_embed_host.py
+// that table, plus a route of its own (/host/ping). SIGINT/SIGTERM stop it. test/integration/test_embed_host.py
 // drives it as a real process.
 //
 // Options the tests use to exercise the embedding contract:
@@ -111,6 +111,11 @@ int main(int argc, char* argv[]) {
             return 1;
         }
     }
+
+    // A route of the host's own, next to flAPI's endpoints.
+    options.register_routes = [](flapi::FlapiApp& app) {
+        CROW_ROUTE(app, "/host/ping")([] { return crow::response(200, "text/plain", "pong"); });
+    };
 
     if (!try_config.empty()) {
         auto first = options;

@@ -1,8 +1,11 @@
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
+
+#include "flapi_app.hpp"
 
 namespace duckdb {
 class DuckDB;
@@ -62,6 +65,11 @@ public:
         /// Let duckdb-hardening lock the host's instance when it resolves to
         /// restricted. Off: flAPI leaves the instance's settings to the host.
         bool harden_host_database = false;
+        /// Registers the host's own routes on flAPI's app, before flAPI's catch-all
+        /// endpoint route, so they take precedence over configured endpoints. Host
+        /// routes pass through flAPI's middlewares (request context, CORS, rate
+        /// limit, auth) like every other request.
+        std::function<void(FlapiApp&)> register_routes;
     };
 
     /// Loads the configuration and prepares flAPI on `db`: connection inits,

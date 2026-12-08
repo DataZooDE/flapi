@@ -304,6 +304,49 @@ def test_a_registered_endpoint_extension_key_loads(workdir):
         assert host.stop() == 0, host.log()
 
 
+def test_a_host_route_is_served_next_to_the_endpoints(embed_host):
+    ping = requests.get(f"{embed_host.base_url}/host/ping", timeout=10)
+    assert ping.status_code == 200, ping.text
+    assert ping.text == "pong"
+    # flAPI's own endpoints and its catch-all still answer.
+    assert requests.get(f"{embed_host.base_url}/orders", timeout=10).json()["data"] == HOST_ROWS
+    assert requests.get(f"{embed_host.base_url}/no/such/endpoint", timeout=10).status_code == 404
+
+
+async def _list_tools(url):
+    async with streamablehttp_client(url) as (read, write, _):
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+            return [tool.name for tool in (await session.list_tools()).tools]
+
+
+@pytest.mark.asyncio
+async def test_mcp_jsonrpc_stays_an_alias_of_mcp(embed_host):
+    assert "list_orders" in await _list_tools(f"{embed_host.base_url}/mcp/jsonrpc")
+
+
+def _set_mcp_path(workdir, path):
+    config = (workdir / "flapi.yaml").read_text()
+    config = config.replace("mcp:\n  enabled: true\n", f"mcp:\n  enabled: true\n  path: {path}\n")
+    assert f"path: {path}" in config
+    (workdir / "flapi.yaml").write_text(config)
+
+
+@pytest.mark.asyncio
+async def test_the_mcp_path_is_configurable(workdir):
+    _set_mcp_path(workdir, "/agents/mcp")
+    host = EmbedHost(workdir, find_free_port()).start()
+    try:
+        host.wait_until_serving()
+        assert "list_orders" in await _list_tools(f"{host.base_url}/agents/mcp")
+        assert "list_orders" in await _list_tools(f"{host.base_url}/mcp/jsonrpc")
+        # Moved, so /mcp is no longer MCP: the catch-all answers there.
+        moved = requests.post(f"{host.base_url}/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "ping"}, timeout=10)
+        assert moved.status_code == 404
+    finally:
+        assert host.stop() == 0, host.log()
+
+
 def test_an_empty_endpoint_extension_key_is_refused(workdir):
     host = EmbedHost(workdir, find_free_port()).start("flapi.yaml", "--extension-key", "")
     host.process.wait(timeout=30)
@@ -320,3 +363,14 @@ def test_strict_endpoint_keys_still_refuse_a_misspelled_extension_key(workdir):
     host.process.wait(timeout=30)
     assert host.stop() == 1, host.log()
     assert "x-erpl-pak" in host.log()
+
+
+def test_an_invalid_mcp_path_stops_the_host(workdir):
+    _set_mcp_path(workdir, "agents")
+    host = EmbedHost(workdir, find_free_port()).start()
+    host.process.wait(timeout=30)
+    assert host.stop() == 1
+    assert (
+        "mcp.path must be a URL path such as /mcp: '/' followed by letters, digits, '-', '_', '.' "
+        "or '/', got 'agents'"
+    ) in host.log()
