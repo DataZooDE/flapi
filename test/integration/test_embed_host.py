@@ -585,3 +585,33 @@ def test_a_call_without_a_name_is_still_put_to_the_host(workdir):
         assert body["error"]["message"] == "HOST-001 refused: tools/call ", body
     finally:
         assert host.stop() == 0, host.log()
+
+
+# ---------------------------------------------------------------------------
+# Options::mcp_only: a host that authorizes every MCP call must not have queries
+# reachable over REST, where authorize_mcp_call is not asked.
+
+def test_mcp_only_refuses_a_configuration_with_a_rest_endpoint(workdir):
+    host = EmbedHost(workdir, find_free_port()).start("flapi.yaml", "--mcp-only")
+    try:
+        assert host.process.wait(timeout=30) == 1, host.log()
+    finally:
+        host.stop()
+    log = host.log()
+    assert "REST endpoint /orders" in log, log
+    assert "orders.yaml" in log, log
+    assert "mcp-only" in log, log
+
+
+@pytest.mark.asyncio
+async def test_mcp_only_serves_mcp_only_tools(workdir):
+    orders = workdir / "sqls" / "orders.yaml"
+    orders.write_text("\n".join(l for l in orders.read_text().splitlines()
+                                if not l.startswith(("url-path:", "method:"))) + "\n")
+    host = EmbedHost(workdir, find_free_port()).start("flapi.yaml", "--mcp-only")
+    try:
+        host.wait_until_serving()
+        assert "list_orders" in await _list_tools(f"{host.base_url}/mcp")
+        assert requests.get(f"{host.base_url}/orders", timeout=10).status_code == 404
+    finally:
+        assert host.stop() == 0, host.log()
