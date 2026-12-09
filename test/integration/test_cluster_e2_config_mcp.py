@@ -239,7 +239,9 @@ def test_resource_read_is_capped_and_shaped(server):
     big = resource_text(server.rpc("resources/read", {"uri": "flapi://big_table"}))
     assert len(json.loads(big["text"])) == 1000
     assert big["_meta"]["truncated"] is True
-    assert big["_meta"]["row_count"] == 5000
+    assert big["_meta"]["max_rows"] == 1000
+    # B3: the read stops at the cap, so the total (5000) is no longer known or reported.
+    assert "row_count" not in big["_meta"]
 
     shaped = json.loads(resource_text(server.rpc("resources/read", {"uri": "flapi://shaped_table"}))["text"])
     assert len(shaped) == 3
