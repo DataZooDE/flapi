@@ -454,7 +454,9 @@ def test_an_embedded_tool_cap_stops_the_query(workdir):
         assert len(result["structuredContent"]["rows"]) == 100
         assert result["structuredContent"]["truncated"] is True
         assert result["content"][0]["_meta"] == {"truncated": True, "max_rows": 100}
-        assert seconds < 1.0, f"{seconds:.2f} s"
+        # Debug DuckDB is many times slower; the memory bound below is the one that holds anywhere.
+        limit = 1.0 if "/release/" in str(embed_host_binary()) else 10.0
+        assert seconds < limit, f"{seconds:.2f} s"
         assert grown < 150 * 1024, f"peak RSS grew {grown / 1024:.0f} MB"
         # The host's instance still answers after the stream was closed mid-query.
         assert requests.get(f"{host.base_url}/orders", timeout=10).json()["data"] == HOST_ROWS

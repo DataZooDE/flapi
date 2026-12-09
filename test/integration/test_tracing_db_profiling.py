@@ -54,12 +54,12 @@ ENDPOINTS = {
         "    validators:\n      - type: int\n        min: 1\n"
     ),
     "filtered.sql": "SELECT r.range AS v FROM range(200000) r WHERE r.range = {{ params.id }}\n",
-    # B3: a capped tool streams its result; the DB span stays open until the stream closes.
-    "capped.yaml": (
-        "template-source: capped.sql\nconnection: [inmem]\n"
-        "mcp-tool:\n  name: capped_tool\n  description: Capped\n  response:\n    max-rows: 5\n"
+    # B3: fails at row 10, inside the cap - the error arrives through a fetch of the stream.
+    "capped_boom.yaml": (
+        "template-source: capped_boom.sql\nconnection: [inmem]\n"
+        "mcp-tool:\n  name: capped_boom_tool\n  description: Fails\n  response:\n    max-rows: 5\n"
     ),
-    "capped.sql": "SELECT r.range AS v, md5(r.range::VARCHAR) AS h FROM range(10000000) r\n",
+    "capped_boom.sql": "SELECT CASE WHEN r.range < 10 THEN r.range ELSE error('boom') END AS v FROM range(10000000) r\n",
 }
 
 
@@ -180,19 +180,59 @@ class TestDbProfiling:
             assert db, "an MCP tools/call produced no DB span"
             assert "flapi.db.latency_ms" in db[0].attributes
 
-    def test_a_capped_streaming_tool_call_is_profiled_and_counts_the_rows_read(self):
-        # B3: max-rows streams the result and closes it early. The DB span must still end
-        # with the profiling summary and the rows actually read (5 shown + 1 probe).
-        for server in _server("summary"):
+    def test_a_capped_streaming_tool_call_is_profiled_and_counts_the_rows_read(self, tmp_path):
+        # B3: max-rows streams the result and closes it early. The DB span must still end with
+        # the rows actually read (5 shown + 1 probe) and the profile of THIS query. DuckDB
+        # finalises the query-level profile when the unfinished stream is destroyed
+        # (CleanupInternal -> EndQueryProfiling): bytes_read > 0 can only come from the parquet
+        # scan itself, never from an earlier statement on the connection. Operator-level metrics
+        # of cancelled pipelines are not merged (DuckDB reports cpu_time 0), so an aborted stream
+        # leaves them absent rather than reporting a fabricated zero.
+        import numpy as np
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        path = tmp_path / "ids.parquet"
+        pq.write_table(pa.table({"id": np.arange(2_000_000, dtype=np.int64)}), str(path))
+        endpoints = dict(ENDPOINTS)
+        endpoints["capped_pq.yaml"] = (
+            "template-source: capped_pq.sql\nconnection: [inmem]\n"
+            "mcp-tool:\n  name: capped_pq_tool\n  description: Capped\n  response:\n    max-rows: 5\n"
+        )
+        endpoints["capped_pq.sql"] = f"SELECT id, md5(id::VARCHAR) AS h FROM read_parquet('{path}')\n"
+        for server in traced_server(endpoints=endpoints, tracing_extra="  db_profiling: detailed\n"):
             r = requests.post(
                 f"{server.base_url}/mcp/jsonrpc",
                 json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                      "params": {"name": "capped_tool", "arguments": {}}},
+                      "params": {"name": "capped_pq_tool", "arguments": {}}},
                 timeout=15)
             assert r.status_code == 200, r.text
             assert r.json()["result"]["structuredContent"]["truncated"] is True
 
-            parent = server.wait_for_server_span(name="tools/call capped_tool")
+            parent = server.wait_for_server_span(name="tools/call capped_pq_tool")
             db = [s for s in _db_spans(server, parent) if "flapi.db.latency_ms" in s.attributes]
             assert db, "a capped MCP tools/call produced no profiled DB span"
-            assert db[0].attributes["db.response.returned_rows"] == 6
+            attrs = db[0].attributes
+            assert attrs["db.response.returned_rows"] == 6
+            assert attrs.get("flapi.db.bytes_read", 0) > 0, attrs
+            assert "flapi.db.cpu_time_ms" not in attrs, attrs
+            assert "flapi.db.rows_scanned" not in attrs, attrs
+
+    def test_a_capped_stream_that_fails_mid_read_marks_its_db_span_failed(self):
+        # B3: a streaming result reports a runtime error only when a fetch fails, after
+        # executePrepared returned. The DB span must still end as an error, like every other
+        # failed query, not as a success that returned 0 rows.
+        for server in _server("summary"):
+            r = requests.post(
+                f"{server.base_url}/mcp/jsonrpc",
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                      "params": {"name": "capped_boom_tool", "arguments": {}}},
+                timeout=15)
+            assert r.status_code == 200, r.text
+            assert r.json()["result"].get("isError") is True, r.text
+
+            parent = server.wait_for_server_span(name="tools/call capped_boom_tool")
+            db = _db_spans(server, parent)
+            assert db, "a failed capped tools/call produced no DB span"
+            failed = [s for s in db if s.attributes.get("error.type") == "query_failed"]
+            assert failed, [s.attributes for s in db]
