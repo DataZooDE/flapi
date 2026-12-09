@@ -68,13 +68,13 @@ class EmbedHost:
     def log(self) -> str:
         return self.log_path.read_text(errors="replace")
 
-    def wait_until_serving(self, timeout: float = 30.0):
+    def wait_until_serving(self, timeout: float = 30.0, probe: str = "/health"):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if self.process.poll() is not None:
                 pytest.fail(f"embed_host exited with {self.process.returncode}:\n{self.log()}")
             try:
-                if requests.get(f"{self.base_url}/health", timeout=2).status_code == 200:
+                if requests.get(f"{self.base_url}{probe}", timeout=2).status_code == 200:
                     return
             except requests.RequestException:
                 pass
@@ -460,5 +460,349 @@ def test_an_embedded_tool_cap_stops_the_query(workdir):
         assert grown < 150 * 1024, f"peak RSS grew {grown / 1024:.0f} MB"
         # The host's instance still answers after the stream was closed mid-query.
         assert requests.get(f"{host.base_url}/orders", timeout=10).json()["data"] == HOST_ROWS
+    finally:
+        assert host.stop() == 0, host.log()
+
+
+# ---------------------------------------------------------------------------
+# Options::authorize_mcp_call: the host decides whether an MCP call that runs
+# something (tools/call, resources/read, prompts/get) may go ahead.
+
+RESOURCE_ENDPOINT = (
+    "mcp-resource:\n"
+    "  name: orders_resource\n"
+    "  description: The host's orders as a resource\n"
+    "  mime-type: application/json\n"
+    "template-source: orders.sql\n"
+    "connection:\n"
+    "  - host\n"
+)
+
+PROMPT_ENDPOINT = (
+    "mcp-prompt:\n"
+    "  name: orders_prompt\n"
+    "  description: A prompt about the host's orders\n"
+    "  template: |\n"
+    "    Summarise the orders.\n"
+)
+
+
+def _jsonrpc(base_url, method, params):
+    r = requests.post(f"{base_url}/mcp/jsonrpc", json={
+        "jsonrpc": "2.0", "id": 7, "method": method, "params": params}, timeout=30)
+    return r.status_code, r.json()
+
+
+def _start_refusing_host(workdir, *flags):
+    (workdir / "sqls" / "orders_resource.yaml").write_text(RESOURCE_ENDPOINT)
+    (workdir / "sqls" / "orders_prompt.yaml").write_text(PROMPT_ENDPOINT)
+    host = EmbedHost(workdir, find_free_port()).start("flapi.yaml", *flags)
+    host.wait_until_serving()
+    return host
+
+
+@pytest.mark.asyncio
+async def test_the_host_refuses_a_tool_call_with_its_own_error(workdir):
+    """The official MCP client sees the host's JSON-RPC error: its code, message and data."""
+    try:  # mcp < 2 calls it McpError, with the error in .error; 2.x MCPError carries code/message/data itself
+        from mcp.shared.exceptions import McpError
+    except ImportError:
+        from mcp.shared.exceptions import MCPError as McpError
+
+    host = _start_refusing_host(workdir, "--refuse-mcp-calls")
+    try:
+        async with _streamable_http_client(f"{host.base_url}/mcp") as streams:
+            async with ClientSession(streams[0], streams[1]) as session:
+                await session.initialize()
+                # Listing is not a call: the host is not asked.
+                assert "list_orders" in [t.name for t in (await session.list_tools()).tools]
+                with pytest.raises(McpError) as refused:
+                    await session.call_tool("list_orders", {})
+        error = getattr(refused.value, "error", refused.value)
+        assert error.code == -32000
+        assert error.message == "HOST-001 refused: tools/call list_orders"
+        assert error.data == {"code": "refused", "method": "tools/call", "name": "list_orders"}
+        assert "embed_host: asked about tools/call list_orders" in host.log()
+    finally:
+        assert host.stop() == 0, host.log()
+
+
+def test_the_host_is_asked_before_a_resource_read_and_a_prompt_get(workdir):
+    host = _start_refusing_host(workdir, "--refuse-mcp-calls")
+    try:
+        for method, params, name in (
+            ("resources/read", {"uri": "flapi://orders_resource"}, "flapi://orders_resource"),
+            ("prompts/get", {"name": "orders_prompt", "arguments": {}}, "orders_prompt"),
+        ):
+            status, body = _jsonrpc(host.base_url, method, params)
+            assert status == 200, body
+            assert "result" not in body, body
+            assert body["error"]["code"] == -32000, body
+            assert body["error"]["message"] == f"HOST-001 refused: {method} {name}"
+            assert body["error"]["data"] == {"code": "refused", "method": method, "name": name}
+    finally:
+        assert host.stop() == 0, host.log()
+
+
+def test_an_allowing_host_lets_every_call_run(workdir):
+    host = _start_refusing_host(workdir, "--allow-mcp-calls")
+    try:
+        status, body = _jsonrpc(host.base_url, "tools/call", {"name": "list_orders", "arguments": {}})
+        assert status == 200 and not body["result"].get("isError"), body
+        assert body["result"]["structuredContent"]["rows"] == HOST_ROWS
+        status, body = _jsonrpc(host.base_url, "resources/read", {"uri": "flapi://orders_resource"})
+        assert status == 200 and "result" in body, body
+        assert "alpha" in body["result"]["contents"][0]["text"]
+        status, body = _jsonrpc(host.base_url, "prompts/get", {"name": "orders_prompt", "arguments": {}})
+        assert status == 200 and "result" in body, body
+        assert "asked about tools/call list_orders" in host.log()
+        assert "asked about resources/read flapi://orders_resource" in host.log()
+        assert "asked about prompts/get orders_prompt" in host.log()
+    finally:
+        assert host.stop() == 0, host.log()
+
+
+def test_a_throwing_authorizer_refuses_the_call(workdir):
+    """Fail closed: an exception in the host's authorizer never lets the call through."""
+    host = _start_refusing_host(workdir, "--throwing-mcp-authorizer")
+    try:
+        status, body = _jsonrpc(host.base_url, "tools/call", {"name": "list_orders", "arguments": {}})
+        assert status == 200, body
+        assert "result" not in body, body
+        assert body["error"]["code"] == -32603, body
+        # Neither the name nor the exception text is sent back: the name is the client's own input.
+        assert body["error"]["message"] == "Internal error: the host could not authorize tools/call"
+        # The exception text is the host's business: logged, not sent to the client.
+        assert "authorizer failed on purpose" not in str(body)
+        assert "authorizer failed on purpose" in host.log()
+    finally:
+        assert host.stop() == 0, host.log()
+
+
+def test_a_call_without_a_name_is_still_put_to_the_host(workdir):
+    """The host sees malformed calls too (an empty name), so it can refuse them before flAPI parses them."""
+    host = _start_refusing_host(workdir, "--refuse-mcp-calls")
+    try:
+        status, body = _jsonrpc(host.base_url, "tools/call", {"arguments": {}})
+        assert body["error"]["message"] == "HOST-001 refused: tools/call ", body
+        status, body = _jsonrpc(host.base_url, "tools/call", {"name": 42, "arguments": {}})
+        assert body["error"]["message"] == "HOST-001 refused: tools/call ", body
+    finally:
+        assert host.stop() == 0, host.log()
+
+
+# ---------------------------------------------------------------------------
+# Options::mcp_only: a host that authorizes every MCP call must not have queries
+# reachable over REST, where authorize_mcp_call is not asked.
+
+def test_mcp_only_refuses_a_configuration_with_a_rest_endpoint(workdir):
+    host = EmbedHost(workdir, find_free_port()).start("flapi.yaml", "--mcp-only")
+    try:
+        assert host.process.wait(timeout=30) == 1, host.log()
+    finally:
+        host.stop()
+    log = host.log()
+    assert "REST endpoint /orders" in log, log
+    assert "orders.yaml" in log, log
+    assert "serves MCP only" in log, log
+
+
+@pytest.mark.asyncio
+async def test_mcp_only_serves_mcp_only_tools(workdir):
+    orders = workdir / "sqls" / "orders.yaml"
+    orders.write_text("\n".join(l for l in orders.read_text().splitlines()
+                                if not l.startswith(("url-path:", "method:"))) + "\n")
+    host = EmbedHost(workdir, find_free_port()).start("flapi.yaml", "--mcp-only")
+    try:
+        host.wait_until_serving()
+        assert "list_orders" in await _list_tools(f"{host.base_url}/mcp")
+        assert requests.get(f"{host.base_url}/orders", timeout=10).status_code == 404
+    finally:
+        assert host.stop() == 0, host.log()
+
+
+# ---------------------------------------------------------------------------
+# Review round on #294 (closes #297): every MCP method but the non-executing ones
+# is put to the host; the host learns who calls, with what, and which endpoint;
+# the Embedder can keep tasks and cloud credentials out of the host's database
+# and leave out flAPI's own service routes.
+
+LISTING = [("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                           "clientInfo": {"name": "t", "version": "0"}}),
+           ("ping", {}), ("tools/list", {}), ("resources/list", {}),
+           ("resources/templates/list", {}), ("prompts/list", {})]
+
+ASKED = [("logging/setLevel", {"level": "debug"}, "debug"),
+         ("completion/complete", {"ref": {"type": "ref/prompt", "name": "orders_prompt"},
+                                  "argument": {"name": "x", "value": "y"}}, "orders_prompt"),
+         ("completion/complete", {"ref": "list_orders", "argument": "limit"}, "list_orders"),
+         ("tasks/get", {"taskId": "t-1"}, "t-1"),
+         ("tasks/cancel", {"taskId": "t-1"}, "t-1"),
+         ("no/such/method", {}, "")]
+
+
+def test_every_method_that_is_not_a_listing_is_put_to_the_host(workdir):
+    """#297: logging/setLevel changed the process-wide log level for any client; completion and
+    tasks were not asked about either. Now only a fixed set of non-executing methods skip the host."""
+    host = _start_refusing_host(workdir, "--refuse-mcp-calls")
+    try:
+        for method, params, name in ASKED:
+            status, body = _jsonrpc(host.base_url, method, params)
+            assert status == 200, body
+            assert body.get("error", {}).get("message") == f"HOST-001 refused: {method} {name}", (method, body)
+        for method, params in LISTING:
+            status, body = _jsonrpc(host.base_url, method, params)
+            assert status == 200 and "result" in body, (method, body)
+            assert f"asked about {method} " not in host.log(), method
+        assert "Setting log level" not in host.log()
+    finally:
+        assert host.stop() == 0, host.log()
+
+
+def test_the_host_learns_the_principal_arguments_and_endpoint(workdir):
+    host = _start_refusing_host(workdir, "--allow-mcp-calls")
+    try:
+        _jsonrpc(host.base_url, "tools/call", {"name": "list_orders", "arguments": {"limit": 2}})
+        _jsonrpc(host.base_url, "tools/call", {"name": "no_such_tool", "arguments": {}})
+        _jsonrpc(host.base_url, "resources/read", {"uri": "flapi://orders_resource"})
+        _jsonrpc(host.base_url, "prompts/get", {"name": "orders_prompt", "arguments": {}})
+        log = host.log()
+        assert 'asked about tools/call list_orders principal=- endpoint=list_orders@orders.yaml arguments={"limit":2}' in log, log
+        assert "asked about tools/call no_such_tool principal=- endpoint=- arguments={}" in log, log
+        assert "asked about resources/read flapi://orders_resource principal=- endpoint=orders_resource@orders_resource.yaml arguments=-" in log, log
+        assert "asked about prompts/get orders_prompt principal=- endpoint=orders_prompt@orders_prompt.yaml arguments={}" in log, log
+    finally:
+        assert host.stop() == 0, host.log()
+
+
+JWT_SECRET = "embed-host-test-secret"
+JWT_ISSUER = "embed-host-test"
+
+
+def _jwt(sub, roles):
+    import base64, hashlib, hmac, json
+    b64 = lambda d: base64.urlsafe_b64encode(d).rstrip(b"=").decode()
+    now = int(time.time())
+    head = b64(json.dumps({"alg": "HS256", "typ": "JWT"}).encode())
+    body = b64(json.dumps({"iss": JWT_ISSUER, "sub": sub, "roles": roles, "iat": now, "exp": now + 600}).encode())
+    sig = b64(hmac.new(JWT_SECRET.encode(), f"{head}.{body}".encode(), hashlib.sha256).digest())
+    return f"{head}.{body}.{sig}"
+
+
+def test_the_host_learns_the_authenticated_principal(workdir):
+    config = (workdir / "flapi.yaml").read_text().replace(
+        "mcp:\n  enabled: true\n",
+        f"mcp:\n  enabled: true\n  auth:\n    enabled: true\n    type: bearer\n"
+        f"    jwt-secret: {JWT_SECRET}\n    jwt-issuer: {JWT_ISSUER}\n")
+    (workdir / "flapi.yaml").write_text(config)
+    host = _start_refusing_host(workdir, "--allow-mcp-calls")
+    try:
+        r = requests.post(f"{host.base_url}/mcp/jsonrpc", timeout=30,
+                          headers={"Authorization": f"Bearer {_jwt('alice', ['analyst'])}"},
+                          json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                "params": {"name": "list_orders", "arguments": {}}})
+        # The host allows; flAPI's own per-tool role check (no allowed-roles) then refuses.
+        assert r.status_code == 403 and "allowed-roles" in r.text, r.text
+        assert "asked about tools/call list_orders principal=alice[analyst] endpoint=list_orders@orders.yaml" in host.log()
+    finally:
+        assert host.stop() == 0, host.log()
+
+
+def test_client_strings_in_errors_are_json_escaped(workdir):
+    host = _start_refusing_host(workdir, "--allow-mcp-calls")
+    try:
+        nasty = 'x"y\\z\n\u0001'
+        status, body = _jsonrpc(host.base_url, "logging/setLevel", {"level": nasty})
+        assert body["error"]["message"] == f"Invalid log level: {nasty}", body
+        status, body = _jsonrpc(host.base_url, "completion/complete", {"ref": nasty, "argument": "a"})
+        assert nasty in body["error"]["message"], body
+        status, body = _jsonrpc(host.base_url, nasty, {})
+        assert body["error"]["code"] == -32601 and nasty in body["error"]["message"], body
+    finally:
+        assert host.stop() == 0, host.log()
+
+
+def test_the_throwing_authorizer_text_is_valid_json_for_any_method(workdir):
+    host = _start_refusing_host(workdir, "--throwing-mcp-authorizer")
+    try:
+        status, body = _jsonrpc(host.base_url, 'odd"method\n', {})
+        assert body["error"]["code"] == -32603, body
+        assert body["error"]["message"] == 'Internal error: the host could not authorize odd"method\n', body
+    finally:
+        assert host.stop() == 0, host.log()
+
+
+def _host_report(host, what):
+    """The line embed_host prints at exit: `embed_host: host <what> after flAPI: ...`."""
+    for line in host.log().splitlines():
+        if line.startswith(f"embed_host: host {what} after flAPI: "):
+            return line.split(": ", 2)[2]
+    raise AssertionError(host.log())
+
+
+def test_tasks_persistence_off_leaves_no_table_in_the_host_database(workdir):
+    host = _start_refusing_host(workdir, "--allow-mcp-calls")
+    assert host.stop() == 0, host.log()
+    assert "flapi_mcp_tasks" in _host_report(host, "tables"), "by default the task store is a table"
+    host = _start_refusing_host(workdir, "--allow-mcp-calls", "--no-task-persistence")
+    assert host.stop() == 0, host.log()
+    assert "flapi_mcp_tasks" not in _host_report(host, "tables")
+
+
+AWS = {"AWS_ACCESS_KEY_ID": "AKIAEMBEDHOSTTEST", "AWS_SECRET_ACCESS_KEY": "not-a-real-secret",
+       "AWS_REGION": "eu-central-1"}
+
+
+def test_cloud_credentials_off_creates_no_secret_from_the_environment(workdir, monkeypatch):
+    for k, v in AWS.items():
+        monkeypatch.setenv(k, v)
+    host = _start_refusing_host(workdir, "--allow-mcp-calls")
+    assert host.stop() == 0, host.log()
+    assert "zz_flapi_s3" in _host_report(host, "secrets"), "by default flAPI turns them into a secret"
+    host = _start_refusing_host(workdir, "--allow-mcp-calls", "--no-cloud-credentials")
+    assert host.stop() == 0, host.log()
+    # Only flAPI's own: DuckDB may load the user's persistent secrets (~/.duckdb/stored_secrets).
+    assert "zz_flapi" not in _host_report(host, "secrets")
+    assert "AKIAEMBEDHOSTTEST" not in host.log()
+
+
+def test_service_routes_off_leaves_only_mcp_and_the_host_routes(workdir):
+    (workdir / "sqls" / "orders_resource.yaml").write_text(RESOURCE_ENDPOINT)
+    orders = workdir / "sqls" / "orders.yaml"
+    orders.write_text("\n".join(l for l in orders.read_text().splitlines()
+                                if not l.startswith(("url-path:", "method:"))) + "\n")
+    host = EmbedHost(workdir, find_free_port()).start("flapi.yaml", "--no-service-routes")
+    try:
+        host.wait_until_serving(probe="/host/ping")
+        for path in ("/", "/health", "/health/live", "/doc", "/doc.yaml", "/doc/assets/swagger-ui.css",
+                     "/config", "/mcp/health"):
+            assert requests.get(f"{host.base_url}{path}", timeout=10).status_code == 404, path
+        status, body = _jsonrpc(host.base_url, "tools/list", {})
+        assert "list_orders" in str(body), body
+    finally:
+        assert host.stop() == 0, host.log()
+
+
+NOT_AN_OBJECT = ('[{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_orders","arguments":{}}}]',
+                 "[]", "[1]", '"x"', "42", "null", "true")
+
+
+@pytest.mark.parametrize("path", ["/mcp", "/mcp/jsonrpc"])
+def test_a_body_that_is_not_a_json_object_is_an_invalid_request(workdir, path):
+    """A JSON-RPC batch (an array) or any other non-object body crashed the process (SIGSEGV) before it
+    reached a handler. It is answered with -32600 Invalid Request, runs nothing and asks nothing."""
+    host = _start_refusing_host(workdir, "--refuse-mcp-calls")
+    try:
+        for body in NOT_AN_OBJECT:
+            r = requests.post(f"{host.base_url}{path}", data=body, timeout=10,
+                              headers={"Content-Type": "application/json",
+                                       "Accept": "application/json, text/event-stream"})
+            assert r.status_code == 400, (body, r.status_code, r.text)
+            answer = r.json()
+            assert answer["error"]["code"] == -32600, (body, answer)
+            assert answer["id"] is None, (body, answer)
+            assert host.process.poll() is None, (body, host.log())
+        assert "asked about" not in host.log()
+        assert requests.get(f"{host.base_url}/host/ping", timeout=10).text == "pong"
     finally:
         assert host.stop() == 0, host.log()

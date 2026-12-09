@@ -57,6 +57,16 @@ void Embedder::Impl::build(duckdb::DuckDB& db, const Options& options) {
     } catch (const std::exception& e) {
         throw std::runtime_error("Error while loading configuration, Details: " + std::string(e.what()));
     }
+    if (options.mcp_only) {
+        for (const auto& endpoint : *config->getEndpoints()) {
+            if (endpoint.isRESTEndpoint()) {
+                throw std::runtime_error("Error while loading configuration, Details: REST endpoint " + endpoint.urlPath +
+                                         " in " + endpoint.config_file_path +
+                                         ": this host serves MCP only (Embedder::Options::mcp_only); remove its "
+                                         "url-path and method");
+            }
+        }
+    }
     if (options.port > 0) {
         config->setHttpPort(options.port);
     }
@@ -64,7 +74,9 @@ void Embedder::Impl::build(duckdb::DuckDB& db, const Options& options) {
         config->setHttpHost(options.host);
     }
     Tracing().configure(config->getTracingConfig());
-    LoadCloudCredentialsFromEnvironment();
+    if (options.load_cloud_credentials) {
+        LoadCloudCredentialsFromEnvironment();
+    }
 
     // The same database startup as the `flapi` server, on the host's instance.
     auto database = std::make_shared<DatabaseManager>();
@@ -74,7 +86,7 @@ void Embedder::Impl::build(duckdb::DuckDB& db, const Options& options) {
         throw std::runtime_error("Error creating database, Details: " + std::string(e.what()));
     }
     try {
-        PrepareDatabaseForServing(config, *database);
+        PrepareDatabaseForServing(config, *database, options.load_cloud_credentials);
         try {
             database->applyExternalAccessPolicy(options.harden_host_database);
         } catch (const std::exception& e) {
@@ -82,7 +94,12 @@ void Embedder::Impl::build(duckdb::DuckDB& db, const Options& options) {
             throw std::runtime_error("duckdb-hardening: " + RedactUrlsInText(e.what()));
         }
         try {
-            server = std::make_shared<APIServer>(config, database, false, "", options.register_routes);
+            APIServer::HostOptions host;
+            host.routes = options.register_routes;
+            host.authorize_mcp_call = options.authorize_mcp_call;
+            host.service_routes = options.service_routes;
+            host.persist_mcp_tasks = options.persist_mcp_tasks;
+            server = std::make_shared<APIServer>(config, database, false, "", std::move(host));
         } catch (const std::exception& e) {
             throw std::runtime_error("Error while setting up the server, Details: " + std::string(e.what()));
         }

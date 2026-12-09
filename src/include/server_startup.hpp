@@ -15,7 +15,9 @@ void LoadCloudCredentialsFromEnvironment();
 /// After DatabaseManager is initialised and before the external access policy:
 /// registers embed://, configures the cloud credentials the configuration
 /// references, and checks that the configuration and template storage is
-/// reachable (warnings only).
-void PrepareDatabaseForServing(const std::shared_ptr<ConfigManager>& config_manager, DatabaseManager& db_manager);
+/// reachable (warnings only). `configure_cloud_credentials` false creates no
+/// secret from the environment's credentials (flapi::Embedder).
+void PrepareDatabaseForServing(const std::shared_ptr<ConfigManager>& config_manager, DatabaseManager& db_manager,
+                               bool configure_cloud_credentials = true);
 
 }  // namespace flapi

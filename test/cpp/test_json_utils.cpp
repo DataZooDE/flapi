@@ -456,3 +456,12 @@ TEST_CASE("JsonUtils::valueToString with wvalue", "[json][utils][conversion][wva
         REQUIRE(result == "");
     }
 }
+
+TEST_CASE("JsonUtils wvalue extractString returns the string, not its JSON spelling", "[json][utils][wvalue]") {
+    // A client's method, level or tool name with a quote, backslash or control
+    // character came back with its escapes (`x\"y`), so an error message built
+    // from it escaped them a second time.
+    auto parsed = crow::json::load(R"({"s":"x\"y\\z\n\u0001"})");
+    crow::json::wvalue json(parsed);
+    REQUIRE(JsonUtils::extractString(json["s"]) == std::string("x\"y\\z\n\x01"));
+}

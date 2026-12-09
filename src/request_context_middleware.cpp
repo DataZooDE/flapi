@@ -99,7 +99,8 @@ SpanContextIds metaTraceContextFromBody(const crow::request& req) {
         return {};
     }
     const auto doc = crow::json::load(req.body);
-    if (!doc || !doc.has("params")) {
+    // has() is for objects only: on an array (a JSON-RPC batch) it crashed the process.
+    if (!doc || doc.t() != crow::json::type::Object || !doc.has("params")) {
         return {};
     }
     const auto& params = doc["params"];

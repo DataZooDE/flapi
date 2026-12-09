@@ -36,7 +36,7 @@ APIServer::APIServer(std::shared_ptr<ConfigManager> cm,
                      std::shared_ptr<DatabaseManager> db_manager, 
                      bool config_service_enabled,
                      const std::string& config_service_token,
-                     std::function<void(FlapiApp&)> host_routes)
+                     HostOptions host)
     : configManager(cm), dbManager(db_manager), openAPIDocGenerator(std::make_shared<OpenAPIDocGenerator>(cm, db_manager)), requestHandler(dbManager, cm), startedAt(std::chrono::steady_clock::now())
 {
     // Initialize MCP session manager
@@ -89,11 +89,19 @@ APIServer::APIServer(std::shared_ptr<ConfigManager> cm,
     try {
         mcpRouteHandlers = std::make_unique<MCPRouteHandlers>(cm, db_manager, mcpSessionManager,
                                                                mcpCapabilitiesDetector,
-                                                               std::move(config_tool_adapter));
+                                                               std::move(config_tool_adapter),
+                                                               cm->getHttpPort(), host.persist_mcp_tasks);
         CROW_LOG_DEBUG << "MCP Route Handlers initialized successfully";
     } catch (const std::exception& e) {
         CROW_LOG_ERROR << "Failed to initialize MCP Route Handlers: " << e.what();
         mcpRouteHandlers = nullptr;
+    }
+
+    if (mcpRouteHandlers) {
+        mcpRouteHandlers->setCallAuthorizer(std::move(host.authorize_mcp_call));
+    } else if (host.authorize_mcp_call) {
+        // The host asked to decide every MCP call; without the handlers there are none to decide.
+        throw std::runtime_error("the MCP route handlers did not initialize, so the host's MCP call authorizer cannot be installed");
     }
 
     CROW_LOG_INFO << "APIServer MCP Route Handlers status: " << (mcpRouteHandlers ? "initialized" : "failed to initialize");
@@ -102,7 +110,7 @@ APIServer::APIServer(std::shared_ptr<ConfigManager> cm,
     configService = std::make_shared<ConfigService>(configManager, dbManager, config_service_enabled, config_service_token);
     
     createApp();
-    setupRoutes(host_routes);
+    setupRoutes(host.routes, host.service_routes);
     setupCORS();
     setupHeartbeat();
 
@@ -121,10 +129,12 @@ void APIServer::createApp()
     app.get_middleware<AuthMiddleware>().initialize(configManager, dbManager);
 }
 
-void APIServer::setupRoutes(const std::function<void(FlapiApp&)>& host_routes) {
+void APIServer::setupRoutes(const std::function<void(FlapiApp&)>& host_routes, bool service_routes) {
     CROW_LOG_INFO << "Setting up routes...";
     CROW_LOG_INFO << "APIServer setupRoutes called - MCP Route Handlers available: " << (mcpRouteHandlers ? "yes" : "no");
 
+    // flAPI's own service routes; a host program may serve its own instead.
+    if (service_routes) {
     CROW_ROUTE(app, "/")([](){
         CROW_LOG_INFO << "Root route accessed";
         std::string logo = R"(
@@ -228,10 +238,12 @@ void APIServer::setupRoutes(const std::function<void(FlapiApp&)>& host_routes) {
             return generateOpenAPIDoc();
         });
 
+    }
+
     // Register MCP routes BEFORE the catch-all route
     // This ensures /mcp/jsonrpc matches before the catch-all /<path> route
     if (mcpRouteHandlers) {
-        mcpRouteHandlers->registerRoutes(app, configManager->getHttpPort());
+        mcpRouteHandlers->registerRoutes(app, configManager->getHttpPort(), service_routes);
     } else {
         CROW_LOG_WARNING << "MCP Route Handlers not initialized, skipping MCP route registration";
     }

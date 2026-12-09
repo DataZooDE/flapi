@@ -1,9 +1,11 @@
 FROM ubuntu:24.04
 
-# Setup the basic necessities
-RUN apt-get update -y -qq
-RUN apt-get install -y -qq software-properties-common
-RUN apt-get install -y -qq --fix-missing \
+# Setup the basic necessities. One RUN per apt-get update + install: a cached `apt-get update`
+# layer otherwise serves a stale index, and the install 404s once the archive drops a version
+# (security.ubuntu.com libheif, 2026-12).
+RUN apt-get update -y -qq && \
+    apt-get install -y -qq software-properties-common && \
+    apt-get install -y -qq --fix-missing \
     git \
     ninja-build \
     cmake \
@@ -28,7 +30,8 @@ RUN apt-get install -y -qq --fix-missing \
     libz-dev \
     openssh-client \
     pkg-config \
-    autoconf
+    autoconf && \
+    rm -rf /var/lib/apt/lists/*
 
 # Install cmake 3.21
 RUN mkdir /cmake_3_21 && \

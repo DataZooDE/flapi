@@ -25,19 +25,33 @@
 namespace flapi {
 
 
+/// What a host program embedding flAPI (flapi::Embedder) adds or turns off.
+struct APIServerHostOptions {
+    /// The host's own routes, registered before the catch-all endpoint route.
+    std::function<void(FlapiApp&)> routes;
+    /// Asked about MCP calls (see McpCall).
+    McpCallAuthorizer authorize_mcp_call;
+    /// false: leave out flAPI's own service routes (/, /health, /health/live,
+    /// /config, /doc, /doc.yaml, /doc/assets/..., /mcp/health, the config
+    /// service's /api/v1/_config/...).
+    bool service_routes = true;
+    /// false: MCP tasks live in memory only; no flapi_mcp_tasks table.
+    bool persist_mcp_tasks = true;
+};
+
 class ConfigService;   // forward declaration
 class HeartbeatWorker; // forward declaration
 
 class APIServer 
 {
 public:
-    /// `host_routes` (flapi::Embedder) registers a host program's own routes,
-    /// before the catch-all endpoint route.
+    using HostOptions = APIServerHostOptions;
+
     explicit APIServer(std::shared_ptr<ConfigManager> config_manager,
                       std::shared_ptr<DatabaseManager> db_manager,
                       bool config_service_enabled = false,
                       const std::string& config_service_token = "",
-                      std::function<void(FlapiApp&)> host_routes = {});
+                      HostOptions host = {});
     ~APIServer();
 
     crow::response getConfig();
@@ -86,7 +100,7 @@ private:
     void warmEndpoint(const EndpointConfig& endpoint);
 
     void createApp();
-    void setupRoutes(const std::function<void(FlapiApp&)>& host_routes);
+    void setupRoutes(const std::function<void(FlapiApp&)>& host_routes, bool service_routes = true);
     void setupCORS();
     void setupHeartbeat();
     void handleDynamicRequest(const crow::request& req, crow::response& res);

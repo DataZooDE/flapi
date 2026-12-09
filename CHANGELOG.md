@@ -29,6 +29,18 @@ All notable changes to flAPI are documented here. Versions follow `vYY.MM.DD` (t
 - **`flapi::Embedder`** runs flAPI inside a C++ host program on the host's own DuckDB instance,
   with the host's routes registered next to flAPI's (`src/include/embedder.hpp`,
   `examples/embed_host`).
+- **`Embedder::Options::authorize_mcp_call`** lets the host decide every MCP request except the
+  ones that only list or negotiate (initialize, ping, server/discover, `*/list`,
+  notifications/*): tools/call, resources/read, prompts/get, completion/complete,
+  logging/setLevel, tasks/* and any method flAPI does not know (#297). It runs after flAPI's MCP
+  authentication and learns the caller (`McpPrincipal`), the call's arguments and the endpoint it
+  resolves to. A refusal is the host's JSON-RPC error (code, message, `data`); an exception in the
+  host's function refuses with -32603 and does not echo the client's name. **`mcp_only`** refuses
+  a configuration with a REST endpoint, so no query is reachable past that decision.
+  **`persist_mcp_tasks = false`** keeps MCP tasks in memory (no `flapi_mcp_tasks` table in the
+  host's database), **`load_cloud_credentials = false`** creates no `zz_flapi_*` secret from
+  AWS/GCS/Azure environment variables, and **`service_routes = false`** leaves out `/`, `/health`,
+  `/config`, `/doc` and `/mcp/health`.
 
 ### Changes
 
@@ -99,6 +111,15 @@ All notable changes to flAPI are documented here. Versions follow `vYY.MM.DD` (t
 
 ### Fixed
 
+- **A JSON array posted to the MCP endpoint no longer crashes the server.** The request-context
+  middleware looked for `params._meta` in any JSON body with a call that is valid for objects only,
+  so a JSON-RPC batch, or any array, sent to `mcp.path` or `/mcp/jsonrpc` ended the process with
+  SIGSEGV, unauthenticated. A body that is not one request object is now answered with HTTP 400 and
+  `-32600 Invalid Request` (batches are not supported); nothing in it runs.
+- **MCP error messages escape client text.** `logging/setLevel`, `completion/complete` and an
+  unknown method built their error JSON by string concatenation, so a quote in the client's value
+  broke the response. String parameters are also read as the string the client meant: a `\"` or
+  `\n` in a method, level or name used to stay in its escaped spelling.
 - **Concurrent first OIDC requests no longer race on the per-issuer handler map.** The REST auth
   middleware and the MCP auth handler got-or-created each issuer's OIDC handler in a map without a
   lock, so the first requests arriving together built several handlers, each fetching the discovery
