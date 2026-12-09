@@ -45,7 +45,8 @@ public:
                              std::shared_ptr<MCPSessionManager> session_manager,
                              std::shared_ptr<MCPClientCapabilitiesDetector> capabilities_detector,
                              std::unique_ptr<ConfigToolAdapter> config_tool_adapter = nullptr,
-                             int port = 8080);
+                             int port = 8080,
+                             bool persist_tasks = true);
 
     ~MCPRouteHandlers() = default;
 
@@ -54,7 +55,8 @@ public:
      * @param app The Crow application to register routes with
      * @param port The port number for the MCP server
      */
-    void registerRoutes(flapi::FlapiApp& app, int port = 8080);
+    /// `service_routes` false leaves out /mcp/health (flapi::Embedder::Options::service_routes).
+    void registerRoutes(flapi::FlapiApp& app, int port = 8080, bool service_routes = true);
 
     /**
      * Refresh MCP entities from the configuration.
@@ -89,6 +91,8 @@ private:
     crow::response handleHealth(const crow::request& req);
 
     // The host's answer for a call that runs something, or nullopt to go on.
+    /// A JSON-RPC error object; `message` is escaped.
+    static std::string jsonRpcError(int code, const std::string& message);
     std::optional<MCPResponse> askHostAboutCall(const MCPRequest& request, const crow::request& http_req) const;
 
     // JSON-RPC message handling

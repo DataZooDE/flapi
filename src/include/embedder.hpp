@@ -74,19 +74,34 @@ public:
         /// that needs protecting must check credentials itself. A callback that
         /// throws fails the construction (which then rolls back).
         std::function<void(FlapiApp&)> register_routes;
-        /// Asked before every MCP tools/call, resources/read and prompts/get,
-        /// on every MCP path (`mcp.path` and /mcp/jsonrpc): after flAPI's MCP
-        /// authentication (when `mcp.auth` is on), before flAPI resolves the
-        /// target or applies its per-tool role checks. A refusal ends the call
-        /// with the host's JSON-RPC error (see McpCallAuthorizer). Listing
-        /// (tools/list, ...) is not a call and is not put to it. REST endpoints
-        /// are not covered: a host that must decide every query should configure
-        /// MCP-only endpoints (no `url-path`). Empty: flAPI decides alone.
+        /// Asked about every MCP request except the ones that only list or
+        /// negotiate (see McpCall for both sets), on every MCP path
+        /// (`mcp.path` and /mcp/jsonrpc): after flAPI's MCP authentication
+        /// (when `mcp.auth` is on), before flAPI runs the method or applies its
+        /// per-tool role checks. It learns the caller, the arguments and the
+        /// endpoint the call resolves to. A refusal ends the call with the
+        /// host's JSON-RPC error (see McpCallAuthorizer). REST endpoints are not
+        /// covered: a host that must decide every query should set mcp_only.
+        /// Empty: flAPI decides alone.
         McpCallAuthorizer authorize_mcp_call;
         /// Refuse a configuration with a REST endpoint (`url-path`): every query
         /// is then reached over MCP only, where authorize_mcp_call is asked. The
         /// construction throws naming the first one and its file.
         bool mcp_only = false;
+        /// Keep MCP tasks (the 2026-07-28 Tasks extension) in a
+        /// `flapi_mcp_tasks` table on the host's instance, so they survive a
+        /// restart. Off: tasks live in memory only and flAPI creates no table.
+        bool persist_mcp_tasks = true;
+        /// Turn AWS, GCS and Azure credentials found in the environment into
+        /// DuckDB secrets (`zz_flapi_s3`, ...) on the host's instance, as the
+        /// `flapi` server does. Off: flAPI neither reads those variables nor
+        /// creates secrets; the host owns the instance's secrets.
+        bool load_cloud_credentials = true;
+        /// Serve flAPI's own service routes: /, /health, /health/live, /config,
+        /// /doc, /doc.yaml, /doc/assets/..., /mcp/health and the config service.
+        /// Off: only MCP, configured endpoints and the host's routes answer;
+        /// the rest is 404. A host that serves its own health route turns it off.
+        bool service_routes = true;
     };
 
     /// Loads the configuration and prepares flAPI on `db`: connection inits,

@@ -22,7 +22,12 @@
 //   --allow-mcp-calls        Options::authorize_mcp_call allows every call
 //   --throwing-mcp-authorizer  Options::authorize_mcp_call throws
 //   --mcp-only               Options::mcp_only
-// Each authorizer prints "embed_host: asked about <method> <name>".
+//   --no-task-persistence    Options::persist_mcp_tasks = false
+//   --no-cloud-credentials   Options::load_cloud_credentials = false
+//   --no-service-routes      Options::service_routes = false
+// Each authorizer prints "embed_host: asked about <method> <name>
+// principal=<subject[roles]|-> endpoint=<name@file|-> arguments=<json|->".
+// At exit it prints the host's tables and secrets.
 
 #include <atomic>
 #include <chrono>
@@ -35,6 +40,9 @@
 #include <string>
 #include <thread>
 
+#include <filesystem>
+
+#include "config_manager.hpp"
 #include "duckdb.hpp"
 #include "embedder.hpp"
 
@@ -60,7 +68,8 @@ void onSignal(int) {
 int usage() {
     std::cerr << "usage: embed_host --config <flapi.yaml> --port <port> [--try-config <yaml>] "
                  "[--try-throwing-routes] [--extension-key <key>]... [--harden-host-database] [--lifecycle-checks] "
-                 "[--destroy-while-serving] [--refuse-mcp-calls|--allow-mcp-calls|--throwing-mcp-authorizer] [--mcp-only]\n";
+                 "[--destroy-while-serving] [--refuse-mcp-calls|--allow-mcp-calls|--throwing-mcp-authorizer] [--mcp-only] "
+                 "[--no-task-persistence] [--no-cloud-credentials] [--no-service-routes]\n";
     return 2;
 }
 
@@ -69,6 +78,38 @@ int usage() {
 std::string hostDatabases(duckdb::DuckDB& db) {
     return queryScalar(db, "SELECT string_agg(database_name, ', ' ORDER BY database_name) "
                            "FROM duckdb_databases() WHERE NOT internal");
+}
+
+std::string hostTables(duckdb::DuckDB& db) {
+    return queryScalar(db, "SELECT coalesce(string_agg(table_name, ', ' ORDER BY table_name), '(none)') "
+                           "FROM duckdb_tables()");
+}
+
+std::string hostSecrets(duckdb::DuckDB& db) {
+    return queryScalar(db, "SELECT coalesce(string_agg(name, ', ' ORDER BY name), '(none)') FROM duckdb_secrets()");
+}
+
+// "<name>@<file>" of the endpoint a call resolves to, or "-".
+std::string endpointIdentity(const flapi::EndpointConfig* endpoint) {
+    if (endpoint == nullptr) {
+        return "-";
+    }
+    std::string name = endpoint->isMCPTool()       ? endpoint->mcp_tool->name
+                       : endpoint->isMCPResource() ? endpoint->mcp_resource->name
+                       : endpoint->isMCPPrompt()   ? endpoint->mcp_prompt->name
+                                                   : endpoint->urlPath;
+    return name + "@" + std::filesystem::path(endpoint->config_file_path).filename().string();
+}
+
+std::string principalText(const flapi::McpPrincipal& principal) {
+    if (!principal.authenticated) {
+        return "-";
+    }
+    std::string roles;
+    for (const auto& role : principal.roles) {
+        roles += (roles.empty() ? "" : ",") + role;
+    }
+    return principal.subject + "[" + roles + "]";
 }
 
 std::string hostSetting(duckdb::DuckDB& db, const std::string& name) {
@@ -107,6 +148,12 @@ int main(int argc, char* argv[]) {
             mcp_authorizer = flag;
         } else if (flag == "--mcp-only") {
             options.mcp_only = true;
+        } else if (flag == "--no-task-persistence") {
+            options.persist_mcp_tasks = false;
+        } else if (flag == "--no-cloud-credentials") {
+            options.load_cloud_credentials = false;
+        } else if (flag == "--no-service-routes") {
+            options.service_routes = false;
         } else {
             return usage();
         }
@@ -137,7 +184,11 @@ int main(int argc, char* argv[]) {
     if (!mcp_authorizer.empty()) {
         options.authorize_mcp_call =
             [mcp_authorizer](const flapi::McpCall& call) -> std::optional<flapi::McpCallRefusal> {
-            std::cerr << "embed_host: asked about " << call.method << " " << call.name << std::endl;
+            std::cerr << "embed_host: asked about " << call.method << " " << call.name
+                      << " principal=" << principalText(call.principal)
+                      << " endpoint=" << endpointIdentity(call.endpoint) << " arguments="
+                      << (call.arguments ? crow::json::wvalue(*call.arguments).dump() : std::string("-"))
+                      << std::endl;
             if (mcp_authorizer == "--throwing-mcp-authorizer") {
                 throw std::runtime_error("the host's authorizer failed on purpose");
             }
@@ -146,8 +197,11 @@ int main(int argc, char* argv[]) {
             }
             flapi::McpCallRefusal refusal;
             refusal.message = "HOST-001 refused: " + call.method + " " + call.name;
-            // The method and name are ASCII in the tests; a real host escapes them.
-            refusal.data_json = R"({"code":"refused","method":")" + call.method + R"(","name":")" + call.name + R"("})";
+            crow::json::wvalue data;
+            data["code"] = "refused";
+            data["method"] = call.method;
+            data["name"] = call.name;
+            refusal.data_json = data.dump();
             return refusal;
         };
     }
@@ -226,6 +280,8 @@ int main(int argc, char* argv[]) {
     }
     flapi.reset();
     std::cerr << "embed_host: host databases after flAPI: " << hostDatabases(db) << "\n";
+    std::cerr << "embed_host: host tables after flAPI: " << hostTables(db) << "\n";
+    std::cerr << "embed_host: host secrets after flAPI: " << hostSecrets(db) << "\n";
     if (lifecycle_checks) {
         try {
             flapi::Embedder again(db, options);

@@ -632,6 +632,7 @@ LISTING = [("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
 ASKED = [("logging/setLevel", {"level": "debug"}, "debug"),
          ("completion/complete", {"ref": {"type": "ref/prompt", "name": "orders_prompt"},
                                   "argument": {"name": "x", "value": "y"}}, "orders_prompt"),
+         ("completion/complete", {"ref": "list_orders", "argument": "limit"}, "list_orders"),
          ("tasks/get", {"taskId": "t-1"}, "t-1"),
          ("tasks/cancel", {"taskId": "t-1"}, "t-1"),
          ("no/such/method", {}, "")]
@@ -697,7 +698,8 @@ def test_the_host_learns_the_authenticated_principal(workdir):
                           headers={"Authorization": f"Bearer {_jwt('alice', ['analyst'])}"},
                           json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                                 "params": {"name": "list_orders", "arguments": {}}})
-        assert r.status_code == 200, r.text
+        # The host allows; flAPI's own per-tool role check (no allowed-roles) then refuses.
+        assert r.status_code == 403 and "allowed-roles" in r.text, r.text
         assert "asked about tools/call list_orders principal=alice[analyst] endpoint=list_orders@orders.yaml" in host.log()
     finally:
         assert host.stop() == 0, host.log()
@@ -709,8 +711,7 @@ def test_client_strings_in_errors_are_json_escaped(workdir):
         nasty = 'x"y\\z\n\u0001'
         status, body = _jsonrpc(host.base_url, "logging/setLevel", {"level": nasty})
         assert body["error"]["message"] == f"Invalid log level: {nasty}", body
-        status, body = _jsonrpc(host.base_url, "completion/complete",
-                                {"ref": {"type": "ref/prompt", "name": nasty}, "argument": {"name": "a", "value": "b"}})
+        status, body = _jsonrpc(host.base_url, "completion/complete", {"ref": nasty, "argument": "a"})
         assert nasty in body["error"]["message"], body
         status, body = _jsonrpc(host.base_url, nasty, {})
         assert body["error"]["code"] == -32601 and nasty in body["error"]["message"], body
@@ -757,7 +758,8 @@ def test_cloud_credentials_off_creates_no_secret_from_the_environment(workdir, m
     assert "zz_flapi_s3" in _host_report(host, "secrets"), "by default flAPI turns them into a secret"
     host = _start_refusing_host(workdir, "--allow-mcp-calls", "--no-cloud-credentials")
     assert host.stop() == 0, host.log()
-    assert _host_report(host, "secrets") == "(none)"
+    # Only flAPI's own: DuckDB may load the user's persistent secrets (~/.duckdb/stored_secrets).
+    assert "zz_flapi" not in _host_report(host, "secrets")
     assert "AKIAEMBEDHOSTTEST" not in host.log()
 
 

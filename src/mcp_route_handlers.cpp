@@ -334,7 +334,8 @@ MCPRouteHandlers::MCPRouteHandlers(std::shared_ptr<ConfigManager> config_manager
                                  std::shared_ptr<MCPSessionManager> session_manager,
                                  std::shared_ptr<MCPClientCapabilitiesDetector> capabilities_detector,
                                  std::unique_ptr<ConfigToolAdapter> config_tool_adapter,
-                                 int port)
+                                 int port,
+                                 bool persist_tasks)
     : config_manager_(config_manager), db_manager_(db_manager),
       session_manager_(session_manager), capabilities_detector_(capabilities_detector),
       config_tool_adapter_(std::move(config_tool_adapter)),
@@ -356,7 +357,9 @@ MCPRouteHandlers::MCPRouteHandlers(std::shared_ptr<ConfigManager> config_manager
     {
         const auto& mcp_cfg = config_manager->getMCPConfig();
         MCPTaskManager::SqlExec sql_exec = nullptr;
-        if (db_manager) {
+        // persist_tasks false (flapi::Embedder::Options::persist_mcp_tasks):
+        // tasks live in memory only, and nothing is written to the database.
+        if (db_manager && persist_tasks) {
             auto dbm = db_manager;
             sql_exec = [dbm](const std::string& sql)
                 -> std::vector<std::map<std::string, std::string>> {
@@ -453,7 +456,7 @@ const char* knownMcpMethodOrUnknown(const std::string& method) {
 
 }  // namespace
 
-void MCPRouteHandlers::registerRoutes(flapi::FlapiApp& app, int port) {
+void MCPRouteHandlers::registerRoutes(flapi::FlapiApp& app, int port, bool service_routes) {
     port_ = port; // Update port if provided
 
     CROW_LOG_INFO << "Registering MCP routes with application...";
@@ -686,7 +689,8 @@ void MCPRouteHandlers::registerRoutes(flapi::FlapiApp& app, int port) {
             return resp;
         });
 
-    // Health check endpoint
+    // Health check endpoint (not with service_routes off: a host serves its own).
+    if (service_routes) {
     CROW_ROUTE(app, "/mcp/health")
         .methods("GET"_method)
         ([this]() -> crow::response {
@@ -711,6 +715,7 @@ void MCPRouteHandlers::registerRoutes(flapi::FlapiApp& app, int port) {
 
             return crow::response(200, health);
         });
+    }
 
     // GET on the MCP endpoint would be the legacy SSE stream, which flAPI does
     // not implement; the 2026-07-28 transport also removed it. Respond 405.
@@ -1299,42 +1304,115 @@ crow::json::wvalue MCPRouteHandlers::endpointToMCPResourceDefinition(const Endpo
     return resource_def;
 }
 
+namespace {
+
+// The MCP methods that only list or negotiate: they run nothing a host could
+// want to refuse, and are not put to it. Everything else is, including methods
+// this flAPI does not know (#297: logging/setLevel, completion/complete and
+// tasks/* went unasked when the host was asked about a fixed set instead).
+bool mcpMethodSkipsHost(const std::string& method) {
+    return method == "initialize" || method == "ping" || method == "server/discover"
+        || method == "tools/list" || method == "resources/list" || method == "resources/templates/list"
+        || method == "prompts/list" || method.rfind("notifications/", 0) == 0;
+}
+
+// `obj[key]` when it is a string, else "".
+std::string stringMember(const crow::json::rvalue& obj, const char* key) {
+    if (obj.t() == crow::json::type::Object && obj.has(key) && obj[key].t() == crow::json::type::String) {
+        return obj[key].s();
+    }
+    return "";
+}
+
+// At most `max` bytes of client text for an error message (crow escapes it).
+std::string clientText(const std::string& text, size_t max = 128) {
+    return text.size() <= max ? text : text.substr(0, max) + "...";
+}
+
+}  // namespace
+
+std::string MCPRouteHandlers::jsonRpcError(int code, const std::string& message) {
+    crow::json::wvalue error;
+    error["code"] = code;
+    error["message"] = message;
+    return error.dump();
+}
+
 std::optional<MCPResponse> MCPRouteHandlers::askHostAboutCall(const MCPRequest& request,
                                                                const crow::request& http_req) const {
-    if (!call_authorizer_) {
+    if (!call_authorizer_ || mcpMethodSkipsHost(request.method)) {
         return std::nullopt;
     }
-    const char* name_key = nullptr;
-    if (request.method == "tools/call" || request.method == "prompts/get") {
-        name_key = "name";
-    } else if (request.method == "resources/read") {
-        name_key = "uri";
-    } else {
-        return std::nullopt;
-    }
-    // The name as the client sent it; anything but a string is "" (the host
-    // still decides: a malformed call is refused or left to flAPI's checks).
-    std::string name;
+    // What the call names, as the client sent it; anything but a string is ""
+    // (the host still decides: a malformed call is refused or left to flAPI).
     auto params = crow::json::load(request.params.dump());
-    if (params && params.t() == crow::json::type::Object && params.has(name_key)
-        && params[name_key].t() == crow::json::type::String) {
-        name = params[name_key].s();
+    const bool has_params = params && params.t() == crow::json::type::Object;
+    std::string name;
+    const crow::json::rvalue* arguments = nullptr;
+    const EndpointConfig* endpoint = nullptr;
+    if (has_params) {
+        const auto& m = request.method;
+        if (m == "tools/call" || m == "prompts/get") {
+            name = stringMember(params, "name");
+            if (params.has("arguments")) {
+                arguments = &params["arguments"];
+            }
+        } else if (m == "resources/read") {
+            name = stringMember(params, "uri");
+        } else if (m == "completion/complete") {
+            // flAPI's own form names the tool or prompt in `ref`; the spec's is
+            // {"type": "ref/prompt", "name": ...} or {"type": "ref/resource", "uri": ...}.
+            name = stringMember(params, "ref");
+            if (name.empty() && params.has("ref")) {
+                name = stringMember(params["ref"], "name");
+                if (name.empty()) {
+                    name = stringMember(params["ref"], "uri");
+                }
+            }
+        } else if (m == "logging/setLevel") {
+            name = stringMember(params, "level");
+        } else if (m.rfind("tasks/", 0) == 0) {
+            name = stringMember(params, "taskId");
+        }
+        if (!name.empty()) {
+            const std::string resource_name =
+                name.rfind("flapi://", 0) == 0 ? name.substr(std::string("flapi://").size()) : std::string();
+            for (const auto& e : *config_manager_->getEndpoints()) {
+                if ((m == "tools/call" && e.isMCPTool() && e.mcp_tool->name == name)
+                    || (m == "prompts/get" && e.isMCPPrompt() && e.mcp_prompt->name == name)
+                    || (m == "resources/read" && e.isMCPResource() && e.mcp_resource->name == resource_name)) {
+                    endpoint = &e;
+                    break;
+                }
+            }
+        }
+    }
+    McpPrincipal principal;
+    if (auth_handler_) {
+        if (auto ac = auth_handler_->authenticate(http_req)) {
+            principal.authenticated = ac->authenticated || !ac->username.empty();
+            principal.subject = ac->username;
+            principal.email = ac->email;
+            principal.roles = ac->roles;
+            principal.auth_type = ac->auth_type;
+        }
     }
 
     std::optional<McpCallRefusal> refusal;
     bool failed = false;
     try {
-        refusal = call_authorizer_(McpCall{request.method, name, http_req});
+        refusal = call_authorizer_(McpCall{request.method, name, http_req, principal, arguments, endpoint});
     } catch (const std::exception& e) {
-        CROW_LOG_ERROR << "the host's MCP call authorizer failed on " << request.method << ": " << e.what();
+        CROW_LOG_ERROR << "the host's MCP call authorizer failed on " << clientText(request.method) << ": " << e.what();
         failed = true;
     } catch (...) {
-        CROW_LOG_ERROR << "the host's MCP call authorizer failed on " << request.method;
+        CROW_LOG_ERROR << "the host's MCP call authorizer failed on " << clientText(request.method);
         failed = true;
     }
     if (failed) {
-        // Fail closed, and keep the exception's text out of the response.
-        refusal = McpCallRefusal{-32603, "Internal error: the host could not authorize " + request.method + " " + name, ""};
+        // Fail closed. Neither the exception's text nor the client's name goes
+        // back; the method is cut and escaped.
+        refusal = McpCallRefusal{-32603, "Internal error: the host could not authorize " + clientText(request.method), ""};
     }
     if (!refusal) {
         return std::nullopt;
@@ -1383,7 +1461,7 @@ MCPResponse MCPRouteHandlers::handleMessage(const MCPRequest& request, const cro
         const bool is_legacy_only = request.method == "initialize"
             || request.method == "ping" || request.method == "logging/setLevel";
         if ((modern && is_legacy_only) || (!modern && is_modern_only)) {
-            response.error = "{\"code\":-32601,\"message\":\"Method not found: " + request.method + "\"}";
+            response.error = jsonRpcError(-32601, "Method not found: " + clientText(request.method));
         } else if (request.method == "server/discover") {
             response = handleServerDiscoverRequest(request, http_req);
         } else if (request.method == "tasks/get") {
@@ -1413,11 +1491,11 @@ MCPResponse MCPRouteHandlers::handleMessage(const MCPRequest& request, const cro
         } else if (request.method == "ping") {
             response = handlePingRequest(request, http_req);
         } else {
-            response.error = "{\"code\":-32601,\"message\":\"Method not found\"}";
+            response.error = jsonRpcError(-32601, "Method not found: " + clientText(request.method));
         }
     } catch (const std::exception& e) {
         CROW_LOG_ERROR << "Error handling MCP method '" << request.method << "': " << e.what();
-        response.error = "{\"code\":-32603,\"message\":\"Internal error: " + std::string(e.what()) + "\"}";
+        response.error = jsonRpcError(-32603, "Internal error: " + std::string(e.what()));
     }
 
     return response;
@@ -1651,7 +1729,7 @@ MCPResponse MCPRouteHandlers::handleInitializeRequest(const MCPRequest& request,
         response.result = result.dump();
     } catch (const std::exception& e) {
         CROW_LOG_ERROR << "Initialize error: " << e.what();
-        response.error = "{\"code\":-32603,\"message\":\"Initialize error: " + std::string(e.what()) + "\"}";
+        response.error = jsonRpcError(-32603, "Initialize error: " + std::string(e.what()));
     }
 
     return response;
@@ -2542,7 +2620,7 @@ MCPResponse MCPRouteHandlers::handlePingRequest(const MCPRequest& request, const
 
         response.result = result.dump();
     } catch (const std::exception& e) {
-        response.error = "{\"code\":-32603,\"message\":\"Ping error: " + std::string(e.what()) + "\"}";
+        response.error = jsonRpcError(-32603, "Ping error: " + std::string(e.what()));
     }
 
     return response;
@@ -2584,7 +2662,7 @@ MCPResponse MCPRouteHandlers::handleLoggingSetLevelRequest(const MCPRequest& req
         } else if (log_level == "error" || log_level == "critical" || log_level == "alert" || log_level == "emergency") {
             crow_level = crow::LogLevel::Error;
         } else {
-            response.error = "{\"code\":-32602,\"message\":\"Invalid log level: " + log_level + "\"}";
+            response.error = jsonRpcError(-32602, "Invalid log level: " + clientText(log_level));
             return response;
         }
 
@@ -2598,7 +2676,7 @@ MCPResponse MCPRouteHandlers::handleLoggingSetLevelRequest(const MCPRequest& req
 
     } catch (const std::exception& e) {
         CROW_LOG_ERROR << "logging/setLevel error: " << e.what();
-        response.error = "{\"code\":-32603,\"message\":\"Internal error: " + std::string(e.what()) + "\"}";
+        response.error = jsonRpcError(-32603, "Internal error: " + std::string(e.what()));
     }
 
     return response;
@@ -2664,7 +2742,7 @@ MCPResponse MCPRouteHandlers::handleCompletionCompleteRequest(const MCPRequest& 
         }
 
         if (!endpoint) {
-            response.error = "{\"code\":-32602,\"message\":\"Reference not found: " + ref_str + "\"}";
+            response.error = jsonRpcError(-32602, "Reference not found: " + clientText(ref_str));
             return response;
         }
 
@@ -2678,7 +2756,7 @@ MCPResponse MCPRouteHandlers::handleCompletionCompleteRequest(const MCPRequest& 
         }
 
         if (!matching_field) {
-            response.error = "{\"code\":-32602,\"message\":\"Argument not found: " + argument_name + "\"}";
+            response.error = jsonRpcError(-32602, "Argument not found: " + clientText(argument_name));
             return response;
         }
 
@@ -2723,7 +2801,7 @@ MCPResponse MCPRouteHandlers::handleCompletionCompleteRequest(const MCPRequest& 
 
     } catch (const std::exception& e) {
         CROW_LOG_ERROR << "completion/complete error: " << e.what();
-        response.error = "{\"code\":-32603,\"message\":\"Internal error: " + std::string(e.what()) + "\"}";
+        response.error = jsonRpcError(-32603, "Internal error: " + std::string(e.what()));
     }
 
     return response;

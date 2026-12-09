@@ -345,11 +345,14 @@ public:
             return "";
         }
 
-        std::string temp = value.dump();
-        if (temp.length() >= 2 && temp.front() == '"' && temp.back() == '"') {
-            return temp.substr(1, temp.length() - 2);
+        // dump() gives the JSON text, escapes included: read it back, so a
+        // client's `a\"b` or `\n` is the string it means, not its spelling.
+        const std::string text = value.dump();
+        auto parsed = crow::json::load(text);
+        if (parsed && parsed.t() == crow::json::type::String) {
+            return std::string(parsed.s());
         }
-        return temp;
+        return text.length() >= 2 ? text.substr(1, text.length() - 2) : text;
     }
 
     /**

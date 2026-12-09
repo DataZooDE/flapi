@@ -21,7 +21,8 @@ void LoadCloudCredentialsFromEnvironment() {
     cred_manager.logCredentialStatus();
 }
 
-void PrepareDatabaseForServing(const std::shared_ptr<ConfigManager>& config_manager, DatabaseManager& db_manager) {
+void PrepareDatabaseForServing(const std::shared_ptr<ConfigManager>& config_manager, DatabaseManager& db_manager,
+                               bool configure_cloud_credentials) {
     // If a bundle was detected at startup, register the embed:// FS
     // on the DuckDB instance so `read_csv('embed://...')` and similar
     // calls inside SQL templates can resolve to the in-memory archive.
@@ -72,7 +73,8 @@ void PrepareDatabaseForServing(const std::shared_ptr<ConfigManager>& config_mana
         flapi::getGlobalCredentialManager().setAzureReferenced(azure_referenced);
     }
     auto& cred_manager = flapi::getGlobalCredentialManager();
-    if (cred_manager.hasS3Credentials() || cred_manager.hasGCSCredentials() || cred_manager.hasAzureCredentials()) {
+    if (configure_cloud_credentials &&
+        (cred_manager.hasS3Credentials() || cred_manager.hasGCSCredentials() || cred_manager.hasAzureCredentials())) {
         CROW_LOG_INFO << "Configuring cloud credentials in DuckDB...";
         if (cred_manager.configureDuckDB(db_manager)) {
             CROW_LOG_INFO << "Cloud credentials configured successfully";
