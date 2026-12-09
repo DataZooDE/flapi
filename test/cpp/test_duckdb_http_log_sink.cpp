@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -134,6 +135,16 @@ TEST_CASE("attribution guards: nested, scoped and concurrent", "[duckdb_http_log
             }
             CHECK(LookupHttpRequestAttribution(&db_a, 7) == std::optional<std::string>("req-aaaaaaaaaaaaaaaa"));
         }
+        CHECK_FALSE(LookupHttpRequestAttribution(&db_a, 7).has_value());
+    }
+    SECTION("an inner guard that outlives the outer one keeps the id until it ends (B3 streams)") {
+        // A streaming result's guard is taken inside execute()'s scope and lives until the
+        // stream is closed, after execute() and its own guard have returned.
+        auto outer = std::make_unique<HttpRequestAttributionGuard>(&db_a, 7, "req-aaaaaaaaaaaaaaaa");
+        auto stream = std::make_unique<HttpRequestAttributionGuard>(&db_a, 7, "req-aaaaaaaaaaaaaaaa");
+        outer.reset();
+        CHECK(LookupHttpRequestAttribution(&db_a, 7) == std::optional<std::string>("req-aaaaaaaaaaaaaaaa"));
+        stream.reset();
         CHECK_FALSE(LookupHttpRequestAttribution(&db_a, 7).has_value());
     }
     SECTION("concurrent guards never see each other's id") {

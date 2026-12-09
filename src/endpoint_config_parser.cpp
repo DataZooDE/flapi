@@ -85,6 +85,19 @@ EndpointConfigParser::ParseResult EndpointConfigParser::parseFromString(
 
 namespace {
 
+// response.max-rows: a positive row count. 0 would answer every call with no rows and
+// truncated:true - on a paged tool with a `next` naming the same page, which an agent follows
+// forever (B3).
+std::size_t parseMaxRows(const YAML::Node& node, const char* block) {
+    const long long value = node.as<long long>();
+    if (value < 1) {
+        throw std::runtime_error(std::string(block) + ".response.max-rows must be at least 1 (got " +
+                                 std::to_string(value) + ")");
+    }
+    return static_cast<std::size_t>(value);
+}
+
+
 std::string joinKeys(const std::vector<std::string>& keys, const std::string& quote = "") {
     std::string out;
     for (const auto& key : keys) {
@@ -426,7 +439,7 @@ void EndpointConfigParser::parseMcpToolFields(
     // and default-inert, so leaving the block out preserves existing behaviour.
     if (auto response_node = mcp_tool_node["response"]; response_node.IsDefined()) {
         if (auto mr = response_node["max-rows"]; mr.IsDefined()) {
-            tool_info.response.max_rows = mr.as<std::size_t>();
+            tool_info.response.max_rows = parseMaxRows(mr, "mcp-tool");
         }
         if (auto rc = response_node["redact-columns"]; rc.IsDefined()) {
             for (const auto& column : rc) {
@@ -492,7 +505,7 @@ void EndpointConfigParser::parseMcpResourceFields(
     // "unset" can fall back to the file's mcp-tool.response at read time.
     if (auto response_node = mcp_resource_node["response"]; response_node.IsDefined()) {
         if (auto mr = response_node["max-rows"]; mr.IsDefined()) {
-            resource_info.response.max_rows = mr.as<std::size_t>();
+            resource_info.response.max_rows = parseMaxRows(mr, "mcp-resource");
         }
         if (auto rc = response_node["redact-columns"]; rc.IsDefined()) {
             std::vector<std::string> columns;

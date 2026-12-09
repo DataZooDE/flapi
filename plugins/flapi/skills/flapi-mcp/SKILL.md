@@ -34,7 +34,8 @@ REST endpoint too. One SQL template serves both.
 - **An MCP call has no default row limit.** REST pages at 100 rows. A `tools/call` with no
   `limit` argument returns every row the SQL produces (1500 rows in the customers
   fixture). Declare a `limit` request field with an `int` validator and a `default`, and/or
-  set `mcp-tool.response.max-rows`. `max-rows` truncates silently, after the query ran.
+  set `mcp-tool.response.max-rows`. `max-rows` stops the query within about one chunk (~2048 rows) of the cap and
+  says so: `structuredContent.truncated` (and `_meta.truncated` when rows were cut).
 - **Do not write `LIMIT` in the template.** flAPI wraps the query in `LIMIT/OFFSET`, both for
   REST pagination and for an MCP `limit` argument. See `flapi-rest`.
 - **The tool's argument types come from validators only.** `int` -> `integer`,
@@ -73,7 +74,7 @@ mcp-tool:
     omit it for all nations. limit caps rows (1-100, default 10).
   result-mime-type: application/json   # default
   response:
-    max-rows: 50                     # hard cap after the query, silent
+    max-rows: 50                     # stops the query; result says truncated
 request:
   - field-name: nation
     field-in: query
@@ -138,7 +139,7 @@ become `string` with `format`. A string validator's `regex` becomes `pattern`, a
 | `description` | required | What the agent reads. Scanned (below) |
 | `result-mime-type` | `application/json` | MIME type of the result |
 | `allowed-roles` | unset | Roles that may call it. **Required on every tool once `mcp.auth.enabled: true`**: a tool without it is denied. `[]` denies everyone. Ignored while MCP auth is off |
-| `response.max-rows` | unset | Cap rows returned to the agent |
+| `response.max-rows` | unset | Cap rows returned to the agent (at least 1). The query stops within about one chunk (~2048 rows) of the cap; the result carries `structuredContent.truncated` |
 | `response.redact-columns` | `[]` | Replace these columns' values with `"<redacted>"` (the key stays) |
 | `response.sample` | `false` | Return only `{sampled, row_count, columns}`, never rows |
 | `rate-limit` | off | `{enabled, max, interval}`: per tool, per principal (anonymous callers share one bucket) |
@@ -266,7 +267,8 @@ SELECT ProductName, UnitPrice FROM nw.Products ORDER BY UnitPrice DESC LIMIT 10
   `resources/templates/list` only (not `resources/list`) and binds `{id}` on read - through
   the `request:` field's default and validators, like `tools/call` (a bad value is `-32602`).
   Declare every `{var}` as a field. A read is capped at `mcp-resource.response.max-rows`
-  (else the file's `mcp-tool.response`, else 1000; `_meta.truncated` says so) and honours
+  (else the file's `mcp-tool.response`, else 1000; the read stops there and `_meta.truncated`
+  says so, with no total `row_count`) and honours
   `redact-columns`; an empty result is `"text":"[]"`.
 - `allowed-roles` works on `mcp-resource` and `mcp-prompt` as on tools.
 

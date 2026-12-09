@@ -814,6 +814,56 @@ runs); a local `flapi.yaml` with a remote
 `src/external_access_policy.cpp`, `src/config_manager.cpp` (`parseDuckDBHardeningConfig`), `src/main.cpp`;
 tests `test/integration/test_external_access.py`.
 
+## 15. Row Caps Stop the Query (B3)
+
+**Decision:** `mcp-tool.response.max-rows` and `mcp-resource.response.max-rows` are applied while the result is
+read. The capped query runs as a DuckDB streaming result (`duckdb_pending_prepared_streaming` +
+`duckdb_execute_pending`); `QueryResult::streamResult` delivers at most max-rows rows, reads one more to learn
+whether there are more, and `QueryExecutor::closeStream()` destroys the result, which stops the statement.
+
+**Why not `LIMIT max-rows + 1` around the SQL:** REST pages already wrap the query in `LIMIT/OFFSET` text, and that
+stays. A second wrapper for the cap would compose with it in string form and with every template quirk (a trailing
+`-- comment`, several statements). The streaming result needs no rewrite, keeps multi-statement templates working
+(every statement but the last runs to completion first, as `duckdb_query` runs them), and the C API documents that
+destroying an unfinished streaming read just stops it. What LIMIT would add is a planner hint: a sorted query becomes
+a top-N. Under a cap, a query that must see every row first (`ORDER BY`, aggregates) still does that work.
+
+**Why the extra row:** without it, a result of exactly max-rows rows cannot be told from a cut one. `max-rows` must be
+at least 1: with 0 every call would be an empty, truncated result whose `next` names the same page.
+
+**Several statements:** every statement but the last runs to completion and gets its own DB span named
+`<context> prelude` (`main query prelude`); only the last, the result, is `main query`, as the single span of the
+uncapped path is. The statements are extracted (parsed) up front, while `duckdb_query` parses one at a time - so a
+statement that parses only after an earlier one ran (`SET max_expression_depth`, a `LOAD` that adds syntax) cannot be
+extracted. Such a template runs the uncapped way and the cap applies to its materialised result: the same rows and
+`truncated` flag, without the bound. A multi-statement `PRAGMA` (`copy_database`) is expanded at extraction and runs
+as its statements.
+
+**Precision:** DuckDB evaluates whole chunks (~2048 rows per thread) and fills a small streaming buffer ahead of the
+reader, so it stops within about one chunk of the cap. An error in a row just past the cap (a failing cast,
+`error()`) can therefore still fail the call; one far past it is never reached.
+
+**Why no total:** counting the rows is the full read the cap avoids. A cut result has `total_count` -1, and a capped
+`resources/read` reports `_meta: {truncated, max_rows}` without the `row_count` it used to have.
+
+**Observability:** the DB span of a streaming query stays open until the stream closes, so its latency and returned
+rows (the rows read, probe included) describe the read that happened. A fetch that fails mid-read (a runtime error,
+an interrupt) closes the stream as `query_failed`. Destroying an unfinished stream ends the query's profile
+(`CleanupInternal` -> `EndQueryProfiling`), so the query-level metrics are its own (an aborted parquet stream reports
+its own bytes read). DuckDB does not merge the operator metrics of cancelled pipelines, though (`cpu_time` reads 0),
+so a stream closed before its end leaves `cpu_time_ms` and `rows_scanned` absent rather than reporting a zero. The
+executor stays registered for `interruptActiveExecutor` (#111) while the stream is open: the work happens in the
+fetches. When the executor prepared the streaming statement itself (no pooled statement cache), it keeps the
+statement alive until the stream is closed. So does the HTTP request attribution (#252): the scan's object-store
+requests, made by DuckDB worker threads during the fetches, are logged with the request id until the stream closes.
+Attribution guards on one connection are reference-counted, so the stream's guard outlives the call that opened it.
+
+**Code:** `src/query_executor.cpp` (`executePrepared(..., streaming)`, `streamLastOf`, `closeStream`, `DriveChunks`),
+`src/database_manager.cpp` (`RunPaginated`'s `row_cap`), `src/mcp_tool_handler.cpp`, `src/mcp_route_handlers.cpp`;
+`src/duckdb_http_log_sink.cpp` (attribution), `src/endpoint_config_parser.cpp` (`max-rows` >= 1); tests
+`test/integration/test_row_cap_at_execution.py`, `test/integration/test_embed_host.py`,
+`test/integration/test_http_debug_log.py`, `test/integration/test_tracing_db_profiling.py`.
+
 ## Summary
 
 These design decisions prioritize:
@@ -827,5 +877,6 @@ These design decisions prioritize:
 8. **Elasticity** - Nothing heavy on the boot path; batch data is produced once and read in place (#11)
 9. **Honesty** - A key that is configured is enforced, or warns that it is not (#12)
 10. **Least privilege** - Templates from a remote origin reach only what the deployment uses (#14)
+11. **Bounded work** - A row cap bounds the query, not only the answer (#15)
 
 For implementation details, see the [component documentation](./components/).

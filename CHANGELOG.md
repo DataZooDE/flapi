@@ -32,6 +32,39 @@ All notable changes to flAPI are documented here. Versions follow `vYY.MM.DD` (t
 
 ### Changes
 
+- **`max-rows` stops the query instead of trimming its result.** `mcp-tool.response.max-rows` and
+  `mcp-resource.response.max-rows` used to be applied after the whole result was materialised,
+  converted to JSON and parsed again: a tool over a 10M-row source took seconds and gigabytes to
+  return 100 rows. The capped query now runs as a DuckDB streaming result; flAPI takes max-rows + 1
+  rows (the extra one says whether rows were cut) and closes the result, which stops DuckDB within
+  about one chunk (~2048 rows per thread) of the cap, so an error in a row just past the cap can
+  still fail the call. A
+  `tools/call` with `max-rows: 100` over a 10M-row `range` + `md5` + join went from 49 s and +7.0 GB
+  peak RSS to 38 ms and +13 MB (10M-row parquet: 49 s / +6.9 GB to 53 ms / +23 MB). A query that
+  must see every row before its first (`ORDER BY`, aggregates) still does that work.
+- **A capped tool says when it was cut.** A tool with `max-rows` carries
+  `structuredContent.truncated` (`true`/`false`; exactly max-rows rows is `false`) and, when rows
+  were cut, `"_meta": {"truncated": true, "max_rows": N}` on its text block - what a capped
+  `resources/read` carries. Its learned `outputSchema` lists `truncated`. Before, the cut was silent.
+- **Breaking: a capped `resources/read` no longer reports `_meta.row_count`.** The total was the full
+  read the cap now avoids; `_meta` is `{"truncated": true, "max_rows": N}`. A client that read
+  `_meta.row_count` must use `_meta.truncated` instead.
+- **The DB span of a capped read** stays open until the stream closes. It ends as `query_failed` when
+  a fetch fails mid-read, and a stream closed early carries the query-level profile (latency, bytes
+  read) but not `cpu_time_ms`/`rows_scanned`: DuckDB does not merge the operator metrics of cancelled
+  pipelines, so they are left absent rather than reported as zero. In a capped multi-statement
+  template only the last statement's span is `main query`; the ones before it are
+  `main query prelude`.
+- **Breaking: `max-rows` must be at least 1** (`mcp-tool.response` and `mcp-resource.response`).
+  `max-rows: 0` is refused at startup and by `--validate-config`: it answered every call with no rows
+  and `truncated: true`, on a paged tool with a `next` naming the same page.
+- **A capped read keeps its HTTP request log attribution (#252).** The object-store requests a
+  capped scan makes on DuckDB worker threads, while the stream is read, are logged with the
+  request id instead of `-`.
+- **A capped template parses like an uncapped one.** A multi-statement template whose last
+  statement parses only after an earlier one ran (`SET max_expression_depth`, a `LOAD` that adds
+  syntax) is run the uncapped way and capped afterwards, instead of failing with a parser error
+  once `max-rows` was set.
 - The RFC 9728 `/.well-known/oauth-protected-resource` document names `mcp.path` (default
   `/mcp`) as the `resource`, not `/mcp/jsonrpc`, unless `mcp.auth.canonical-resource-uri` is set.
 

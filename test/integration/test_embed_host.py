@@ -404,3 +404,61 @@ def test_the_protected_resource_metadata_names_the_configured_mcp_path(workdir):
         assert r.json()["resource"] == f"http://127.0.0.1:{host.port}/agents/mcp"
     finally:
         assert host.stop() == 0, host.log()
+
+
+BIG_TOOL_ENDPOINT = """\
+mcp-tool:
+  name: big_host_tool
+  description: Ten million rows next to the host's table
+  response:
+    max-rows: 100
+template-source: big_host.sql
+connection:
+  - host
+"""
+BIG_HOST_SQL = (
+    "SELECT r.i AS id, md5(r.i::VARCHAR) AS h, o.customer\n"
+    "FROM range(10000000) r(i) JOIN host_orders o ON r.i % 3 = o.order_id - 1\n"
+)
+
+
+def _peak_rss_kb(pid):
+    with open(f"/proc/{pid}/status") as f:
+        return next(int(line.split()[1]) for line in f if line.startswith("VmHWM:"))
+
+
+def _jsonrpc_tool_call(base_url, name):
+    r = requests.post(f"{base_url}/mcp/jsonrpc", json={
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": {}}}, timeout=180)
+    assert r.status_code == 200, r.text
+    return r.json()["result"]
+
+
+@pytest.mark.skipif(not os.path.exists("/proc/self/status"), reason="needs /proc")
+def test_an_embedded_tool_cap_stops_the_query(workdir):
+    """B3 through the Embedder: max-rows caps the read on the host's instance, not the response."""
+    (workdir / "sqls" / "big_host.yaml").write_text(BIG_TOOL_ENDPOINT)
+    (workdir / "sqls" / "big_host.sql").write_text(BIG_HOST_SQL)
+    host = EmbedHost(workdir, find_free_port()).start()
+    try:
+        host.wait_until_serving()
+        _jsonrpc_tool_call(host.base_url, "list_orders")   # warm up
+        before = _peak_rss_kb(host.process.pid)
+        start = time.monotonic()
+        result = _jsonrpc_tool_call(host.base_url, "big_host_tool")
+        seconds = time.monotonic() - start
+        grown = _peak_rss_kb(host.process.pid) - before
+        print(f"\n[row-cap] embedded MCP tools/call: {seconds * 1000:.0f} ms, peak RSS grew {grown / 1024:.1f} MB")
+
+        assert not result.get("isError"), result
+        assert len(result["structuredContent"]["rows"]) == 100
+        assert result["structuredContent"]["truncated"] is True
+        assert result["content"][0]["_meta"] == {"truncated": True, "max_rows": 100}
+        # Debug DuckDB is many times slower; the memory bound below is the one that holds anywhere.
+        limit = 1.0 if "/release/" in str(embed_host_binary()) else 10.0
+        assert seconds < limit, f"{seconds:.2f} s"
+        assert grown < 150 * 1024, f"peak RSS grew {grown / 1024:.0f} MB"
+        # The host's instance still answers after the stream was closed mid-query.
+        assert requests.get(f"{host.base_url}/orders", timeout=10).json()["data"] == HOST_ROWS
+    finally:
+        assert host.stop() == 0, host.log()

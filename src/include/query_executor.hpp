@@ -10,6 +10,7 @@
 #include <thread>
 #include <vector>
 
+#include "duckdb_http_log_sink.hpp"
 #include "prepared_template_rewriter.hpp"
 #include "trace_scope.hpp"
 
@@ -74,18 +75,27 @@ public:
     std::string streamed_json;
     std::string next = "";
     int64_t total_count = -1;
+    // A row cap (DatabaseManager::executeQuery's `row_cap`) cut the result: more rows existed
+    // than were read. total_count is then -1, since counting them is the read the cap avoids.
+    bool truncated = false;
     // The result's column names in SELECT order. crow's object is an
     // unordered map, so `data` alone cannot say which column came first.
     std::vector<std::string> columns;
 
     // `max_rows`: rows past it are read but not converted (the pagination probe row).
+    //
+    // Every reader stops fetching once `max_rows` rows are out, so a streaming result is read no
+    // deeper than it must be. `more`, when given, is set to whether the result has a row past
+    // `max_rows`; finding out reads at most one more chunk. A streaming result's error (which
+    // DuckDB reports only when a fetch fails) is thrown.
     static crow::json::wvalue convertResultToJson(const duckdb_result& result,
-                                                  idx_t max_rows = static_cast<idx_t>(-1));
+                                                  idx_t max_rows = static_cast<idx_t>(-1), bool* more = nullptr);
     // Converts row by row into `sink`; returns the number of rows delivered.
-    static idx_t streamResult(const duckdb_result& result, idx_t max_rows, const ResultSink& sink);
+    static idx_t streamResult(const duckdb_result& result, idx_t max_rows, const ResultSink& sink,
+                              bool* more = nullptr);
     // ResultSink::json_rows: rows written from the vectors into `out`, no wvalue per row.
     static idx_t streamResultAsJsonText(const duckdb_result& result, const std::vector<std::string>& names,
-                                        idx_t max_rows, std::string& out);
+                                        idx_t max_rows, std::string& out, bool* more = nullptr);
     // One row as dumpData() prints it inside the list (columns in SELECT order).
     static void appendRow(const crow::json::wvalue& row, const std::vector<std::string>& columns, std::string& out);
 
@@ -179,10 +189,14 @@ public:
                   const std::optional<std::string>& session_time_zone = std::nullopt);
     ~QueryExecutor();
     
-    void execute(const std::string& query, const std::string& context = "");
+    // `streaming`: the (last) statement's result is a streaming result when DuckDB can stream it
+    // (a SELECT): rows are produced as they are fetched, and closeStream() stops the statement.
+    // Row caps use it so that a capped read never runs the whole query (B3).
+    void execute(const std::string& query, const std::string& context = "", bool streaming = false);
     // The span's db.operation.name comes from duckdb_prepared_statement_type on
     // the handle, so no SQL text is passed in and none can reach a span.
-    void executePrepared(duckdb_prepared_statement stmt, const std::string& context = "");
+    void executePrepared(duckdb_prepared_statement stmt, const std::string& context = "",
+                         bool streaming = false);
 
     // W3.1 PR B: prepare a query that contains `?` placeholders, bind
     // each according to `bindings` (typed conversion via
@@ -194,8 +208,20 @@ public:
     void executeWithBindings(const std::string& sql,
                              const std::vector<PreparedBindingSpec>& bindings,
                              const std::map<std::string, std::string>& values,
-                             const std::string& context = "");
-    
+                             const std::string& context = "", bool streaming = false);
+
+    // Whether `result` is a streaming result that is still open.
+    bool isStreaming() const { return streaming_; }
+    // Destroys an open streaming result - DuckDB stops the statement (a read just stops) - and
+    // ends its span with `rows_read` as db.response.returned_rows and the profiling metrics.
+    // The connection is free for the next statement afterwards. No-op without a stream.
+    //   `failed`: a fetch failed (runtime error, interrupt); the span ends as query_failed.
+    //   `finished`: the stream was read to its end. DuckDB finalises the query-level profile of
+    //   a stream closed early (latency, bytes read are this query's), but does not merge the
+    //   operator metrics of its cancelled pipelines, so those are left absent, not zero.
+    void closeStream(idx_t rows_read, bool failed = false, bool finished = true);
+
+    // Not valid on a streaming result (DuckDB does not know the count until the end).
     idx_t rowCount() const { return has_result ? duckdb_row_count(&result) : 0; }
     idx_t columnCount() const { return has_result ? duckdb_column_count(&result) : 0; }
     std::vector<std::string> columnNames() const {
@@ -206,7 +232,7 @@ public:
         return names;
     }
     
-    crow::json::wvalue toJson(idx_t max_rows = static_cast<idx_t>(-1)) const;
+    crow::json::wvalue toJson(idx_t max_rows = static_cast<idx_t>(-1), bool* more = nullptr) const;
 
     // Interrupt an in-flight query on this executor's connection from another
     // thread. Used by the MCP Tasks extension (issue #111) to make tasks/cancel
@@ -224,12 +250,31 @@ public:
     // executor, and only when a recording span will actually carry the result.
     bool profiling_enabled_ = false;
     void enableProfilingIfRequested(const SpanScope& span);
-    void attachProfilingMetrics(SpanScope& span) const;
+    // `operator_metrics`: also the detailed-tier, operator-derived metrics (cpu time, rows
+    // scanned); false for a stream closed before its end (see closeStream).
+    void attachProfilingMetrics(SpanScope& span, bool operator_metrics = true) const;
     mutable duckdb_result result;
     bool has_result;
 
 private:
     bool borrowed_ = false;
+    // An open streaming result: its span stays open, and the executor stays registered for
+    // interruptActiveExecutor (#111), until closeStream().
+    bool streaming_ = false;
+    SpanScope stream_span_;
+    // The scan of an open stream runs in the fetches after execute() returned, partly on DuckDB
+    // worker threads: their HTTP requests are attributed (#252) until closeStream().
+    std::optional<HttpRequestAttributionGuard> stream_attribution_;
+    std::thread::id stream_thread_;
+    // The prepared statement of an open stream when the executor prepared it itself (no pooled
+    // statement cache): kept alive until closeStream() rather than freed under the open result.
+    duckdb_prepared_statement stream_stmt_ = nullptr;
+    // Hands `stmt` to the open stream, or destroys it when no stream is open.
+    void keepForStreamOrDestroy(duckdb_prepared_statement& stmt);
+    void releaseResult();
+    // Runs every statement of `query` but the last, and opens the last as a stream. False when
+    // the statements cannot be extracted up front (nothing ran): run `query` materialised.
+    bool streamLastOf(const std::string& query, const std::string& context);
     duckdb_prepared_statement cachedPrepare(const std::string& sql);
 };
 

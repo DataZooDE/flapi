@@ -351,6 +351,19 @@ Pagination params:
 only DuckLake tables, where the count is reused until the catalog's next snapshot
 (`CountCache`, see [caching.md](./caching.md#total_count-of-a-cached-endpoint-242)).
 
+## Row Caps (MCP `max-rows`)
+
+`executeQuery(endpoint, ..., row_cap)` runs the main query as a streaming result: at most
+`row_cap` rows (and, on a page, at most `limit`) are delivered, one more is read to know
+whether there are more, and `QueryExecutor::closeStream()` destroys the result, which stops
+DuckDB. A cut result has `QueryResult::truncated` set and `total_count` -1. MCP tools pass
+`mcp-tool.response.max-rows` (not under `sample: true`), `resources/read` its resource cap
+(default 1000). REST does not use it: its pages are bounded by the `LIMIT/OFFSET` wrapper.
+In a multi-statement template the statements before the last run first, each with a
+`main query prelude` span; a template whose statements cannot all be parsed up front runs
+materialised and is capped afterwards. The HTTP request attribution (#252) is held until the
+stream closes. See [DESIGN_DECISIONS § 15](../DESIGN_DECISIONS.md#15-row-caps-stop-the-query-b3).
+
 ## Write Operations
 
 Write operations have additional features:

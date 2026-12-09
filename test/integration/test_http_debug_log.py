@@ -602,3 +602,60 @@ def test_a_url_cannot_forge_log_lines_or_fields(bucket, workdir, log_format):
                 assert json.loads(line)["request_id"] == rid or json.loads(line)["request_id"] == "-", line
     finally:
         stop(proc)
+
+
+# B3: a capped MCP tool streams its result, so DuckDB's reads happen in the fetches that run
+# after the statement was started - on worker threads, while the request is still being served.
+CAPPED_TOOL = """\
+template-source: many_capped.sql
+connection: [inmem]
+mcp-tool:
+  name: many_capped
+  description: The nine objects, capped
+  response:
+    max-rows: 1500000
+"""
+# 2M rows in 40 row groups: DuckDB's worker threads read row groups in parallel while the
+# stream is fetched, long after the statement was started.
+CAPPED_SQL = "SELECT id, md5(id::VARCHAR) AS h FROM read_parquet('s3://mybucket/big/ids.parquet')"
+
+
+def _put_parquet(root):
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    path = os.path.join(root, "mybucket", "big", "ids.parquet")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    pq.write_table(pa.table({"id": np.arange(2_000_000, dtype=np.int64)}), path, row_group_size=50_000)
+
+
+def test_reads_of_a_capped_streaming_tool_carry_the_request_id(bucket, workdir):
+    root, _ = bucket
+    put(root, "mybucket/sqls/many_capped.yaml", CAPPED_TOOL)
+    put(root, "mybucket/sqls/many_capped.sql", CAPPED_SQL)
+    _put_parquet(root)
+    proc, port, read_log = _serve(bucket, workdir, log_http_requests=True, threads=4)
+    try:
+        before = len(FakeS3.requests_seen)
+        r = requests.post(f"http://127.0.0.1:{port}/mcp/jsonrpc", json={
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "many_capped", "arguments": {}}}, timeout=60)
+        seen = FakeS3.requests_seen[before:]
+        rid = r.headers.get("X-Request-Id")
+        assert r.status_code == 200 and rid, r.text
+        result = r.json()["result"]
+        assert not result.get("isError"), result
+        assert len(result["structuredContent"]["rows"]) == 1_500_000 and result["structuredContent"]["truncated"] is True
+        data_reads = [s for s in seen if "mybucket/big/" in str(s)]
+        assert data_reads, f"scenario broken: the capped scan read nothing from the store: {seen}"
+        lines = _lines_for(read_log, rid, len(seen))
+        unattributed = [raw for raw, m in _http_lines(read_log())
+                        if m and m.group("rid") == "-" and "mybucket/big/ids.parquet" in m.group("url")]
+        assert not unattributed, (
+            "a read made while the capped stream was open was logged without the request id:\n"
+            + "\n".join(unattributed))
+        assert len(lines) == len(seen), (
+            f"{len(lines)} line(s) carry request_id={rid}, the fake S3 served {len(seen)}: {seen}\n"
+            f"log: {[raw for raw, _ in _http_lines(read_log())]}")
+    finally:
+        stop(proc)

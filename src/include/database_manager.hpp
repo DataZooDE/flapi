@@ -116,9 +116,12 @@ public:
     enum class TotalCount { Exact, Skip };
 
     // `sink`: rows are handed to it one by one instead of being materialised in QueryResult::data.
+    // `row_cap` (B3, MCP max-rows): the query streams and stops after row_cap + 1 rows; at most
+    // row_cap rows are delivered and QueryResult::truncated says whether more existed (then
+    // total_count stays -1). A page (`limit`) smaller than the cap bounds the read as before.
     QueryResult executeQuery(const EndpointConfig& endpoint, std::map<std::string, std::string>& params,
                              bool with_pagination = true, TotalCount total = TotalCount::Exact,
-                             const ResultSink* sink = nullptr);
+                             const ResultSink* sink = nullptr, std::optional<idx_t> row_cap = std::nullopt);
     QueryResult executeCacheQuery(const EndpointConfig& endpoint, const CacheConfig& cacheConfig, std::map<std::string, std::string>& params);
     QueryResult executeQuery(const std::string& query, const std::map<std::string, std::string>& params = {},
                              bool with_pagination = true, TotalCount total = TotalCount::Exact,
@@ -208,7 +211,8 @@ public:
 private:
     // The single-attempt body; executeQuery wraps it in lock-contention retry.
     QueryResult executeQueryOnce(const EndpointConfig& endpoint, std::map<std::string, std::string>& params,
-                                 bool with_pagination, TotalCount total, const ResultSink* sink);
+                                 bool with_pagination, TotalCount total, const ResultSink* sink,
+                                 std::optional<idx_t> row_cap);
 public:
     
     YAML::Node describeSelectQuery(const EndpointConfig& endpoint);
@@ -238,10 +242,11 @@ private:
                                          const std::map<std::string, std::string>& for_template_params,
                                          bool with_pagination, TotalCount total = TotalCount::Exact,
                                          const ResultSink* sink = nullptr,
-                                         const CountCacheUse* count_cache = nullptr);
+                                         const CountCacheUse* count_cache = nullptr,
+                                         std::optional<idx_t> row_cap = std::nullopt);
     QueryResult executeQueryText(const std::string& query, const std::map<std::string, std::string>& params,
                                  bool with_pagination, TotalCount total, const ResultSink* sink,
-                                 const CountCacheUse* count_cache);
+                                 const CountCacheUse* count_cache, std::optional<idx_t> row_cap = std::nullopt);
 
     void logDuckDBVersion();
     

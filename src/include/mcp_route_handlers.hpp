@@ -238,7 +238,8 @@ private:
     mutable std::unordered_map<std::string, std::string> output_schema_cache_;
     // Infer and cache an outputSchema (JSON Schema string) for `tool_name` from
     // the serialized row array `rows_json`, if not already cached.
-    void cacheOutputSchemaFromRows(const std::string& tool_name, const std::string& rows_json) const;
+    void cacheOutputSchemaFromRows(const std::string& tool_name, const std::string& rows_json,
+                                   bool capped = false) const;
     std::string getCachedOutputSchema(const std::string& tool_name) const;
 
     // Dependencies

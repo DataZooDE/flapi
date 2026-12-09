@@ -52,9 +52,10 @@ void EnableDuckDBHttpRequestLog(duckdb_database db);
 
 // While it lives, HTTP requests DuckDB makes on `conn` from a thread with no
 // request of its own - the worker threads of a parallel scan - are attributed to
-// the flAPI request ambient on the constructing thread. A no-op when the switch is off,
-// when no request is ambient, or when the connection is already attributed
-// (nested execution on the same connection).
+// the flAPI request ambient on the constructing thread. A no-op when the switch is off
+// or when no request is ambient. Guards on one connection nest: the first guard's id
+// stays, and the attribution ends when the last live guard ends, in whatever order they
+// end (a streaming result's guard outlives the call that opened it).
 class HttpRequestAttributionGuard {
 public:
     explicit HttpRequestAttributionGuard(duckdb_connection conn);
