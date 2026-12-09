@@ -70,6 +70,16 @@ All notable changes to flAPI are documented here. Versions follow `vYY.MM.DD` (t
 
 ### Security
 
+- **Endpoints with the same OIDC issuer and client no longer share each other's settings (#293).**
+  flAPI kept one token validator per `issuer-url` and `client-id`. Two endpoints with the same pair
+  but different `allowed-audiences`, `role-claim-path`, `roles-claim`, `groups-claim`,
+  `username-claim`, `email-claim`, `verify-expiration`, `clock-skew-seconds` or `jwks-cache-hours`
+  all validated with the settings of whichever endpoint got the first request. A token minted for
+  an endpoint allowing audience `aud-a` was then accepted by one allowing only `aud-b`, and roles
+  came from another endpoint's claim path. Each OIDC configuration now gets its own validator; the
+  validators for one issuer still share its discovery document and JWKS, so the issuer is fetched
+  once. Upgrade if two endpoints, or an endpoint and the global `auth` block, use one issuer and
+  client with different settings.
 - **The OIDC algorithm allowlist is explicit: RS256, RS384, RS512, ES256, ES384.** `none` and
   HS256/384/512 are refused before any key is looked up, and a token whose `alg` does not fit the key
   its `kid` names (ES256 claimed for an RSA key, RS256 for an EC key, ES384 for a P-256 key, or any

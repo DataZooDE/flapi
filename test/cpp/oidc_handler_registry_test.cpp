@@ -245,3 +245,47 @@ TEST_CASE("the registry key cannot be forged by moving a separator between field
     four.email_claim = "x";
     CHECK(OIDCHandlerRegistry::KeyFor(three) != OIDCHandlerRegistry::KeyFor(four));
 }
+
+TEST_CASE("handlers for one issuer share its discovery and JWKS cache", "[oidc][293]") {
+    OIDCHandlerRegistry registry;
+    registry.getOrCreate(endpointA());
+    registry.getOrCreate(endpointB());
+    CHECK(registry.size() == 2);
+    CHECK(registry.issuerCount() == 1);  // the issuer is discovered once
+
+    registry.getOrCreate(configFor("https://other.example.com"));
+    CHECK(registry.issuerCount() == 2);
+
+    // The JWKS lifetime is a property of the cache, so it gets its own.
+    OIDCConfig short_lived = endpointA();
+    short_lived.jwks_cache_hours = 1;
+    registry.getOrCreate(short_lived);
+    CHECK(registry.size() == 4);
+    CHECK(registry.issuerCount() == 3);
+}
+
+TEST_CASE("concurrent first requests for several settings of one issuer",
+          "[oidc][293][concurrency]") {
+    std::vector<OIDCConfig> configs = {endpointA(), endpointB()};
+    OIDCConfig c = endpointA();
+    c.clock_skew_seconds = 0;
+    configs.push_back(c);
+    int bad_rounds = 0;
+    for (int round = 0; round < kRounds; ++round) {
+        OIDCHandlerRegistry registry;
+        const auto got = raceGetOrCreate(registry, configs);
+        bool ok = registry.size() == configs.size() && registry.issuerCount() == 1;
+        for (std::size_t i = 0; i < got.size(); ++i) {
+            ok = ok && got[i] == got[i % configs.size()];
+            ok = ok && got[i]->config().clock_skew_seconds ==
+                           configs[i % configs.size()].clock_skew_seconds;
+            ok = ok && got[i]->config().allowed_audiences ==
+                           configs[i % configs.size()].allowed_audiences;
+        }
+        if (!ok) {
+            ++bad_rounds;
+        }
+    }
+    INFO(bad_rounds << " of " << kRounds << " rounds");
+    REQUIRE(bad_rounds == 0);
+}
