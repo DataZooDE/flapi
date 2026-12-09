@@ -778,3 +778,28 @@ def test_service_routes_off_leaves_only_mcp_and_the_host_routes(workdir):
         assert "list_orders" in str(body), body
     finally:
         assert host.stop() == 0, host.log()
+
+
+NOT_AN_OBJECT = ('[{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_orders","arguments":{}}}]',
+                 "[]", "[1]", '"x"', "42", "null", "true")
+
+
+@pytest.mark.parametrize("path", ["/mcp", "/mcp/jsonrpc"])
+def test_a_body_that_is_not_a_json_object_is_an_invalid_request(workdir, path):
+    """A JSON-RPC batch (an array) or any other non-object body crashed the process (SIGSEGV) before it
+    reached a handler. It is answered with -32600 Invalid Request, runs nothing and asks nothing."""
+    host = _start_refusing_host(workdir, "--refuse-mcp-calls")
+    try:
+        for body in NOT_AN_OBJECT:
+            r = requests.post(f"{host.base_url}{path}", data=body, timeout=10,
+                              headers={"Content-Type": "application/json",
+                                       "Accept": "application/json, text/event-stream"})
+            assert r.status_code == 400, (body, r.status_code, r.text)
+            answer = r.json()
+            assert answer["error"]["code"] == -32600, (body, answer)
+            assert answer["id"] is None, (body, answer)
+            assert host.process.poll() is None, (body, host.log())
+        assert "asked about" not in host.log()
+        assert requests.get(f"{host.base_url}/host/ping", timeout=10).text == "pong"
+    finally:
+        assert host.stop() == 0, host.log()
