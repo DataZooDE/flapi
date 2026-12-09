@@ -311,8 +311,6 @@ def test_an_empty_endpoint_extension_key_is_refused(workdir):
     assert "embed_host: registerEndpointExtensionKey: an extension key must be a non-empty string" in host.log()
 
 
-@pytest.mark.xfail(strict=True, reason="template.strict-endpoint-keys arrives with flapi#288; "
-                                       "remove this marker when rebasing onto it")
 def test_strict_endpoint_keys_still_refuse_a_misspelled_extension_key(workdir):
     config = (workdir / "flapi.yaml").read_text().replace(
         "  path: './sqls'\n", "  path: './sqls'\n  strict-endpoint-keys: true\n")
