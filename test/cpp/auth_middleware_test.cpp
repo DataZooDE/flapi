@@ -57,7 +57,7 @@ TEST_CASE("AuthMiddleware basic functionality", "[auth]") {
 
     crow::logger::setLogLevel(crow::LogLevel::Debug);
     auto auth_middleware = std::make_unique<AuthMiddleware>();
-    auth_middleware->initialize(config_manager);
+    auth_middleware->initialize(config_manager, nullptr);
 
     SECTION("Request without authentication header") {
         auto endpoint = AuthTestHelper::createEndpointWithInlineUsers();
@@ -267,7 +267,7 @@ TEST_CASE("AuthMiddleware refuses a Secrets-Manager user it never loaded", "[aut
     TempTestConfig temp("test_auth_aws");
     auto config_manager = temp.createConfigManager();
     auto auth_middleware = std::make_unique<AuthMiddleware>();
-    auth_middleware->initialize(config_manager);
+    auth_middleware->initialize(config_manager, nullptr);
 
     // Added after initialize(): its secret was never fetched. Fails closed.
     EndpointConfig endpoint;
@@ -297,7 +297,7 @@ TEST_CASE("AuthMiddleware JWT bearer authentication", "[auth]") {
 
     crow::logger::setLogLevel(crow::LogLevel::Debug);
     auto auth_middleware = std::make_unique<AuthMiddleware>();
-    auth_middleware->initialize(config_manager);
+    auth_middleware->initialize(config_manager, nullptr);
 
     SECTION("Valid JWT token") {
         crow::request req;

@@ -4,6 +4,7 @@
 #include "database_manager.hpp"
 #include <filesystem>
 #include <fstream>
+#include "shared_database_manager.hpp"
 
 using namespace flapi;
 
@@ -446,7 +447,7 @@ TEST_CASE("FileProviderFactory::CreateProvider", "[vfs][factory]") {
 // otherwise cached a raw FileSystem pointer that dangled when the manager was
 // reset. It now keeps no pointer: every call resolves one.
 TEST_CASE("DuckDBVFSProvider works without a DatabaseManager", "[vfs][duckdb]") {
-    DatabaseManager::getInstance()->reset();  // whatever an earlier test left behind
+    flapi::test::SharedDatabaseManager()->reset();  // whatever an earlier test left behind
 
     const auto dir = std::filesystem::temp_directory_path() / "flapi_vfs_lifetime";
     std::filesystem::create_directories(dir);
@@ -473,7 +474,7 @@ TEST_CASE("DuckDBVFSProvider works without a DatabaseManager", "[vfs][duckdb]") 
     SECTION("a provider outlives a DatabaseManager reset") {
         DuckDBVFSProvider provider;
         REQUIRE(provider.ReadFile(file.string()) == "hello vfs");
-        DatabaseManager::getInstance()->reset();
+        flapi::test::SharedDatabaseManager()->reset();
         REQUIRE(provider.ReadFile(file.string()) == "hello vfs");
     }
 

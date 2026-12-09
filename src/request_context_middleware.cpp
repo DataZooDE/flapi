@@ -1,4 +1,5 @@
 #include "request_context_middleware.hpp"
+#include "mcp_constants.hpp"
 #include "flapi_log_handler.hpp"
 #include "in_flight_registry.hpp"
 #include "runtime_metrics.hpp"
@@ -124,7 +125,12 @@ bool isMcpEndpoint(std::string_view raw_path) {
     // also catch /mcp/jsonrpc-something-else.
     const auto query = raw_path.find('?');
     const auto path = query == std::string_view::npos ? raw_path : raw_path.substr(0, query);
-    return path == "/mcp/jsonrpc";
+    for (const char* mcp_path : mcp::constants::kMcpEndpointPaths) {
+        if (path == mcp_path) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool isExcludedRoute(const std::vector<std::string>& excluded, std::string_view raw_path) {

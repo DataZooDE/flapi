@@ -539,6 +539,11 @@ the cloud credentials), in this order:
    `tracked_metrics` (what flAPI itself sets per connection). A template can change no other setting
    (`secret_directory`, `http_proxy`, `allowed_directories`, ...).
 
+**Embedded** (`flapi::Embedder`, on a host program's DuckDB instance), steps 1-4 run only when the host sets
+`Embedder::Options::harden_host_database`: they cannot be undone and would lock the host's instance for the rest
+of its life. Without it, flAPI logs a warning (`flAPI is embedded: duckdb-hardening resolves to restricted ...`)
+and leaves the instance's settings to the host; the template check below still applies.
+
 While restricted, every rendered template (endpoint, cache populate, write, MCP tool, config-service expand) is
 parsed and checked against an **allowlist of statement types** before DuckDB sees it
 (`src/external_access_policy.cpp`). Allowed: `SELECT`/`WITH`, `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `CREATE`/`DROP`/

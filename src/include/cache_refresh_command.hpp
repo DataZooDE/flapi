@@ -10,6 +10,7 @@
 
 namespace flapi {
 
+class DatabaseManager;
 
 struct CacheRefreshOptions {
     std::vector<std::string> endpoints;  // url paths
@@ -40,7 +41,9 @@ std::string CatalogLockMessage(const std::string& endpoint_path);
 // process exit code - 0 all refreshed, 1 at least one refresh failed (or the catalog is locked
 // by a running server), 2 usage error
 // (nothing selected, unknown endpoint, read-only catalog). Opens no HTTP port, runs no warm-up.
+// Initialises `db_manager` from the configuration unless it already is; the caller resets it.
 int RunCacheRefreshCommand(std::shared_ptr<ConfigManager> config_manager,
+                           std::shared_ptr<DatabaseManager> db_manager,
                            const CacheRefreshOptions& options, std::ostream& out);
 
 } // namespace flapi

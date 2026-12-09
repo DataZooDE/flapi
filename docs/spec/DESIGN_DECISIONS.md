@@ -2,30 +2,39 @@
 
 This document explains the rationale behind key architectural and design decisions in flAPI.
 
-## 1. Singleton Pattern for DatabaseManager
+## 1. One injected DatabaseManager, no singleton
 
-**Decision:** DatabaseManager uses the singleton pattern with `getInstance()`.
+**Decision:** A `DatabaseManager` is created by whoever runs flAPI - `main()` for the
+`flapi` server, `flapi::Embedder` for a host program - and handed to everything that needs
+it (`APIServer`, `ConfigService` and its handlers, `AuthMiddleware`, the MCP handlers, the
+cache refresh command). There is no `getInstance()`.
 
 **Rationale:**
-- DuckDB is an in-process database engine with shared state
-- Multiple connections to the same database file require coordination
-- Thread-safe access to the connection pool is critical
-- Extensions are loaded once and shared across all queries
+- DuckDB is an in-process engine: one instance per server, with its extensions, secrets and
+  attached catalogs, shared by every request
+- A host program (see `src/include/embedder.hpp`) owns its DuckDB instance and must be
+  able to hand it to flAPI; a singleton that opens its own database cannot take it
+- Dependencies are visible in constructors, and a test builds exactly what it needs
 
 **Implementation:**
 ```cpp
-// src/include/database_manager.hpp:40
-static std::shared_ptr<DatabaseManager> getInstance();
+auto db_manager = std::make_shared<DatabaseManager>();
+db_manager->initializeDBManagerFromConfig(config_manager);              // flapi opens the database
+db_manager->initializeDBManagerFromHostDatabase(config_manager, host);  // or uses the host's
+APIServer server(config_manager, db_manager);
 ```
 
 **Tradeoffs:**
-- (+) Ensures single DuckDB instance per process
-- (+) Simplifies connection pooling and extension management
-- (+) Thread-safe by design with mutex protection
-- (-) Harder to test in isolation (requires test fixtures)
-- (-) Global state can complicate debugging
+- (+) flAPI can run inside another program, on that program's database
+- (+) No hidden global state between components
+- (-) Some state is still process-wide: logging, tracing, telemetry, cloud credentials, the
+  file providers the configuration is read through (and the database they use for remote
+  reads, `SetVfsDatabase`). One flAPI server per process; `flapi::Embedder` enforces it
+  (a second live one throws), and a new one can be built once the first is destroyed.
+- (-) `CacheManager` holds its `DatabaseManager` by `shared_ptr`: only `reset()` breaks that
+  cycle, so a host that outlives flAPI tears it down with `reset()`, not `shutdown()`.
 
-**Source files:** `src/database_manager.hpp`, `src/database_manager.cpp`
+**Source files:** `src/include/database_manager.hpp`, `src/database_manager.cpp`, `src/embedder.cpp`
 
 ---
 

@@ -1,0 +1,96 @@
+#pragma once
+
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace duckdb {
+class DuckDB;
+}
+
+namespace flapi {
+
+/// Runs flAPI's REST and MCP server inside a host process, on a DuckDB
+/// instance the host opened and owns.
+///
+///     duckdb::DuckDB db(nullptr);
+///     auto flapi = std::make_unique<flapi::Embedder>(db, flapi::Embedder::Options{.config_file = "flapi.yaml"});
+///     std::thread server([&] { flapi->serve(); });   // blocks until stop()
+///     ...
+///     flapi->stop();          // 1. stop serving
+///     server.join();          // 2. let serve() return
+///     flapi.reset();          // 3. destroy the Embedder
+///                             // 4. only then destroy `db`
+///
+/// The DuckDB instance must outlive the Embedder. Destroying the Embedder while
+/// serve() runs on another thread is allowed: the destructor stops the server
+/// and waits for serve() to return. Destroying it while another thread is just
+/// entering serve() is not.
+///
+/// flAPI shares the host's DatabaseInstance: the endpoints' SQL sees the host's
+/// tables, secrets and extensions. flAPI never opens a database of its own, so
+/// `duckdb.db_path` and the `duckdb` settings in flapi.yaml do not apply (a
+/// warning names them); it never changes the instance's TimeZone or extension
+/// directory, and does not CHECKPOINT it. Connection `init` SQL, default
+/// extensions and DuckLake do apply, on the host's instance; what they ATTACH
+/// is DETACHed again when the Embedder is destroyed or its construction fails.
+/// Secrets and settings an `init` creates stay. duckdb-hardening's SET GLOBAL
+/// steps (enable_external_access, allowed_directories, lock_configuration)
+/// cannot be undone and run only with Options::harden_host_database; without
+/// it a warning says so, and flAPI still checks template statements.
+///
+/// Constructing an Embedder turns flAPI's process-wide telemetry off: flAPI
+/// sends nothing from a host process.
+///
+/// One Embedder at a time per process (a second throws std::logic_error):
+/// logging, tracing, credentials, the file providers flAPI reads its
+/// configuration through and its connection pool are process-wide. A new one
+/// may be built, on the same instance too, once the previous one is destroyed.
+class Embedder {
+public:
+    struct Options {
+        /// Path to flapi.yaml.
+        std::string config_file;
+        /// > 0 overrides the configuration's http-port.
+        int port = 0;
+        /// Non-empty overrides the configuration's bind host.
+        std::string host;
+        /// Top-level endpoint-file keys the host reads from the same files;
+        /// flAPI ignores them (ConfigManager::registerEndpointExtensionKey),
+        /// registered before the configuration is loaded.
+        std::vector<std::string> endpoint_extension_keys;
+        /// Let duckdb-hardening lock the host's instance when it resolves to
+        /// restricted. Off: flAPI leaves the instance's settings to the host.
+        bool harden_host_database = false;
+    };
+
+    /// Loads the configuration and prepares flAPI on `db`: connection inits,
+    /// DuckLake, credentials, the HTTP routes. Nothing listens yet.
+    /// Throws std::runtime_error naming what failed, having taken back what it
+    /// attached to `db`; std::invalid_argument for an empty extension key;
+    /// std::logic_error while another Embedder exists.
+    Embedder(duckdb::DuckDB& db, Options options);
+
+    /// Stops serving, waits for serve() to return, and releases flAPI's hold on
+    /// the instance: DETACHes what flAPI attached. The host's database stays open.
+    ~Embedder();
+
+    Embedder(const Embedder&) = delete;
+    Embedder& operator=(const Embedder&) = delete;
+
+    /// Serves HTTP until stop(). Once per Embedder: a second call throws
+    /// std::logic_error. Returns at once when stop() came first. Throws
+    /// std::runtime_error when the server cannot start (the port is in use, the
+    /// host does not resolve).
+    void serve();
+
+    /// Stops serving: in-flight requests finish, then serve() returns.
+    /// Thread-safe and idempotent; may be called before serve().
+    void stop();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace flapi

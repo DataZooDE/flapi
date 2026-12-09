@@ -676,6 +676,26 @@ def test_an_init_that_creates_no_secret_stops_startup(secretsmanager, workdir):
     assert not fetched_from_fake()
 
 
+def test_the_deprecated_main_database_secret_still_authenticates(secretsmanager, workdir):
+    # A connection `init:` created the S3 secret in the MAIN database, and the
+    # auth block's own `init` creates none: AwsHelper falls back to the main
+    # database's secret (deprecated, warned about). AwsHelper must be handed the
+    # server's DatabaseManager for that - it once got a moved-from null pointer.
+    conn_init = (f"CREATE OR REPLACE SECRET {SECRET_ID} (TYPE S3, KEY_ID '{ACCESS_KEY_ID}', "
+                 f"SECRET '{SECRET_KEY}', REGION '{REGION}');")
+    write_project(workdir, conn_init=conn_init)
+    protected(workdir, "protected", with_keys=False, init="SELECT 42;")
+    proc, port, output = start(workdir, sm_env(secretsmanager))
+    try:
+        assert_signed_by(ACCESS_KEY_ID)
+        r = get(port, "/protected", ("alice", PASSWORD))
+        assert r.status_code == 200, r.text + output()[-2000:]
+        assert (f"using the DuckDB secret '{SECRET_ID}' of the main database, which SQL templates can list. "
+                "This is deprecated") in output(), output()[-2000:]
+    finally:
+        stop(proc)
+
+
 def test_sigterm_after_a_fetch_exits_cleanly(secretsmanager, workdir):
     write_project(workdir)
     proc, port, output = start(workdir, sm_env(secretsmanager))

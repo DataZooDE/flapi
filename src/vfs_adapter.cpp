@@ -567,6 +567,42 @@ std::shared_ptr<BootstrapDb> GetBootstrapDb() {
 
 }  // namespace
 
+namespace {
+
+// Leaked, like the bootstrap instance: a DatabaseManager may close during static destruction.
+struct VfsDatabaseSlot {
+    std::mutex mutex;
+    std::weak_ptr<DatabaseManager> db_manager;
+};
+
+VfsDatabaseSlot& vfsDatabaseSlot() {
+    static VfsDatabaseSlot* const slot = new VfsDatabaseSlot();
+    return *slot;
+}
+
+std::shared_ptr<DatabaseManager> vfsDatabase() {
+    auto& slot = vfsDatabaseSlot();
+    std::lock_guard<std::mutex> lock(slot.mutex);
+    return slot.db_manager.lock();
+}
+
+}  // namespace
+
+void SetVfsDatabase(const std::shared_ptr<DatabaseManager>& db_manager) {
+    auto& slot = vfsDatabaseSlot();
+    std::lock_guard<std::mutex> lock(slot.mutex);
+    slot.db_manager = db_manager;
+}
+
+void ClearVfsDatabase(const DatabaseManager* db_manager) {
+    auto& slot = vfsDatabaseSlot();
+    std::lock_guard<std::mutex> lock(slot.mutex);
+    auto current = slot.db_manager.lock();
+    if (!current || current.get() == db_manager) {
+        slot.db_manager.reset();
+    }
+}
+
 DuckDBVFSProvider::DuckDBVFSProvider()
     : _file_system(nullptr) {
     // No FileSystem pointer is kept (#213). Each operation resolves one through
@@ -588,7 +624,7 @@ void DuckDBVFSProvider::WithFileSystem(const std::string& path,
 
     duckdb_connection conn = nullptr;
     std::shared_ptr<BootstrapDb> bootstrap;  // keeps the instance alive for the call
-    auto db_manager = DatabaseManager::getInstance();
+    auto db_manager = vfsDatabase();
     if (db_manager && db_manager->isInitialized()) {
         conn = db_manager->getConnection();
     } else {

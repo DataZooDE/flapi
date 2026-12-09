@@ -7,6 +7,7 @@
 #include <fstream>
 #include <chrono>
 #include <thread>
+#include "shared_database_manager.hpp"
 
 using namespace flapi;
 namespace fs = std::filesystem;
@@ -414,7 +415,7 @@ TEST_CASE("TemplateHandler: Slug-based template expand - REST endpoint", "[slug]
     auto config_manager = std::make_shared<ConfigManager>(fs::path(config_file));
     config_manager->loadConfig();
     
-    TemplateHandler handler(config_manager);
+    TemplateHandler handler(config_manager, flapi::test::SharedDatabaseManager());
     
     crow::request req;
     req.body = R"({"parameters": {"id": {"value": "123"}}})";
@@ -437,7 +438,7 @@ TEST_CASE("TemplateHandler: Slug-based template expand - MCP tool", "[slug][temp
     auto config_manager = std::make_shared<ConfigManager>(fs::path(config_file));
     config_manager->loadConfig();
     
-    TemplateHandler handler(config_manager);
+    TemplateHandler handler(config_manager, flapi::test::SharedDatabaseManager());
     
     crow::request req;
     req.body = R"({"parameters": {"id": {"value": "456"}}})";
@@ -458,7 +459,7 @@ TEST_CASE("TemplateHandler: Slug-based template test - not found", "[slug][templ
     auto config_manager = std::make_shared<ConfigManager>(fs::path(config_file));
     config_manager->loadConfig();
     
-    TemplateHandler handler(config_manager);
+    TemplateHandler handler(config_manager, flapi::test::SharedDatabaseManager());
     
     crow::request req;
     req.body = R"({"parameters": {}})";
@@ -495,7 +496,7 @@ TEST_CASE("Integration: End-to-end slug workflow - REST", "[slug][integration]")
     REQUIRE(config_response.code == 200);
     
     // 3. Use slug to expand template
-    TemplateHandler template_handler(config_manager);
+    TemplateHandler template_handler(config_manager, flapi::test::SharedDatabaseManager());
     req.body = R"({"parameters": {"id": {"value": "100"}}})";
     auto expand_response = template_handler.expandTemplateBySlug(req, slug);
     REQUIRE(expand_response.code == 200);
@@ -526,7 +527,7 @@ TEST_CASE("Integration: End-to-end slug workflow - MCP", "[slug][integration]") 
     REQUIRE(json["mcp-tool"]["name"].s() == "data_fetcher");
     
     // 3. Use slug to expand template
-    TemplateHandler template_handler(config_manager);
+    TemplateHandler template_handler(config_manager, flapi::test::SharedDatabaseManager());
     req.body = R"({"parameters": {"id": {"value": "200"}}})";
     auto expand_response = template_handler.expandTemplateBySlug(req, slug);
     REQUIRE(expand_response.code == 200);

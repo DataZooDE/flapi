@@ -17,6 +17,8 @@ here:
    query, so this costs a round trip per query. It is off by default and gated
    on the span actually recording.
 """
+import re
+
 import pytest
 import requests
 
@@ -26,6 +28,9 @@ pytestmark = pytest.mark.standalone_server
 
 # Decimal-only digits that cannot appear inside a hex trace/span id.
 SENTINEL = 99899
+# The sentinel as a number of its own: not the digits inside a longer number
+# (a float such as latency_ms 0.7039989999999999 contains "99899").
+SENTINEL_TOKEN = re.compile(r"(?<![0-9.])" + str(SENTINEL) + r"(?![0-9])")
 
 ENDPOINTS = {
     "typed.yaml": (
@@ -129,13 +134,13 @@ class TestDbProfiling:
             assert r.status_code == 200, r.text
             server.wait_for_server_span(route="/filtered")
 
-            assert str(SENTINEL) not in server.raw_traces(), (
+            assert not SENTINEL_TOKEN.search(server.raw_traces()), (
                 "a bound parameter value reached the trace via profiling metrics"
             )
             # And not via the log either: DuckDB will happily print its query
             # tree to stderr when profiling is on, which bypasses the capture
             # tiers entirely.
-            assert str(SENTINEL) not in server.log(), (
+            assert not SENTINEL_TOKEN.search(server.log()), (
                 "a bound parameter value reached the server log"
             )
 

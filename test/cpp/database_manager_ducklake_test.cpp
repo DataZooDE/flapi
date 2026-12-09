@@ -3,6 +3,7 @@
 #include <fstream>
 #include "config_manager.hpp"
 #include "database_manager.hpp"
+#include "shared_database_manager.hpp"
 
 using namespace flapi;
 namespace fs = std::filesystem;
@@ -70,7 +71,7 @@ connections:
     auto config_manager = std::make_shared<ConfigManager>(config_path);
     config_manager->loadConfig();
 
-    auto db_manager = DatabaseManager::getInstance();
+    auto db_manager = flapi::test::SharedDatabaseManager();
     DuckLakeTestTeardown teardown{temp_dir, db_manager};
     REQUIRE_NOTHROW(db_manager->initializeDBManagerFromConfig(config_manager));
 

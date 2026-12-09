@@ -108,6 +108,7 @@ CachedEndpointLookup FindCachedEndpointForPath(const ConfigManager& config_manag
 }
 
 int RunCacheRefreshCommand(std::shared_ptr<ConfigManager> config_manager,
+                           std::shared_ptr<DatabaseManager> db_manager,
                            const CacheRefreshOptions& options, std::ostream& out) {
     const auto& ducklake = config_manager->getDuckLakeConfig();
     if (!ducklake.enabled) {
@@ -137,7 +138,6 @@ int RunCacheRefreshCommand(std::shared_ptr<ConfigManager> config_manager,
     }
     const std::string hint_path = options.endpoints.empty() ? std::string() : options.endpoints.front();
 
-    auto db_manager = DatabaseManager::getInstance();
     try {
         if (!db_manager->isInitialized()) {
             db_manager->initializeDBManagerFromConfig(config_manager);
@@ -157,7 +157,7 @@ int RunCacheRefreshCommand(std::shared_ptr<ConfigManager> config_manager,
     // of a read_csv('embed://...') cache failed too.
     {
         const std::string base = config_manager->getBasePath();
-        RegisterEmbeddedFileSystem(
+        RegisterEmbeddedFileSystem(*db_manager,
             std::filesystem::absolute(base.empty() || PathSchemeUtils::IsRemotePath(base) ? std::string(".") : base).string());
     }
     auto cache_manager = db_manager->getCacheManager();
@@ -169,7 +169,7 @@ int RunCacheRefreshCommand(std::shared_ptr<ConfigManager> config_manager,
     {
         auto& credentials = getGlobalCredentialManager();
         credentials.loadFromEnvironment();
-        credentials.configureDuckDB();
+        credentials.configureDuckDB(*db_manager);
     }
     db_manager->applyExternalAccessPolicy();
 

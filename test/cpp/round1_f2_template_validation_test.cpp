@@ -5,6 +5,7 @@
 #include <fstream>
 #include "config_manager.hpp"
 #include "database_manager.hpp"
+#include "shared_database_manager.hpp"
 
 using namespace flapi;
 namespace fs = std::filesystem;
@@ -90,7 +91,7 @@ TEST_CASE("validateScript parses, binds and never runs a populate script", "[f2]
     }
     auto config_manager = std::make_shared<ConfigManager>(temp_dir / "flapi.yaml");
     config_manager->loadConfig();
-    auto db = DatabaseManager::getInstance();
+    auto db = flapi::test::SharedDatabaseManager();
     REQUIRE_NOTHROW(db->initializeDBManagerFromConfig(config_manager));
 
     const PopulateTarget target{"cache", "main", "orders_cache"};

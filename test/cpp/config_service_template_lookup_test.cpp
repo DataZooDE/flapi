@@ -6,6 +6,7 @@
 #include <crow.h>
 #include <chrono>
 #include <thread>
+#include "shared_database_manager.hpp"
 
 namespace fs = std::filesystem;
 
@@ -111,7 +112,7 @@ TEST_CASE("ConfigService: Find endpoints by template - single endpoint", "[confi
     config_manager->loadConfig();
     
     // Create config service
-    flapi::ConfigService service(config_manager, true, "test_token");
+    flapi::ConfigService service(config_manager, flapi::test::SharedDatabaseManager(), true, "test_token");
     
     // Create test request
     crow::request req;

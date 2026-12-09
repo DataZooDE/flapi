@@ -146,6 +146,15 @@ jobs:
         path: build/release/flapi
         if-no-files-found: error
 
+    # The host program embedding flAPI (flapi::Embedder); test_embed_host.py runs it.
+    # Built with the tests, so amd64 only (arm64 is cross-compiled without them).
+    - uses: actions/upload-artifact@v4
+      if: matrix.arch == 'amd64'
+      with:
+        name: embed-host-linux-amd64
+        path: build/release/examples/embed_host/embed_host
+        if-no-files-found: error
+
   # -------------------------------------------------------------------------------------------------
   # Docker Build and Push Multi-Arch
   # -------------------------------------------------------------------------------------------------
@@ -427,8 +436,14 @@ jobs:
         name: flapi-linux-amd64
         path: build/release
 
+    - name: Download embed_host binary
+      uses: actions/download-artifact@v4
+      with:
+        name: embed-host-linux-amd64
+        path: build/release/examples/embed_host
+
     - name: Make binary executable
-      run: chmod +x build/release/flapi
+      run: chmod +x build/release/flapi build/release/examples/embed_host/embed_host
 
     # The previous release, for the upgrade test (state it wrote must keep working) and the
     # byte-for-byte differential. Without it both skip, and the CHANGELOG's "tested" claim is not.

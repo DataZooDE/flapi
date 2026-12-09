@@ -20,6 +20,7 @@
 #include "config_manager.hpp"
 #include "config_service.hpp"
 #include "query_executor.hpp"
+#include "shared_database_manager.hpp"
 
 using namespace flapi;
 
@@ -81,7 +82,7 @@ TEST_CASE("ConfigService: Get cache config when disabled", "[config_service]") {
     config_mgr->loadConfig();
     config_mgr->loadEndpointConfig(endpoint_path);
 
-    ConfigService service(config_mgr);
+    ConfigService service(config_mgr, flapi::test::SharedDatabaseManager());
 
     auto response = service.getCacheConfig(crow::request{}, "/test");
     REQUIRE(response.code == crow::status::OK);
@@ -98,7 +99,7 @@ TEST_CASE("ConfigService: manual cache refresh updates shared readiness state", 
     auto endpoint = config_mgr->getEndpointForPath("/test");
     REQUIRE(endpoint != nullptr);
 
-    auto db_manager = DatabaseManager::getInstance();
+    auto db_manager = flapi::test::SharedDatabaseManager();
     db_manager->reset();
     auto shared_cache_manager = std::make_shared<CacheManager>(std::make_shared<SuccessfulCacheAdapter>());
     db_manager->cache_manager = shared_cache_manager;
@@ -106,7 +107,7 @@ TEST_CASE("ConfigService: manual cache refresh updates shared readiness state", 
     shared_cache_manager->initializeReadiness(config_mgr);
     shared_cache_manager->markCacheFailed(config_mgr, *endpoint, "warmup failed");
 
-    CacheConfigHandler handler(config_mgr);
+    CacheConfigHandler handler(config_mgr, flapi::test::SharedDatabaseManager());
     auto response = handler.refreshCache(crow::request{}, "/test");
 
     REQUIRE(response.code == crow::status::OK);
@@ -143,7 +144,7 @@ TEST_CASE("ConfigService: a cache-config update installs a new snapshot",
     crow::request req;
     req.body = R"({"enabled":true,"table":"t_after","schema":"s_after","schedule":"12h"})";
 
-    CacheConfigHandler handler(config_mgr);
+    CacheConfigHandler handler(config_mgr, flapi::test::SharedDatabaseManager());
     auto response = handler.updateCacheConfig(req, "/test");
     REQUIRE(response.code == crow::status::OK);
 

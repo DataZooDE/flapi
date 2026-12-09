@@ -11,6 +11,7 @@
 #include "cache_manager.hpp"
 #include "config_manager.hpp"
 #include "database_manager.hpp"
+#include "shared_database_manager.hpp"
 
 using namespace flapi;
 namespace fs = std::filesystem;
@@ -118,7 +119,7 @@ connections:
 
     auto config_manager = std::make_shared<ConfigManager>(config_path);
     config_manager->loadConfig();
-    auto db = DatabaseManager::getInstance();
+    auto db = flapi::test::SharedDatabaseManager();
     db->reset();
     REQUIRE_NOTHROW(db->initializeDBManagerFromConfig(config_manager));
 
@@ -266,7 +267,7 @@ connections:
 
     auto config_manager = std::make_shared<ConfigManager>(config_path);
     config_manager->loadConfig();
-    auto db = DatabaseManager::getInstance();
+    auto db = flapi::test::SharedDatabaseManager();
     db->reset();
     REQUIRE_NOTHROW(db->initializeDBManagerFromConfig(config_manager));
 
@@ -362,7 +363,7 @@ connections:
 
     auto config_manager = std::make_shared<ConfigManager>(config_path);
     config_manager->loadConfig();
-    auto db = DatabaseManager::getInstance();
+    auto db = flapi::test::SharedDatabaseManager();
     db->reset();
     REQUIRE_NOTHROW(db->initializeDBManagerFromConfig(config_manager));
 
@@ -493,7 +494,7 @@ connections:
 
     auto config_manager = std::make_shared<ConfigManager>(config_path);
     config_manager->loadConfig();
-    auto db = DatabaseManager::getInstance();
+    auto db = flapi::test::SharedDatabaseManager();
     db->reset();
     REQUIRE_NOTHROW(db->initializeDBManagerFromConfig(config_manager));
 
@@ -591,7 +592,7 @@ struct TwoTableCatalog {
         }
         config = std::make_shared<ConfigManager>(dir / "config.yaml");
         config->loadConfig();
-        db = DatabaseManager::getInstance();
+        db = flapi::test::SharedDatabaseManager();
         db->reset();
         REQUIRE_NOTHROW(db->initializeDBManagerFromConfig(config));
         adapter = std::make_shared<CapturingRealAdapter>(db);

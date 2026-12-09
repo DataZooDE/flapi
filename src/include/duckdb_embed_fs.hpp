@@ -12,6 +12,8 @@
 
 namespace flapi {
 
+class DatabaseManager;
+
 constexpr const char* kEmbedScheme = "embed://";
 
 // DuckDB FileSystem implementation that serves entries from an
@@ -89,10 +91,17 @@ private:
     ::duckdb::unique_ptr<::duckdb::FileSystem> _local;
 };
 
-// Registers the embed:// filesystem on the global DuckDB instance: the
+// Registers the embed:// filesystem on `db_manager`'s DuckDB instance: the
 // bundle's EmbeddedFileSystem when one was set via FileProviderFactory, else
 // (when `config_dir` is given) a DirectoryEmbedFileSystem over it. No-op when
-// DatabaseManager isn't initialised yet. Returns true if one was registered.
-bool RegisterEmbeddedFileSystem(const std::string& config_dir = "");
+// the DatabaseManager isn't initialised yet. Returns true if one was registered.
+// Replaces an embed:// filesystem registered earlier on the same instance.
+bool RegisterEmbeddedFileSystem(DatabaseManager& db_manager, const std::string& config_dir = "");
+
+// Removes the embed:// filesystems flAPI registers, if present. A host's
+// instance outlives flAPI (flapi::Embedder), and one flAPI registered must not
+// stay behind on it.
+void UnregisterEmbeddedFileSystems(::duckdb::FileSystem& fs);
+void UnregisterEmbeddedFileSystems(::duckdb::DatabaseInstance& instance);
 
 }  // namespace flapi

@@ -27,7 +27,8 @@ class OpenAPIDocGenerator;
 /// The GET /api/v1/_config/metrics body (tracing, arrow, endpoints, requests,
 /// caches). `filter` = an endpoint path or MCP tool name narrows `requests`
 /// and `caches`; empty means everything. Shared with the flapi_get_metrics tool.
-crow::json::wvalue buildMetricsJson(const std::shared_ptr<ConfigManager>& config_manager, const std::string& filter = "");
+crow::json::wvalue buildMetricsJson(const std::shared_ptr<ConfigManager>& config_manager,
+                                    const std::shared_ptr<DatabaseManager>& db_manager, const std::string& filter = "");
 
 /// Endpoint YAML persistence shared by the REST config service and the flapi_*
 /// MCP tools, so a create/update/delete over either survives a reload and a
@@ -108,7 +109,7 @@ std::string DecodeSlugSegment(const std::string& slug);
  */
 class AuditLogHandler {
 public:
-    explicit AuditLogHandler(std::shared_ptr<ConfigManager> config_manager);
+    AuditLogHandler(std::shared_ptr<ConfigManager> config_manager, std::shared_ptr<DatabaseManager> db_manager);
     
     crow::response getCacheAuditLog(const std::string& path);
     /// `table` ("schema.table" or "table"): only that cache table's events,
@@ -120,6 +121,7 @@ public:
 
 private:
     std::shared_ptr<ConfigManager> config_manager_;
+    std::shared_ptr<DatabaseManager> db_manager_;
     std::string buildAuditQuery(const std::string& catalog, const std::string& endpoint_filter = "",
                                 const std::string& table_filter = "",
                                 const std::string& sync_type_filter = "") const;
@@ -152,13 +154,14 @@ private:
  */
 class SchemaHandler {
 public:
-    explicit SchemaHandler(std::shared_ptr<ConfigManager> config_manager);
+    SchemaHandler(std::shared_ptr<ConfigManager> config_manager, std::shared_ptr<DatabaseManager> db_manager);
     
     crow::response getSchema(const crow::request& req);
     crow::response refreshSchema(const crow::request& req);
 
 private:
     std::shared_ptr<ConfigManager> config_manager_;
+    std::shared_ptr<DatabaseManager> db_manager_;
 };
 
 /**
@@ -167,7 +170,7 @@ private:
  */
 class TemplateHandler {
 public:
-    explicit TemplateHandler(std::shared_ptr<ConfigManager> config_manager);
+    TemplateHandler(std::shared_ptr<ConfigManager> config_manager, std::shared_ptr<DatabaseManager> db_manager);
     
     // Slug-based methods (works for both REST and MCP)
     crow::response getEndpointTemplateBySlug(const crow::request& req, const std::string& slug);
@@ -185,6 +188,7 @@ public:
 
 private:
     std::shared_ptr<ConfigManager> config_manager_;
+    std::shared_ptr<DatabaseManager> db_manager_;
     std::filesystem::path resolveTemplatePath(const std::string& source) const;
 };
 
@@ -194,7 +198,7 @@ private:
  */
 class CacheConfigHandler {
 public:
-    explicit CacheConfigHandler(std::shared_ptr<ConfigManager> config_manager);
+    CacheConfigHandler(std::shared_ptr<ConfigManager> config_manager, std::shared_ptr<DatabaseManager> db_manager);
     
     crow::response getCacheConfig(const crow::request& req, const std::string& path);
     crow::response updateCacheConfig(const crow::request& req, const std::string& path);
@@ -207,6 +211,7 @@ public:
 
 private:
     std::shared_ptr<ConfigManager> config_manager_;
+    std::shared_ptr<DatabaseManager> db_manager_;
 };
 
 /**
@@ -275,9 +280,10 @@ public:
     // but a warning is logged at startup.
     static constexpr std::size_t kMinRecommendedTokenLength = 16;
 
-    explicit ConfigService(std::shared_ptr<ConfigManager> config_manager, 
-                          bool enabled = false,
-                          const std::string& auth_token = "");
+    ConfigService(std::shared_ptr<ConfigManager> config_manager,
+                  std::shared_ptr<DatabaseManager> db_manager,
+                  bool enabled = false,
+                  const std::string& auth_token = "");
 
     void registerRoutes(FlapiApp& app);
     void setDocGenerator(std::shared_ptr<OpenAPIDocGenerator> doc_gen);
@@ -289,6 +295,7 @@ public:
     static std::string RouteTemplateFor(const std::string& url);
 
     std::shared_ptr<ConfigManager> config_manager;
+    std::shared_ptr<DatabaseManager> db_manager;
     
     // Public delegation methods for backward compatibility (used by tests)
     crow::response getFilesystemStructure(const crow::request& req) {

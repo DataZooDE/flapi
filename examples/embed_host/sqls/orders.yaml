@@ -1,0 +1,11 @@
+url-path: /orders
+method: GET
+
+mcp-tool:
+  name: list_orders
+  description: Orders from the host application's own table
+  result-mime-type: application/json
+
+template-source: orders.sql
+connection:
+  - host

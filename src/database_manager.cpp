@@ -27,6 +27,7 @@
 #include "extension_installer.hpp"
 #include "external_access_policy.hpp"
 #include "vfs_adapter.hpp"
+#include "duckdb_embed_fs.hpp"
 #include <regex>
 #include <chrono>
 #include <thread>
@@ -37,10 +38,31 @@
 namespace flapi {
 
 
-std::shared_ptr<DatabaseManager> DatabaseManager::getInstance() {
-    static std::shared_ptr<DatabaseManager> instance = std::make_shared<DatabaseManager>();
-    return instance;
+namespace {
+
+// The non-internal databases attached to the instance, in attach order.
+std::vector<std::string> AttachedDatabaseNames(duckdb_database db) {
+    std::vector<std::string> names;
+    duckdb_connection conn = nullptr;
+    if (duckdb_connect(db, &conn) != DuckDBSuccess) {
+        return names;
+    }
+    duckdb_result result;
+    if (duckdb_query(conn, "SELECT database_name FROM duckdb_databases() WHERE NOT internal ORDER BY database_oid",
+                     &result) == DuckDBSuccess) {
+        for (idx_t row = 0; row < duckdb_row_count(&result); ++row) {
+            if (char* name = duckdb_value_varchar(&result, 0, row)) {
+                names.emplace_back(name);
+                duckdb_free(name);
+            }
+        }
+    }
+    duckdb_destroy_result(&result);
+    duckdb_disconnect(&conn);
+    return names;
 }
+
+}  // namespace
 
 DatabaseManager::DatabaseManager() {
     // Initialize the database handle to nullptr
@@ -100,6 +122,8 @@ void DatabaseManager::closeDatabaseLocked(bool graceful) {
         return ok;
     };
 
+    // DETACH what flAPI attached; CHECKPOINT only a database flAPI opened - the
+    // host decides when its own instance is checkpointed.
     if (graceful && config_manager) {
         std::string error;
         const auto& ducklake_config = config_manager->getDuckLakeConfig();
@@ -114,18 +138,36 @@ void DatabaseManager::closeDatabaseLocked(bool graceful) {
                                  << ducklake_config.alias << ": " << error;
             }
         }
-        if (run("CHECKPOINT;", error)) {
-            CROW_LOG_INFO << "Checkpointed database";
-        } else {
-            CROW_LOG_WARNING << "Failed to checkpoint database: " << error;
+        if (!host_owned_) {
+            if (run("CHECKPOINT;", error)) {
+                CROW_LOG_INFO << "Checkpointed database";
+            } else {
+                CROW_LOG_WARNING << "Failed to checkpoint database: " << error;
+            }
         }
     }
+    // The host's instance outlives flAPI, and a host may build flAPI on it again:
+    // take back what flAPI added to it - also after a startup that failed part-way.
+    if (host_owned_) {
+        for (auto it = host_attached_.rbegin(); it != host_attached_.rend(); ++it) {
+            std::string error;
+            const std::string detach = "DETACH DATABASE IF EXISTS " + sql::QuoteIdentifier(*it) + ";";
+            if (!run(detach.c_str(), error)) {
+                CROW_LOG_WARNING << "Failed to detach '" << *it << "' from the host's DuckDB instance: " << error;
+            }
+        }
+        host_attached_.clear();
+        UnregisterEmbeddedFileSystems(*reinterpret_cast<duckdb::DatabaseWrapper*>(db)->database->instance);
+    }
 
+    ClearVfsDatabase(this);
     QueryExecutor::InvalidatePooledConnections();
+    // For a host's instance this releases flAPI's share only; the host's stays open.
     duckdb_close(&db);
     db = nullptr;
     initialized = false;
     ducklake_attached_ = false;
+    host_owned_ = false;
     CROW_LOG_DEBUG << "DatabaseManager: closed database";
 }
 
@@ -274,129 +316,190 @@ void DatabaseManager::initializeDBManagerFromConfig(std::shared_ptr<ConfigManage
         // Cleanup the configuration object
         duckdb_destroy_config(&config);
 
-        // Opt-in DuckDB HTTP request log (#252), before the extension loads and
-        // init statements below so their downloads and reads are logged too. (A
-        // connection's logger follows the global setting: DuckDB 2.0.1 recreates
-        // it at every query start and end, RefreshLoggerInternal.) A template that
-        // runs `CALL disable_logging()` turns it off until restart. Off, DuckDB
-        // logging is never touched.
-        const bool http_request_log = config_manager->getLogHttpRequests();
-        if (http_request_log) {
-            EnableDuckDBHttpRequestLog(db);
-        }
-
-        // No extension directory configured (duckdb.extension_directory, FLAPI_EXTENSION_DIRECTORY
-        // or a bundle's): search the user directory, then the one shipped next to the binary.
-        bool directory_configured = false;
-        for (const auto& [key, value] : config_manager->getDuckDBConfig().settings) {
-            std::string lowered = key;
-            std::transform(lowered.begin(), lowered.end(), lowered.begin(),
-                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-            directory_configured = directory_configured || lowered == "extension_directory" ||
-                                   lowered == "extension_directories";
-        }
-        if (!directory_configured) {
-            if (const auto statement = ShippedExtensionSearchStatement()) {
-                duckdb_connection conn = nullptr;
-                duckdb_result result;
-                if (duckdb_connect(db, &conn) != DuckDBSuccess ||
-                    duckdb_query(conn, statement->c_str(), &result) != DuckDBSuccess) {
-                    CROW_LOG_WARNING << "Could not add the shipped extension directory: "
-                                     << (conn ? duckdb_result_error(&result) : "no connection");
-                }
-                if (conn) {
-                    duckdb_destroy_result(&result);
-                    duckdb_disconnect(&conn);
-                }
-            }
-        }
-
-        // Extensions first: the version query already needs core_functions, and offline
-        // a missing one must fail with loadDefaultExtensions' message, not an autoload error.
-        loadDefaultExtensions(config_manager);
-        applyTimeZone();
-        logDuckDBVersion();
-        initializeConnections(config_manager);
-        if (http_request_log) {
-            // An init statement may have turned DuckDB's own redaction off.
-            EnableDuckDBHttpRequestLog(db);
-        }
-
-        this->config_manager = config_manager;
-
-        const auto& ducklake_config = config_manager->getDuckLakeConfig();
-        if (ducklake_config.enabled) {
-            CROW_LOG_INFO << "Attaching DuckLake catalog at alias '" << ducklake_config.alias << "'";
-            std::string attach_stmt = "ATTACH 'ducklake:" + sql::EscapeSqlLiteral(ducklake_config.metadata_path) + "' AS " +
-                                      sql::QuoteIdentifier(ducklake_config.alias) + " (DATA_PATH '" +
-                                      sql::EscapeSqlLiteral(ducklake_config.data_path) + "'";
-
-            // Add data inlining configuration if specified
-            if (ducklake_config.data_inlining_row_limit) {
-                attach_stmt += ", DATA_INLINING_ROW_LIMIT " + std::to_string(ducklake_config.data_inlining_row_limit.value());
-                CROW_LOG_INFO << "DuckLake data inlining enabled with row limit: " << ducklake_config.data_inlining_row_limit.value();
-            }
-
-            if (ducklake_config.override_data_path) {
-                attach_stmt += ", OVERRIDE_DATA_PATH TRUE";
-            }
-
-            if (ducklake_config.read_only) {
-                attach_stmt += ", READ_ONLY";
-            }
-
-            attach_stmt += ");";
-
-            // A missing parent directory used to surface as DuckDB's garbled
-            // "...path +" IO error. A writer creates what it needs; a read-only
-            // replica must not create an empty catalog, so it says what is missing.
-            if (const auto problem = PrepareDuckLakeDirectories(ducklake_config)) {
-                throw std::runtime_error("Failed to attach DuckLake catalog: " + *problem);
-            }
-
-            try {
-                executeInitStatement(attach_stmt);
-                ducklake_attached_ = true;
-                count_cache_ = std::make_unique<CountCacheState>();
-                count_cache_->alias = ducklake_config.alias;
-                // DuckLake keeps its metadata under this fixed catalog name,
-                // whatever the backend; every committed change adds a snapshot.
-                count_cache_->generation_sql =
-                    "SELECT max(snapshot_id) FROM " + sql::QuoteIdentifier("__ducklake_metadata_" + ducklake_config.alias) +
-                    ".ducklake_snapshot";
-                // Only once it worked: this used to be logged before the ATTACH,
-                // so a replica that could not attach said "attached" first.
-                if (ducklake_config.read_only) {
-                    CROW_LOG_INFO << "DuckLake catalog attached read-only";
-                }
-            } catch (const std::exception& e) {
-                throw std::runtime_error(DuckLakeAttachErrorMessage(ducklake_config, e.what()));
-            }
-        }
-
-        sql_processor = std::make_shared<SQLTemplateProcessor>(config_manager);
-
-        cache_manager = std::make_unique<CacheManager>(shared_from_this());
-        cache_manager->initializeReadiness(config_manager);
-        // The readiness registry follows the endpoint table: a reload that
-        // changed `cache.table` used to leave the old table's entry (and its
-        // `failed` state) in /health until restart, and the new table had none,
-        // so its endpoint answered 500 instead of 503 cache_not_built.
-        config_manager->addEndpointsChangedListener(
-            [weak_cache = std::weak_ptr<CacheManager>(cache_manager),
-             weak_config = std::weak_ptr<ConfigManager>(config_manager)]() {
-                auto cache = weak_cache.lock();
-                auto config = weak_config.lock();
-                if (cache && config) {
-                    cache->syncReadinessWithEndpoints(config);
-                }
-            });
-
-        // Last statement, deliberately: everything above can throw, and the
-        // destructor must be able to tell a half-built manager from a working
-        // one.
-        initialized = true;
+        initializeOpenDatabaseLocked(config_manager);
     }
+}
+
+void DatabaseManager::initializeDBManagerFromHostDatabase(std::shared_ptr<ConfigManager> config_manager,
+                                                          duckdb::DuckDB& host_db) {
+    std::lock_guard<std::mutex> lock(db_mutex);
+    if (db) {
+        return;
+    }
+    // The open-time configuration cannot apply to an instance that is already
+    // open, and must not be applied as SET GLOBAL to one that is not ours.
+    const auto& duckdb_config = config_manager->getDuckDBConfig();
+    if (!duckdb_config.db_path.empty() || !duckdb_config.settings.empty()) {
+        std::vector<std::string> keys;
+        for (const auto& [key, value] : duckdb_config.settings) {
+            keys.push_back(key);
+        }
+        std::sort(keys.begin(), keys.end());
+        std::string list;
+        for (const auto& key : keys) {
+            list += (list.empty() ? "" : ", ") + key;
+        }
+        CROW_LOG_WARNING << "flAPI is embedded and uses the host's DuckDB instance: duckdb.db_path and the "
+                            "duckdb settings [" << list << "] in the configuration are not applied";
+    }
+    // A C API handle that shares the host's DatabaseInstance, built the way
+    // duckdb_open_internal() builds one (duckdb/main/capi/duckdb-c.cpp) but on an
+    // existing instance: duckdb_close() deletes the wrapper and releases this
+    // share only; the host's database stays open.
+    auto* wrapper = new duckdb::DatabaseWrapper();
+    wrapper->database = duckdb::make_shared_ptr<duckdb::DuckDB>(*host_db.instance);
+    db = reinterpret_cast<duckdb_database>(wrapper);
+    host_owned_ = true;
+    // What the connection inits and DuckLake ATTACH is DETACHed again on close.
+    const auto before = AttachedDatabaseNames(db);
+    const auto remember_attached = [&] {
+        host_attached_.clear();
+        for (const auto& name : AttachedDatabaseNames(db)) {
+            if (std::find(before.begin(), before.end(), name) == before.end()) {
+                host_attached_.push_back(name);
+            }
+        }
+    };
+    try {
+        initializeOpenDatabaseLocked(config_manager);
+    } catch (...) {
+        remember_attached();
+        closeDatabaseLocked(/*graceful=*/false);
+        throw;
+    }
+    remember_attached();
+}
+
+void DatabaseManager::initializeOpenDatabaseLocked(std::shared_ptr<ConfigManager> config_manager) {
+    // Remote configuration and template reads go through this database from now on.
+    SetVfsDatabase(shared_from_this());
+
+    // Opt-in DuckDB HTTP request log (#252), before the extension loads and
+    // init statements below so their downloads and reads are logged too. (A
+    // connection's logger follows the global setting: DuckDB 2.0.1 recreates
+    // it at every query start and end, RefreshLoggerInternal.) A template that
+    // runs `CALL disable_logging()` turns it off until restart. Off, DuckDB
+    // logging is never touched.
+    const bool http_request_log = config_manager->getLogHttpRequests();
+    if (http_request_log) {
+        EnableDuckDBHttpRequestLog(db);
+    }
+
+    // No extension directory configured (duckdb.extension_directory, FLAPI_EXTENSION_DIRECTORY
+    // or a bundle's): search the user directory, then the one shipped next to the binary.
+    // A host's instance keeps the extension directories the host gave it.
+    bool directory_configured = host_owned_;
+    for (const auto& [key, value] : config_manager->getDuckDBConfig().settings) {
+        std::string lowered = key;
+        std::transform(lowered.begin(), lowered.end(), lowered.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        directory_configured = directory_configured || lowered == "extension_directory" ||
+                               lowered == "extension_directories";
+    }
+    if (!directory_configured) {
+        if (const auto statement = ShippedExtensionSearchStatement()) {
+            duckdb_connection conn = nullptr;
+            duckdb_result result;
+            if (duckdb_connect(db, &conn) != DuckDBSuccess ||
+                duckdb_query(conn, statement->c_str(), &result) != DuckDBSuccess) {
+                CROW_LOG_WARNING << "Could not add the shipped extension directory: "
+                                 << (conn ? duckdb_result_error(&result) : "no connection");
+            }
+            if (conn) {
+                duckdb_destroy_result(&result);
+                duckdb_disconnect(&conn);
+            }
+        }
+    }
+
+    // Extensions first: the version query already needs core_functions, and offline
+    // a missing one must fail with loadDefaultExtensions' message, not an autoload error.
+    loadDefaultExtensions(config_manager);
+    if (!host_owned_) {
+        // A global setting: a host's instance keeps the zone the host chose.
+        applyTimeZone();
+    }
+    logDuckDBVersion();
+    initializeConnections(config_manager);
+    if (http_request_log) {
+        // An init statement may have turned DuckDB's own redaction off.
+        EnableDuckDBHttpRequestLog(db);
+    }
+
+    this->config_manager = config_manager;
+
+    const auto& ducklake_config = config_manager->getDuckLakeConfig();
+    if (ducklake_config.enabled) {
+        CROW_LOG_INFO << "Attaching DuckLake catalog at alias '" << ducklake_config.alias << "'";
+        std::string attach_stmt = "ATTACH 'ducklake:" + sql::EscapeSqlLiteral(ducklake_config.metadata_path) + "' AS " +
+                                  sql::QuoteIdentifier(ducklake_config.alias) + " (DATA_PATH '" +
+                                  sql::EscapeSqlLiteral(ducklake_config.data_path) + "'";
+
+        // Add data inlining configuration if specified
+        if (ducklake_config.data_inlining_row_limit) {
+            attach_stmt += ", DATA_INLINING_ROW_LIMIT " + std::to_string(ducklake_config.data_inlining_row_limit.value());
+            CROW_LOG_INFO << "DuckLake data inlining enabled with row limit: " << ducklake_config.data_inlining_row_limit.value();
+        }
+
+        if (ducklake_config.override_data_path) {
+            attach_stmt += ", OVERRIDE_DATA_PATH TRUE";
+        }
+
+        if (ducklake_config.read_only) {
+            attach_stmt += ", READ_ONLY";
+        }
+
+        attach_stmt += ");";
+
+        // A missing parent directory used to surface as DuckDB's garbled
+        // "...path +" IO error. A writer creates what it needs; a read-only
+        // replica must not create an empty catalog, so it says what is missing.
+        if (const auto problem = PrepareDuckLakeDirectories(ducklake_config)) {
+            throw std::runtime_error("Failed to attach DuckLake catalog: " + *problem);
+        }
+
+        try {
+            executeInitStatement(attach_stmt);
+            ducklake_attached_ = true;
+            count_cache_ = std::make_unique<CountCacheState>();
+            count_cache_->alias = ducklake_config.alias;
+            // DuckLake keeps its metadata under this fixed catalog name,
+            // whatever the backend; every committed change adds a snapshot.
+            count_cache_->generation_sql =
+                "SELECT max(snapshot_id) FROM " + sql::QuoteIdentifier("__ducklake_metadata_" + ducklake_config.alias) +
+                ".ducklake_snapshot";
+            // Only once it worked: this used to be logged before the ATTACH,
+            // so a replica that could not attach said "attached" first.
+            if (ducklake_config.read_only) {
+                CROW_LOG_INFO << "DuckLake catalog attached read-only";
+            }
+        } catch (const std::exception& e) {
+            throw std::runtime_error(DuckLakeAttachErrorMessage(ducklake_config, e.what()));
+        }
+    }
+
+    sql_processor = std::make_shared<SQLTemplateProcessor>(config_manager);
+
+    cache_manager = std::make_unique<CacheManager>(shared_from_this());
+    cache_manager->initializeReadiness(config_manager);
+    // The readiness registry follows the endpoint table: a reload that
+    // changed `cache.table` used to leave the old table's entry (and its
+    // `failed` state) in /health until restart, and the new table had none,
+    // so its endpoint answered 500 instead of 503 cache_not_built.
+    config_manager->addEndpointsChangedListener(
+        [weak_cache = std::weak_ptr<CacheManager>(cache_manager),
+         weak_config = std::weak_ptr<ConfigManager>(config_manager)]() {
+            auto cache = weak_cache.lock();
+            auto config = weak_config.lock();
+            if (cache && config) {
+                cache->syncReadinessWithEndpoints(config);
+            }
+        });
+
+    // Last statement, deliberately: everything above can throw, and the
+    // destructor must be able to tell a half-built manager from a working
+    // one.
+    initialized = true;
 }
 
 QueryExecutor DatabaseManager::createQueryExecutor() 
@@ -633,7 +736,7 @@ std::vector<std::string> DatabaseManager::ComputeExternalAccessPreload(const Con
     return preload;
 }
 
-void DatabaseManager::applyExternalAccessPolicy() {
+void DatabaseManager::applyExternalAccessPolicy(bool harden_host_database) {
     if (!config_manager || db == nullptr) {
         throw std::runtime_error("external access policy: the database is not initialised");
     }
@@ -657,6 +760,18 @@ void DatabaseManager::applyExternalAccessPolicy() {
     if (!restricted) {
         SetExternalAccessRestricted(false);
         CROW_LOG_INFO << "external access: full (" << reason << ")";
+        return;
+    }
+    if (host_owned_ && !harden_host_database) {
+        // SET GLOBAL ... lock_configuration cannot be undone: it would lock the
+        // host's instance for the rest of its life. flAPI's own template check
+        // does not touch the instance, so it stays on.
+        SetExternalAccessRestricted(true);
+        CROW_LOG_WARNING << "flAPI is embedded: duckdb-hardening resolves to restricted (" << reason
+                         << "), but flAPI does not lock the host's DuckDB instance (SET GLOBAL "
+                            "enable_external_access, allowed_directories, lock_configuration); the host does "
+                            "that, or opts in with Embedder::Options::harden_host_database. Template statements "
+                            "are still checked.";
         return;
     }
 

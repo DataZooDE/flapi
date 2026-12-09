@@ -1,0 +1,191 @@
+// A host program that embeds flAPI on its own DuckDB instance.
+//
+//     embed_host --config <flapi.yaml> --port <port> [options]
+//
+// It opens an in-memory DuckDB, creates and fills `host_orders` in it, then
+// hands the instance to flAPI, which serves the configuration's endpoints over
+// that table. SIGINT/SIGTERM stop it. test/integration/test_embed_host.py
+// drives it as a real process.
+//
+// Options the tests use to exercise the embedding contract:
+//   --try-config <yaml>      first build an Embedder from this configuration
+//                            and report how that went, then go on as usual
+//   --extension-key <key>    Options::endpoint_extension_keys (repeatable)
+//   --harden-host-database   Options::harden_host_database
+//   --lifecycle-checks       try a second live Embedder, serve() twice, and a
+//                            new Embedder once the first is gone
+//   --destroy-while-serving  on SIGTERM, destroy the Embedder while serve()
+//                            still runs instead of calling stop()
+
+#include <atomic>
+#include <chrono>
+#include <csignal>
+#include <cstdlib>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <thread>
+
+#include "duckdb.hpp"
+#include "embedder.hpp"
+
+namespace {
+
+std::atomic<bool> g_stop{false};
+
+// The first value of a one-row query, or its error.
+std::string queryScalar(duckdb::DuckDB& db, const std::string& sql) {
+    duckdb::Connection con(db);
+    auto result = con.Query(sql);
+    if (result->HasError()) {
+        return result->GetError();
+    }
+    auto chunk = result->Fetch();
+    return chunk && chunk->size() > 0 ? chunk->GetValue(0, 0).ToString() : std::string("(no rows)");
+}
+
+void onSignal(int) {
+    g_stop.store(true);
+}
+
+int usage() {
+    std::cerr << "usage: embed_host --config <flapi.yaml> --port <port> [--try-config <yaml>] "
+                 "[--extension-key <key>]... [--harden-host-database] [--lifecycle-checks] "
+                 "[--destroy-while-serving]\n";
+    return 2;
+}
+
+// The host's own view of its instance, printed so the tests can check what
+// flAPI left behind.
+std::string hostDatabases(duckdb::DuckDB& db) {
+    return queryScalar(db, "SELECT string_agg(database_name, ', ' ORDER BY database_name) "
+                           "FROM duckdb_databases() WHERE NOT internal");
+}
+
+std::string hostSetting(duckdb::DuckDB& db, const std::string& name) {
+    return queryScalar(db, "SELECT current_setting('" + name + "')::VARCHAR");
+}
+
+}  // namespace
+
+int main(int argc, char* argv[]) {
+    flapi::Embedder::Options options;
+    std::string try_config;
+    bool lifecycle_checks = false;
+    bool destroy_while_serving = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string flag = argv[i];
+        const bool has_value = i + 1 < argc;
+        if (flag == "--config" && has_value) {
+            options.config_file = argv[++i];
+        } else if (flag == "--port" && has_value) {
+            options.port = std::atoi(argv[++i]);
+        } else if (flag == "--try-config" && has_value) {
+            try_config = argv[++i];
+        } else if (flag == "--extension-key" && has_value) {
+            options.endpoint_extension_keys.push_back(argv[++i]);
+        } else if (flag == "--harden-host-database") {
+            options.harden_host_database = true;
+        } else if (flag == "--lifecycle-checks") {
+            lifecycle_checks = true;
+        } else if (flag == "--destroy-while-serving") {
+            destroy_while_serving = true;
+        } else {
+            return usage();
+        }
+    }
+    if (options.config_file.empty() || options.port <= 0) {
+        return usage();
+    }
+
+    // The host's own database. flAPI must serve what is in here.
+    duckdb::DuckDB db(nullptr);
+    {
+        duckdb::Connection con(db);
+        auto created = con.Query(
+            "CREATE TABLE host_orders AS "
+            "SELECT * FROM (VALUES (1, 'alpha', 10.5), (2, 'beta', 20.0), (3, 'gamma', 30.25)) "
+            "AS t(order_id, customer, amount)");
+        if (created->HasError()) {
+            std::cerr << "embed_host: " << created->GetError() << "\n";
+            return 1;
+        }
+    }
+
+    if (!try_config.empty()) {
+        auto first = options;
+        first.config_file = try_config;
+        try {
+            flapi::Embedder attempt(db, first);
+            std::cerr << "embed_host: first attempt succeeded\n";
+        } catch (const std::exception& e) {
+            std::cerr << "embed_host: first attempt failed: " << e.what() << "\n";
+        }
+        std::cerr << "embed_host: host databases after the first attempt: " << hostDatabases(db) << "\n";
+    }
+
+    std::unique_ptr<flapi::Embedder> flapi;
+    try {
+        flapi = std::make_unique<flapi::Embedder>(db, options);
+    } catch (const std::exception& e) {
+        std::cerr << "embed_host: " << e.what() << "\n";
+        return 1;
+    }
+    std::cerr << "embed_host: host lock_configuration=" << hostSetting(db, "lock_configuration") << "\n";
+
+    if (lifecycle_checks) {
+        try {
+            flapi::Embedder second(db, options);
+            std::cerr << "embed_host: second Embedder: constructed\n";
+        } catch (const std::exception& e) {
+            std::cerr << "embed_host: second Embedder: " << e.what() << "\n";
+        }
+    }
+
+    std::signal(SIGINT, onSignal);
+    std::signal(SIGTERM, onSignal);
+    std::thread watcher([&flapi, destroy_while_serving] {
+        while (!g_stop.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        if (destroy_while_serving) {
+            flapi.reset();   // ~Embedder stops the server and waits for serve() to return
+            std::cerr << "embed_host: Embedder destroyed while serving\n";
+        } else {
+            flapi->stop();
+        }
+    });
+
+    int rc = 0;
+    // With --destroy-while-serving the Embedder is destroyed while this call
+    // runs; that is the case under test, so call through a raw pointer.
+    auto* serving = flapi.get();
+    try {
+        serving->serve();
+    } catch (const std::exception& e) {
+        std::cerr << "embed_host: " << e.what() << "\n";
+        rc = 1;
+    }
+    g_stop.store(true);
+    watcher.join();
+
+    if (lifecycle_checks && flapi) {
+        try {
+            flapi->serve();
+            std::cerr << "embed_host: second serve(): returned\n";
+        } catch (const std::exception& e) {
+            std::cerr << "embed_host: second serve(): " << e.what() << "\n";
+        }
+    }
+    flapi.reset();
+    std::cerr << "embed_host: host databases after flAPI: " << hostDatabases(db) << "\n";
+    if (lifecycle_checks) {
+        try {
+            flapi::Embedder again(db, options);
+            std::cerr << "embed_host: a new Embedder after the first: constructed\n";
+        } catch (const std::exception& e) {
+            std::cerr << "embed_host: a new Embedder after the first: " << e.what() << "\n";
+        }
+    }
+    return rc;
+}

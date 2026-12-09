@@ -98,7 +98,9 @@ public:
         std::vector<std::string> roles;
     };
 
-    void initialize(std::shared_ptr<ConfigManager> config_manager);
+    /// `db_manager` may be null or not yet initialised: only the legacy AWS
+    /// Secrets Manager `init:` path reads the database.
+    void initialize(std::shared_ptr<ConfigManager> config_manager, std::shared_ptr<DatabaseManager> db_manager);
     void before_handle(crow::request& req, crow::response& res, context& ctx);
     void after_handle(crow::request& req, crow::response& res, context& ctx);
 

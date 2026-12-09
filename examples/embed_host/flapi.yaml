@@ -1,0 +1,18 @@
+# flAPI configuration served by examples/embed_host on the host's own DuckDB.
+project-name: embed-host-example
+project-description: flAPI embedded in a host process that owns the DuckDB instance
+
+template:
+  path: './sqls'
+
+connections:
+  # The host's database: endpoints read its tables directly.
+  host:
+    properties: {}
+
+# Embedded, the host's instance needs nothing downloaded.
+duckdb:
+  default-extensions: []
+
+mcp:
+  enabled: true

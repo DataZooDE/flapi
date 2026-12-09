@@ -10,6 +10,10 @@
 
 #include "duckdb/main/secret/secret_manager.hpp"
 
+namespace duckdb {
+class DuckDB;
+}
+
 #include "config_manager.hpp"
 #include "cache_manager.hpp"
 #include "sql_template_processor.hpp"
@@ -48,8 +52,6 @@ public:
     DatabaseManager(const DatabaseManager&) = delete; 
     DatabaseManager& operator=(const DatabaseManager&) = delete; 
 
-    static std::shared_ptr<DatabaseManager> getInstance(); // Singleton access method
-
     // Check if the database has been initialized
     bool isInitialized() const;
 
@@ -65,6 +67,13 @@ public:
 
     void initializeDBManagerFromConfig(std::shared_ptr<ConfigManager> config_manager);
 
+    /// As initializeDBManagerFromConfig, on a DuckDB instance the host opened and
+    /// owns (flapi::Embedder): nothing is opened, and the instance's open-time
+    /// settings, TimeZone and extension directory are left as the host set them.
+    /// flAPI shares the DatabaseInstance, so it stays valid while flAPI uses it.
+    void initializeDBManagerFromHostDatabase(std::shared_ptr<ConfigManager> config_manager,
+                                             duckdb::DuckDB& host_db);
+
     /// duckdb-hardening (#253). Called once, at the very end of startup - after the
     /// DuckLake ATTACH, credential setup and the APIServer's own init statements are
     /// prepared for - because everything after it runs with external access off and
@@ -72,7 +81,11 @@ public:
     /// needs, sets allowed_directories/allowed_paths, turns enable_external_access off
     /// and locks the configuration. Logs the policy either way. Throws when a step of
     /// the restricted policy fails: a half-applied policy must not serve.
-    void applyExternalAccessPolicy();
+    /// On a host's instance (initializeDBManagerFromHostDatabase) the SET GLOBAL
+    /// steps run only with `harden_host_database`: they cannot be undone and would
+    /// lock the host's instance. Without it a warning says so; flAPI's own check of
+    /// template statements applies either way.
+    void applyExternalAccessPolicy(bool harden_host_database = false);
 
     /// The prefixes `restricted` allows, as they will be handed to DuckDB.
     struct ExternalAccessAllowList {
@@ -260,6 +273,14 @@ private:
 
     // Shared by reset() and shutdown(). Requires db_mutex to be held.
     void closeDatabaseLocked(bool graceful);
+    // Everything initialisation does once `db` is open. Requires db_mutex to be held.
+    void initializeOpenDatabaseLocked(std::shared_ptr<ConfigManager> config_manager);
+
+    // The instance is the host's (initializeDBManagerFromHostDatabase).
+    bool host_owned_ = false;
+    // Databases flAPI attached to the host's instance (connection inits, DuckLake);
+    // closeDatabaseLocked DETACHes them, also after a failed startup.
+    std::vector<std::string> host_attached_;
 
     duckdb_database db; // Database handle
 

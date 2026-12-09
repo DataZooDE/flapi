@@ -31,7 +31,6 @@
 #include "flapi_log_handler.hpp"
 #include "flapi_tracing.hpp"
 #include "database_manager.hpp"
-#include "duckdb_embed_fs.hpp"
 #include "pack.hpp"
 #include <optional>
 #include "flapi_telemetry.hpp"
@@ -41,9 +40,9 @@
 #include "security_auditor.hpp"
 #include "selfpath.hpp"
 #include "vfs_adapter.hpp"
-#include "vfs_health_checker.hpp"
 #include "datazoo_banner.hpp"
 #include "cache_refresh_command.hpp"
+#include "server_startup.hpp"
 #include "extension_installer.hpp"
 
 using namespace flapi;
@@ -307,43 +306,12 @@ int validateConfiguration(std::shared_ptr<ConfigManager> config_manager, const s
     return all_valid ? 0 : 1;
 }
 
-void initializeDatabase(std::shared_ptr<ConfigManager> config_manager) {
+void initializeDatabase(std::shared_ptr<ConfigManager> config_manager, DatabaseManager& db_manager) {
     try {
-        DatabaseManager::getInstance()->initializeDBManagerFromConfig(config_manager);
+        db_manager.initializeDBManagerFromConfig(config_manager);
     } catch (const std::exception& e) {
         throw std::runtime_error("Error creating database, Details: " + std::string(e.what()));
     }
-}
-
-void initializeCloudCredentials() {
-    CROW_LOG_INFO << "Initializing cloud storage credentials...";
-    auto& cred_manager = flapi::getGlobalCredentialManager();
-    cred_manager.loadFromEnvironment();
-    cred_manager.logCredentialStatus();
-}
-
-void configureCloudCredentialsInDuckDB() {
-    auto& cred_manager = flapi::getGlobalCredentialManager();
-    if (cred_manager.hasS3Credentials() || cred_manager.hasGCSCredentials() || cred_manager.hasAzureCredentials()) {
-        CROW_LOG_INFO << "Configuring cloud credentials in DuckDB...";
-        if (cred_manager.configureDuckDB()) {
-            CROW_LOG_INFO << "Cloud credentials configured successfully";
-        } else {
-            CROW_LOG_WARNING << "Failed to configure some cloud credentials in DuckDB";
-        }
-    }
-}
-
-void verifyStorageHealth(std::shared_ptr<ConfigManager> config_manager) {
-    flapi::VFSHealthChecker health_checker;
-    std::string config_path = config_manager->getBasePath();
-    // A remote --config was just read successfully; its parent "directory" is not a
-    // listable object, so probing it only produces a false warning.
-    if (flapi::PathSchemeUtils::IsRemotePath(config_path)) {
-        config_path.clear();
-    }
-    std::string templates_path = config_manager->getTemplatePath();
-    health_checker.verifyStartupHealth(config_path, templates_path);
 }
 
 void terminateHandler() {
@@ -1022,6 +990,7 @@ int main(int argc, char* argv[])
         // the default flapi.yaml is the bundled one.
         detectAndRegisterEmbeddedBundle();
         int rc = 0;
+        auto db_manager = std::make_shared<DatabaseManager>();
         try {
             auto cm = initializeConfig(config_path);
             CacheRefreshOptions options;
@@ -1029,14 +998,14 @@ int main(int argc, char* argv[])
             options.all = cache_refresh_cmd.get<bool>("--all");
             options.full = cache_refresh_cmd.get<bool>("--full");
             options.method = cache_refresh_cmd.get<std::string>("--method");
-            rc = RunCacheRefreshCommand(cm, options, std::cout);
+            rc = RunCacheRefreshCommand(cm, db_manager, options, std::cout);
         } catch (const std::exception& e) {
             // A failed external access policy quotes its SET statement, which may carry a signed URL.
             std::cerr << "flapi cache refresh: " << flapi::RedactUrlsInText(e.what()) << "\n";
             rc = 1;
         }
         // Release the catalog cleanly (DuckLake detach) before the process exits.
-        DatabaseManager::getInstance()->reset();
+        db_manager->reset();
         return rc;
     }
 
@@ -1319,7 +1288,7 @@ int main(int argc, char* argv[])
     }
 
     // Initialize cloud storage credentials (reads environment variables)
-    initializeCloudCredentials();
+    LoadCloudCredentialsFromEnvironment();
 
     if (cmd_port != -1) {
         config_manager->setHttpPort(cmd_port);
@@ -1349,67 +1318,16 @@ int main(int argc, char* argv[])
     //
     // terminateHandler keeps abort() for genuinely unexpected exceptions; a
     // locked cache file is not one of them.
+    auto db_manager = std::make_shared<DatabaseManager>();
     try {
-        initializeDatabase(config_manager);
+        initializeDatabase(config_manager, *db_manager);
     } catch (const std::exception& e) {
         CROW_LOG_ERROR << "Database initialization error: " << e.what();
         CROW_LOG_ERROR << "flAPI cannot start until the database can be opened.";
         return 1;
     }
 
-    // If a bundle was detected at startup, register the embed:// FS
-    // on the DuckDB instance so `read_csv('embed://...')` and similar
-    // calls inside SQL templates can resolve to the in-memory archive.
-    const std::string embed_base =
-        (config_manager->getBasePath().empty() || flapi::PathSchemeUtils::IsRemotePath(config_manager->getBasePath()))
-            ? std::string(".")
-            : config_manager->getBasePath();
-    if (RegisterEmbeddedFileSystem(std::filesystem::absolute(embed_base).string())) {
-        CROW_LOG_INFO << "Registered embed:// DuckDB filesystem";
-    }
-
-    // Configure cloud credentials in DuckDB after database is initialized.
-    // The GCS caveat is logged only when something here reads gs:// or GCS.
-    {
-        const auto mentions_gcs = [](std::string text) {
-            std::transform(text.begin(), text.end(), text.begin(),
-                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-            return text.find("gs://") != std::string::npos || text.find("gcs") != std::string::npos;
-        };
-        bool referenced = mentions_gcs(config_manager->getTemplatePath()) ||
-                          mentions_gcs(config_manager->getDuckLakeConfig().metadata_path) ||
-                          mentions_gcs(config_manager->getDuckLakeConfig().data_path);
-        for (const auto& [name, connection] : config_manager->getConnections()) {
-            referenced = referenced || mentions_gcs(connection.getInit());
-            for (const auto& [key, value] : connection.properties) {
-                referenced = referenced || mentions_gcs(value);
-            }
-        }
-        flapi::getGlobalCredentialManager().setGcsReferenced(referenced);
-
-        const auto mentions_azure = [](std::string text) {
-            std::transform(text.begin(), text.end(), text.begin(),
-                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-            // The URL schemes only: a hostname or a file called `azure_costs` must not trigger a download.
-            return text.find("az://") != std::string::npos || text.find("azure://") != std::string::npos ||
-                   text.find("abfss://") != std::string::npos || text.find("abfs://") != std::string::npos;
-        };
-        bool azure_referenced = mentions_azure(config_manager->getTemplatePath()) ||
-                                mentions_azure(config_manager->getBasePath()) ||
-                                mentions_azure(config_manager->getDuckLakeConfig().metadata_path) ||
-                                mentions_azure(config_manager->getDuckLakeConfig().data_path);
-        for (const auto& [name, connection] : config_manager->getConnections()) {
-            azure_referenced = azure_referenced || mentions_azure(connection.getInit());
-            for (const auto& [key, value] : connection.properties) {
-                azure_referenced = azure_referenced || mentions_azure(value);
-            }
-        }
-        flapi::getGlobalCredentialManager().setAzureReferenced(azure_referenced);
-    }
-    configureCloudCredentialsInDuckDB();
-
-    // Verify storage health at startup
-    verifyStorageHealth(config_manager);
+    PrepareDatabaseForServing(config_manager, *db_manager);
 
     // duckdb-hardening (#253), LAST in the database's startup: after the DuckLake
     // ATTACH, the connection inits, the cloud credentials and embed://. Everything
@@ -1417,12 +1335,12 @@ int main(int argc, char* argv[])
     // heartbeat, warm-up, every request - runs under the policy. A policy that could
     // not be applied in full stops the server rather than serve without it.
     try {
-        DatabaseManager::getInstance()->applyExternalAccessPolicy();
+        db_manager->applyExternalAccessPolicy();
     } catch (const std::exception& e) {
         // e.what() already starts with "external access policy:"; a statement in it may
         // carry a signed URL.
         CROW_LOG_ERROR << "duckdb-hardening: " << flapi::RedactUrlsInText(e.what());
-        DatabaseManager::getInstance()->shutdown();
+        db_manager->shutdown();
         return 1;
     }
 
@@ -1431,7 +1349,7 @@ int main(int argc, char* argv[])
     // Create unified API server with MCP support (always enabled in unified configuration)
     setApiServer(std::make_shared<APIServer>(
         config_manager,
-        DatabaseManager::getInstance(),
+        db_manager,
         config_service_enabled,
         config_service_token
     ));
@@ -1500,7 +1418,7 @@ int main(int argc, char* argv[])
     CROW_LOG_DEBUG << "flAPI server thread launched for port " << config_manager->getHttpPort();
 
     std::thread warmup_thread;
-    if (auto cache_manager = DatabaseManager::getInstance()->getCacheManager()) {
+    if (auto cache_manager = db_manager->getCacheManager()) {
         warmup_thread = cache_manager->warmUpCachesAsync(config_manager);
     }
 
@@ -1555,7 +1473,7 @@ int main(int argc, char* argv[])
     // alive - never in ~DatabaseManager, which runs inside exit() where
     // executing SQL is undefined (#147). After the pool drain and the warmup
     // join on purpose: warmup writes to the catalog being detached.
-    DatabaseManager::getInstance()->shutdown();
+    db_manager->shutdown();
 
     // Drain buffered telemetry on clean exit; the signal path already flushed, but requests that
     // finished while draining were aggregated after it.

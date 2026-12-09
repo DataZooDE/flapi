@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include "shared_database_manager.hpp"
 
 using namespace flapi;
 namespace fs = std::filesystem;
@@ -126,7 +127,7 @@ TEST_CASE("ConfigService: getFilesystemStructure - basic structure", "[config_se
     auto config_mgr = std::make_shared<ConfigManager>(fixture.config_path);
     config_mgr->loadConfig();
     
-    ConfigService service(config_mgr);
+    ConfigService service(config_mgr, flapi::test::SharedDatabaseManager());
     
     crow::request req;
     auto response = service.getFilesystemStructure(req);
@@ -178,7 +179,7 @@ TEST_CASE("ConfigService: getFilesystemStructure - nested directories", "[config
     auto config_mgr = std::make_shared<ConfigManager>(fixture.config_path);
     config_mgr->loadConfig();
     
-    ConfigService service(config_mgr);
+    ConfigService service(config_mgr, flapi::test::SharedDatabaseManager());
     
     crow::request req;
     auto response = service.getFilesystemStructure(req);
@@ -238,7 +239,7 @@ TEST_CASE("ConfigService: getFilesystemStructure - MCP tools", "[config_service]
     auto config_mgr = std::make_shared<ConfigManager>(fixture.config_path);
     config_mgr->loadConfig();
     
-    ConfigService service(config_mgr);
+    ConfigService service(config_mgr, flapi::test::SharedDatabaseManager());
     
     crow::request req;
     auto response = service.getFilesystemStructure(req);
@@ -270,7 +271,7 @@ TEST_CASE("ConfigService: getFilesystemStructure - shared configs", "[config_ser
     auto config_mgr = std::make_shared<ConfigManager>(fixture.config_path);
     config_mgr->loadConfig();
     
-    ConfigService service(config_mgr);
+    ConfigService service(config_mgr, flapi::test::SharedDatabaseManager());
     
     crow::request req;
     auto response = service.getFilesystemStructure(req);
@@ -304,7 +305,7 @@ TEST_CASE("ConfigService: getFilesystemStructure - mixed file types", "[config_s
     auto config_mgr = std::make_shared<ConfigManager>(fixture.config_path);
     config_mgr->loadConfig();
     
-    ConfigService service(config_mgr);
+    ConfigService service(config_mgr, flapi::test::SharedDatabaseManager());
     
     crow::request req;
     auto response = service.getFilesystemStructure(req);
@@ -351,7 +352,7 @@ TEST_CASE("ConfigService: getFilesystemStructure - empty directory", "[config_se
     auto config_mgr = std::make_shared<ConfigManager>(fixture.config_path);
     config_mgr->loadConfig();
     
-    ConfigService service(config_mgr);
+    ConfigService service(config_mgr, flapi::test::SharedDatabaseManager());
     
     crow::request req;
     auto response = service.getFilesystemStructure(req);
@@ -375,7 +376,7 @@ TEST_CASE("ConfigService: getFilesystemStructure - sorting", "[config_service][f
     auto config_mgr = std::make_shared<ConfigManager>(fixture.config_path);
     config_mgr->loadConfig();
     
-    ConfigService service(config_mgr);
+    ConfigService service(config_mgr, flapi::test::SharedDatabaseManager());
     
     crow::request req;
     auto response = service.getFilesystemStructure(req);
@@ -409,7 +410,7 @@ TEST_CASE("ConfigService: getFilesystemStructure - file relationships", "[config
     auto config_mgr = std::make_shared<ConfigManager>(fixture.config_path);
     config_mgr->loadConfig();
     
-    ConfigService service(config_mgr);
+    ConfigService service(config_mgr, flapi::test::SharedDatabaseManager());
     
     crow::request req;
     auto response = service.getFilesystemStructure(req);

@@ -20,6 +20,7 @@
 #include "password_hasher.hpp"
 #include <tuple>
 #include <cctype>
+#include <algorithm>
 #include <stdexcept>
 #include <filesystem>
 #include <yaml-cpp/yaml.h>
