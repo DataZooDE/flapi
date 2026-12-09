@@ -531,6 +531,23 @@ void ConfigManager::parseTemplateConfig() {
             }   
             CROW_LOG_DEBUG << "Environment Whitelist: " << whitelist_stream.str();
         }
+
+        template_config.strict_endpoint_keys =
+            safeGet<bool>(template_node, "strict-endpoint-keys", "template.strict-endpoint-keys", false);
+        template_config.endpoint_extension_keys.clear();
+        if (template_node["endpoint-extension-keys"]) {
+            const auto keys_node = template_node["endpoint-extension-keys"];
+            if (!keys_node.IsSequence()) {
+                throw ConfigurationError("must be a list of key names", "template.endpoint-extension-keys");
+            }
+            for (const auto& key_node : keys_node) {
+                const std::string key = key_node.IsScalar() ? key_node.Scalar() : "";
+                if (auto problem = EndpointConfigParser::ExtensionKeyProblem(key); !problem.empty()) {
+                    throw ConfigurationError(problem, "template.endpoint-extension-keys");
+                }
+                template_config.endpoint_extension_keys.push_back(key);
+            }
+        }
     } else {
         CROW_LOG_ERROR << "Template configuration is missing in flapi.yaml";
         throw std::runtime_error("Template configuration is missing in flapi.yaml");
@@ -539,6 +556,22 @@ void ConfigManager::parseTemplateConfig() {
 
 const TemplateConfig& ConfigManager::getTemplateConfig() const {
     return template_config;
+}
+
+void ConfigManager::registerEndpointExtensionKey(const std::string& key) {
+    if (auto problem = EndpointConfigParser::ExtensionKeyProblem(key); !problem.empty()) {
+        throw std::invalid_argument("registerEndpointExtensionKey: " + problem);
+    }
+    registered_endpoint_extension_keys_.push_back(key);
+}
+
+std::vector<std::string> ConfigManager::getEndpointExtensionKeys() const {
+    std::vector<std::string> keys = template_config.endpoint_extension_keys;
+    keys.insert(keys.end(), registered_endpoint_extension_keys_.begin(),
+                registered_endpoint_extension_keys_.end());
+    std::sort(keys.begin(), keys.end());
+    keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+    return keys;
 }
 
 // DuckDB configuration methods
@@ -4110,6 +4143,7 @@ EndpointConfig ConfigManager::deserializeEndpointConfigFromYaml(const std::strin
 ConfigManager::ValidationResult ConfigManager::validateEndpointConfig(const EndpointConfig& config) const {
     ValidationResult result;
     result.valid = true;
+    result.warnings = config.unknown_key_warnings;
     
     // Use endpoint's self-validation for type-specific checks
     auto self_errors = config.validateSelf();
@@ -4370,6 +4404,18 @@ void ConfigManager::persistEndpointConfigToFile(const EndpointConfig& config, co
 ConfigManager::ValidationResult ConfigManager::validateEndpointConfigFromYaml(const std::string& yaml_content) const {
     try {
         EndpointConfig config = deserializeEndpointConfigFromYaml(yaml_content);
+        // The same key check the loader runs (the config service lands here in
+        // a packed bundle, where there is no directory for a scratch file).
+        auto* mutable_this = const_cast<ConfigManager*>(this);
+        EndpointConfigParser parser(mutable_this->yaml_parser, mutable_this);
+        const auto keys = parser.findUnknownKeys(YAML::Load(yaml_content), "");
+        if (!keys.error.empty()) {
+            ValidationResult result;
+            result.valid = false;
+            result.errors.push_back(keys.error);
+            return result;
+        }
+        config.unknown_key_warnings = keys.warnings;
         return validateEndpointConfig(config);
     } catch (const std::exception& e) {
         ValidationResult result;

@@ -1,7 +1,6 @@
 #include "include/oidc_auth_handler.hpp"
 #include "include/http_client.hpp"
 #include <crow/logging.h>
-#include <openssl/evp.h>
 #include <sstream>
 #include <ctime>
 
@@ -42,6 +41,25 @@ std::optional<OIDCTokenClaims> OIDCAuthHandler::validateToken(const std::string&
     const crow::json::rvalue& header = decoded->header();
     const crow::json::rvalue& payload = decoded->payload();
 
+    // The algorithm first, before any key is looked up: `none` and HS* are
+    // refused outright, whatever the kid says. A token is verified with the
+    // algorithm its header names only when that is on the allowlist AND fits
+    // the key (algorithm confusion: RS256 claimed for an EC key, ES256 for an
+    // RSA key, ES384 for a P-256 key).
+    std::string alg;
+    if (header.has("alg") && header["alg"].t() == crow::json::type::String) {
+        alg = header["alg"].s();
+    } else {
+        logError("JWT header missing 'alg' field");
+        return std::nullopt;
+    }
+    const auto accepted_alg = ParseAcceptedJwsAlgorithm(alg);
+    if (!accepted_alg) {
+        logError("JWT alg '" + alg + "' is not accepted (accepted: " +
+                 AcceptedJwsAlgorithmsList() + ")");
+        return std::nullopt;
+    }
+
     // Extract kid (key ID) from header
     std::string kid;
     if (header.has("kid") && header["kid"].t() == crow::json::type::String) {
@@ -51,41 +69,30 @@ std::optional<OIDCTokenClaims> OIDCAuthHandler::validateToken(const std::string&
         return std::nullopt;
     }
 
-    // Get provider metadata if not cached
-    if (!cached_metadata_) {
-        cached_metadata_ = getProviderMetadata();
-        if (!cached_metadata_) {
-            logError("Failed to get provider metadata");
-            return std::nullopt;
-        }
-    }
-
-    // Ensure JWKS is loaded
-    if (!jwks_manager_->getKey(kid, cached_metadata_->jwks_uri)) {
-        if (!refreshJWKS()) {
-            logError("Failed to load JWKS for token validation");
-            return std::nullopt;
-        }
-    }
-
-    // Get the public key
-    const JWKSKey* key = jwks_manager_->getKey(kid, cached_metadata_->jwks_uri);
-    if (!key) {
-        logError("Key not found in JWKS: " + kid);
+    // One signature, one spelling: crow's decoder would also take padding,
+    // foreign characters and set unused bits (RFC 7515 2).
+    if (!IsCanonicalBase64Url(actual_token.substr(actual_token.rfind('.') + 1))) {
+        logError("JWT signature is not canonical base64url (unpadded, URL alphabet, RFC 7515)");
         return std::nullopt;
     }
 
-    // Get algorithm from header
-    std::string alg;
-    if (header.has("alg") && header["alg"].t() == crow::json::type::String) {
-        alg = header["alg"].s();
-    } else {
-        logError("JWT header missing 'alg' field");
+    const auto jwks_uri = cachedJwksUri();
+    if (!jwks_uri) {
+        logError("Failed to get provider metadata");
         return std::nullopt;
     }
+
+    // The key whose kid matches AND which fits the alg. getKey refetches the
+    // JWKS once when no cached key fits (key rotation).
+    const auto lookup = jwks_manager_->getKey(kid, *accepted_alg, *jwks_uri);
+    if (!lookup.key) {
+        logError(lookup.problem);
+        return std::nullopt;
+    }
+    const auto& key = lookup.key;
 
     // Verify JWT signature
-    if (!verifySignature(actual_token, alg, key)) {
+    if (!verifySignature(actual_token, *accepted_alg, *key)) {
         logError("JWT signature verification failed");
         return std::nullopt;
     }
@@ -241,15 +248,22 @@ bool OIDCAuthHandler::validateAudience(const OIDCTokenClaims& claims) const {
     return false;
 }
 
-bool OIDCAuthHandler::refreshJWKS() {
+std::optional<std::string> OIDCAuthHandler::cachedJwksUri() {
+    // Requests run on several threads; the first ones race to fill this (#289).
+    // The discovery fetch runs under the lock, so it happens once.
+    std::lock_guard<std::mutex> lock(metadata_mutex_);
     if (!cached_metadata_) {
         cached_metadata_ = getProviderMetadata();
         if (!cached_metadata_) {
-            return false;
+            return std::nullopt;
         }
     }
+    return cached_metadata_->jwks_uri;
+}
 
-    return jwks_manager_->refreshJWKS(cached_metadata_->jwks_uri);
+bool OIDCAuthHandler::refreshJWKS() {
+    const auto jwks_uri = cachedJwksUri();
+    return jwks_uri && jwks_manager_->refreshJWKS(*jwks_uri);
 }
 
 std::string OIDCAuthHandler::extractTokenFromHeader(const std::string& auth_header) {
@@ -387,87 +401,18 @@ std::optional<std::vector<std::string>> OIDCAuthHandler::getClaimArray(
 
 bool OIDCAuthHandler::verifySignature(
     const std::string& token_to_verify,
-    const std::string& algorithm,
-    const JWKSKey* key) {
+    JwsAlgorithm algorithm,
+    const JWKSKey& key) {
 
-    if (!key || !key->evp_key) {
-        logError("Invalid key for signature verification");
+    // DecodedJWT::Decode already insisted on exactly three segments.
+    const size_t second_dot = token_to_verify.rfind('.');
+    if (second_dot == std::string::npos) {
         return false;
     }
-
     try {
-        // Determine hash function based on algorithm
-        const EVP_MD* md = nullptr;
-        if (algorithm == "RS256") {
-            md = EVP_sha256();
-        } else if (algorithm == "RS384") {
-            md = EVP_sha384();
-        } else if (algorithm == "RS512") {
-            md = EVP_sha512();
-        } else {
-            logError("Unsupported signature algorithm: " + algorithm);
-            return false;
-        }
-
-        if (!md) {
-            logError("Failed to get message digest for: " + algorithm);
-            return false;
-        }
-
-        // Split token into parts
-        size_t first_dot = token_to_verify.find('.');
-        size_t second_dot = token_to_verify.find('.', first_dot + 1);
-
-        if (first_dot == std::string::npos || second_dot == std::string::npos) {
-            logError("Invalid token format for signature verification");
-            return false;
-        }
-
-        std::string header_payload = token_to_verify.substr(0, second_dot);
-        std::string signature_b64 = token_to_verify.substr(second_dot + 1);
-
-        // Decode signature
-        std::string signature = crow::utility::base64decode(signature_b64);
-
-        // Create EVP context
-        EVP_MD_CTX* mdctx = EVP_MD_CTX_new();
-        if (!mdctx) {
-            logError("Failed to create EVP_MD_CTX");
-            return false;
-        }
-
-        // Verify signature
-        int result = EVP_VerifyInit_ex(mdctx, md, nullptr);
-        if (result != 1) {
-            EVP_MD_CTX_free(mdctx);
-            logError("EVP_VerifyInit failed");
-            return false;
-        }
-
-        result = EVP_VerifyUpdate(mdctx, header_payload.data(), header_payload.size());
-        if (result != 1) {
-            EVP_MD_CTX_free(mdctx);
-            logError("EVP_VerifyUpdate failed");
-            return false;
-        }
-
-        result = EVP_VerifyFinal(
-            mdctx,
-            reinterpret_cast<const unsigned char*>(signature.data()),
-            signature.size(),
-            key->evp_key
-        );
-
-        EVP_MD_CTX_free(mdctx);
-
-        if (result != 1) {
-            logError("EVP_VerifyFinal failed - signature verification error");
-            return false;
-        }
-
-        CROW_LOG_DEBUG << "Signature verification successful with algorithm: " << algorithm;
-        return true;
-
+        const std::string signature =
+            crow::utility::base64decode(token_to_verify.substr(second_dot + 1));
+        return VerifyJwsSignature(algorithm, key, token_to_verify.substr(0, second_dot), signature);
     } catch (const std::exception& e) {
         logError("Exception during signature verification: " + std::string(e.what()));
         return false;

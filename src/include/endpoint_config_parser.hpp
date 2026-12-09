@@ -69,6 +69,42 @@ public:
      */
     ParseResult parseFromString(const std::string& yaml_content);
 
+    /**
+     * @brief Every top-level key an endpoint file may carry that flAPI reads,
+     * sorted. Keys outside this list (and outside the registered extension
+     * keys) are warned about, or refused under template.strict-endpoint-keys.
+     * scripts/check_known_config_keys.sh fails when the parser reads a
+     * top-level key missing here.
+     */
+    static const std::vector<std::string>& KnownTopLevelKeys();
+
+    /**
+     * @brief The keys flAPI reads inside the blocks of an endpoint file, by
+     * dotted block path (`mcp-tool`, `mcp-tool.response`, ...), keys sorted.
+     * A typo there would otherwise do nothing without a word - and
+     * `mcp-tool.response.redact-column` would switch redaction off.
+     */
+    static const std::vector<std::pair<std::string, std::vector<std::string>>>& KnownBlockKeys();
+
+    /**
+     * @brief Keys nothing reads in an endpoint document. Under
+     * template.strict-endpoint-keys `error` holds the load error (and
+     * `warnings` is empty); otherwise `warnings` holds one message per key.
+     * `source_file` names the file in the messages; empty for a document
+     * that came as a string.
+     */
+    struct UnknownKeys {
+        std::vector<std::string> warnings;
+        std::string error;
+    };
+    UnknownKeys findUnknownKeys(const YAML::Node& yaml_node, const std::string& source_file) const;
+
+    /**
+     * @brief Empty when `key` may be registered as an endpoint extension key;
+     * otherwise why not (empty, or a key flAPI reads itself).
+     */
+    static std::string ExtensionKeyProblem(const std::string& key);
+
 private:
     ExtendedYamlParser& yaml_parser_;
     ConfigManager* config_manager_;
@@ -111,8 +147,15 @@ private:
     void parseEndpointFromYaml(
         const YAML::Node& yaml_node,
         const std::filesystem::path& endpoint_dir,
-        ParseResult& result
+        ParseResult& result,
+        const std::string& source_file = ""
     );
+
+    /**
+     * @brief Log a warning for each key nothing reads (and return them), or
+     * under template.strict-endpoint-keys throw the load error.
+     */
+    std::vector<std::string> checkUnknownKeys(const YAML::Node& yaml_node, const std::string& source_file) const;
 
     /**
      * @brief Parse REST endpoint specific fields

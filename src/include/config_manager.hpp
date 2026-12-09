@@ -283,6 +283,11 @@ struct EndpointConfig {
     // Path to the YAML configuration file for this endpoint (for reloading)
     std::string config_file_path;
 
+    // Keys in the endpoint file that flAPI does not read (with strict endpoint
+    // keys off), one message each. validateEndpointConfig reports them as
+    // warnings, so --validate-config and the config service show them.
+    std::vector<std::string> unknown_key_warnings;
+
     // MCP-specific metadata (optional)
     struct MCPToolInfo {
         std::string name;
@@ -582,6 +587,12 @@ struct DuckDBHardeningConfig {
 struct TemplateConfig {
     std::string path;
     std::vector<std::string> environment_whitelist;
+    // template.strict-endpoint-keys: an endpoint-file key nothing reads is a
+    // load error instead of a warning. Off by default.
+    bool strict_endpoint_keys = false;
+    // template.endpoint-extension-keys: top-level endpoint-file keys another
+    // tool reads; flAPI ignores them and strict mode accepts them.
+    std::vector<std::string> endpoint_extension_keys;
 
     bool isEnvironmentVariableAllowed(const std::string& varName) const {
         if (environment_whitelist.empty()) {
@@ -816,6 +827,15 @@ public:
                                               const std::string& path,
                                               const std::string& httpMethod);
     const TemplateConfig& getTemplateConfig() const;
+
+    // Top-level endpoint-file keys that a host embedding flAPI reads from the
+    // same files (pack metadata, say). Registered keys are ignored by flAPI,
+    // never warned about, and accepted by template.strict-endpoint-keys. Call
+    // before loadConfig(). Throws std::invalid_argument for an empty key or a
+    // key flAPI reads itself.
+    void registerEndpointExtensionKey(const std::string& key);
+    // template.endpoint-extension-keys plus the registered keys, sorted, unique.
+    std::vector<std::string> getEndpointExtensionKeys() const;
 
     // Log verbosity and shape. Precedence is CLI > environment > config > default,
     // resolved in main.cpp - an operator who passed --log-level meant it.
@@ -1082,6 +1102,7 @@ protected:
     std::filesystem::path base_path;
     DuckDBConfig duckdb_config;
     TemplateConfig template_config;
+    std::vector<std::string> registered_endpoint_extension_keys_;
     HttpsConfig https_config;
     CorsConfig cors_config;
     GlobalHeartbeatConfig global_heartbeat_config;

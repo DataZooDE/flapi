@@ -3,6 +3,9 @@
 #include "../../src/include/config_manager.hpp"
 #include <fstream>
 #include <filesystem>
+#include <algorithm>
+#include <stdexcept>
+#include <vector>
 
 using namespace flapi;
 namespace fs = std::filesystem;
@@ -642,3 +645,95 @@ cache:
     fs::remove(config_file);
 }
 
+
+// Unknown endpoint keys (#B4): the tables strict mode checks against.
+TEST_CASE("EndpointConfigParser: known endpoint key tables are sorted and unique", "[endpoint_parser][strict_keys]") {
+    auto sorted_unique = [](const std::vector<std::string>& keys) {
+        for (std::size_t i = 1; i < keys.size(); ++i) {
+            if (!(keys[i - 1] < keys[i])) {
+                return false;
+            }
+        }
+        return true;
+    };
+    REQUIRE(sorted_unique(EndpointConfigParser::KnownTopLevelKeys()));
+    for (const auto& [block, keys] : EndpointConfigParser::KnownBlockKeys()) {
+        INFO(block);
+        REQUIRE(sorted_unique(keys));
+        // Every block path starts at a top-level key, and its parent block
+        // lists the last segment.
+        const auto dot = block.rfind('.');
+        if (dot == std::string::npos) {
+            REQUIRE(std::find(EndpointConfigParser::KnownTopLevelKeys().begin(),
+                              EndpointConfigParser::KnownTopLevelKeys().end(),
+                              block) != EndpointConfigParser::KnownTopLevelKeys().end());
+        } else {
+            const auto parent = block.substr(0, dot);
+            const auto& blocks = EndpointConfigParser::KnownBlockKeys();
+            auto it = std::find_if(blocks.begin(), blocks.end(),
+                                   [&](const auto& entry) { return entry.first == parent; });
+            REQUIRE(it != blocks.end());
+            REQUIRE(std::find(it->second.begin(), it->second.end(), block.substr(dot + 1)) !=
+                    it->second.end());
+        }
+    }
+}
+
+TEST_CASE("EndpointConfigParser: an extension key cannot shadow a key flAPI reads", "[endpoint_parser][strict_keys]") {
+    REQUIRE(EndpointConfigParser::ExtensionKeyProblem("x-pack").empty());
+    REQUIRE(EndpointConfigParser::ExtensionKeyProblem("").find("non-empty") != std::string::npos);
+    REQUIRE(EndpointConfigParser::ExtensionKeyProblem("auth") ==
+            "'auth' is an endpoint key flAPI reads itself; extension keys are for keys only other tools read");
+
+    std::string config_file = createMinimalFlapiConfig();
+    ConfigManager manager{fs::path(config_file)};
+    REQUIRE_THROWS_AS(manager.registerEndpointExtensionKey("mcp-tool"), std::invalid_argument);
+    manager.registerEndpointExtensionKey("x-b");
+    manager.registerEndpointExtensionKey("x-a");
+    manager.registerEndpointExtensionKey("x-b");
+    REQUIRE(manager.getEndpointExtensionKeys() == std::vector<std::string>{"x-a", "x-b"});
+    fs::remove(config_file);
+}
+
+TEST_CASE("EndpointConfigParser: unknown keys warn by default and are refused in strict mode", "[endpoint_parser][strict_keys]") {
+    auto dir = fs::temp_directory_path() / "flapi_strict_keys_unit";
+    fs::remove_all(dir);
+    fs::create_directories(dir / "sqls");
+    {
+        std::ofstream(dir / "sqls" / "t.sql") << "SELECT 1\n";
+    }
+    const std::string endpoint = (dir / "sqls" / "t.yaml").string();
+    {
+        std::ofstream(endpoint) << "url-path: /t\ntemplate-source: t.sql\nconnection: [db]\n"
+                                   "x-registered: 1\nmcp-tool:\n  name: t\n  description: d\n  allowed-role: [a]\n";
+    }
+    auto write_main = [&](bool strict) {
+        std::ofstream(dir / "flapi.yaml")
+            << "project-name: t\ntemplate:\n  path: ./sqls\n  strict-endpoint-keys: "
+            << (strict ? "true" : "false") << "\nconnections:\n  db:\n    properties:\n      database: ':memory:'\n";
+    };
+
+    SECTION("strict off: the file parses") {
+        write_main(false);
+        ConfigManager manager{dir / "flapi.yaml"};
+        manager.registerEndpointExtensionKey("x-registered");
+        manager.loadConfig();
+        EndpointConfigParser parser(manager.getYamlParser(), &manager);
+        auto result = parser.parseFromFile(endpoint);
+        REQUIRE(result.success);
+    }
+    SECTION("strict on: refused, and the registered key is not reported") {
+        write_main(true);
+        ConfigManager manager{dir / "flapi.yaml"};
+        manager.registerEndpointExtensionKey("x-registered");
+        REQUIRE_THROWS(manager.loadConfig());
+        EndpointConfigParser parser(manager.getYamlParser(), &manager);
+        auto result = parser.parseFromFile(endpoint);
+        REQUIRE_FALSE(result.success);
+        INFO(result.error_message);
+        REQUIRE(result.error_message.find("unknown key 'mcp-tool.allowed-role' in endpoint file '" + endpoint + "'") !=
+                std::string::npos);
+        REQUIRE(result.error_message.find("'x-registered'") == std::string::npos);
+    }
+    fs::remove_all(dir);
+}
