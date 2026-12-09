@@ -506,6 +506,17 @@ void MCPRouteHandlers::registerRoutes(flapi::FlapiApp& app, int port, bool servi
                 }
 
                 if (!mcp_request) {
+                    // Valid JSON that is not one request object - a batch (array), a
+                    // number, a string - is an Invalid Request. flAPI does not unpack
+                    // batches (the 2025-06-18 and later protocol revisions removed them).
+                    const auto body = crow::json::load(req.body);
+                    if (body && body.t() != crow::json::type::Object) {
+                        auto res = createJsonRpcErrorResponse(
+                            "", -32600, "Invalid Request: the body must be one JSON-RPC request object (batches are not supported)",
+                            session_id);
+                        res.code = 400;
+                        return res;
+                    }
                     CROW_LOG_ERROR << "Failed to parse MCP request";
                     return createJsonRpcErrorResponse("", -32700, "Parse error: Invalid JSON", session_id);
                 }
@@ -866,6 +877,10 @@ std::optional<MCPRequest> MCPRouteHandlers::parseMCPRequest(const crow::request&
     auto json_request = crow::json::load(req.body);
     if (!json_request) {
         CROW_LOG_ERROR << "Invalid JSON in MCP request: " << req.body;
+        return std::nullopt;
+    }
+    if (json_request.t() != crow::json::type::Object) {
+        // Not one request object (a batch, a number, ...): the caller answers -32600.
         return std::nullopt;
     }
 

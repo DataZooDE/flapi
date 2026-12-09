@@ -101,6 +101,11 @@ All notable changes to flAPI are documented here. Versions follow `vYY.MM.DD` (t
 
 ### Fixed
 
+- **A JSON array posted to the MCP endpoint no longer crashes the server.** The request-context
+  middleware looked for `params._meta` in any JSON body with a call that is valid for objects only,
+  so a JSON-RPC batch, or any array, sent to `mcp.path` or `/mcp/jsonrpc` ended the process with
+  SIGSEGV, unauthenticated. A body that is not one request object is now answered with HTTP 400 and
+  `-32600 Invalid Request` (batches are not supported); nothing in it runs.
 - **MCP error messages escape client text.** `logging/setLevel`, `completion/complete` and an
   unknown method built their error JSON by string concatenation, so a quote in the client's value
   broke the response. String parameters are also read as the string the client meant: a `\"` or
