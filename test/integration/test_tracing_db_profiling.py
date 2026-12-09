@@ -60,6 +60,12 @@ ENDPOINTS = {
         "mcp-tool:\n  name: capped_boom_tool\n  description: Fails\n  response:\n    max-rows: 5\n"
     ),
     "capped_boom.sql": "SELECT CASE WHEN r.range < 10 THEN r.range ELSE error('boom') END AS v FROM range(10000000) r\n",
+    # B3: a capped template of three statements; the last one is the result.
+    "capped_multi.yaml": (
+        "template-source: capped_multi.sql\nconnection: [inmem]\n"
+        "mcp-tool:\n  name: capped_multi_tool\n  description: Three statements\n  response:\n    max-rows: 5\n"
+    ),
+    "capped_multi.sql": "SET VARIABLE a = 1;\nSET VARIABLE b = 2;\nSELECT r.range * getvariable('b') AS v FROM range(1000) r\n",
 }
 
 
@@ -236,3 +242,21 @@ class TestDbProfiling:
             assert db, "a failed capped tools/call produced no DB span"
             failed = [s for s in db if s.attributes.get("error.type") == "query_failed"]
             assert failed, [s.attributes for s in db]
+
+
+class TestCappedMultiStatementSpans:
+    def test_only_the_statement_that_produces_the_result_is_the_main_query(self):
+        # B3: a capped template runs its statements one by one, so each gets a DB span. Only the
+        # last one is "main query" - a consumer counting main queries per request must see one,
+        # as it does for the same template uncapped.
+        for server in _server():
+            r = requests.post(
+                f"{server.base_url}/mcp/jsonrpc",
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                      "params": {"name": "capped_multi_tool", "arguments": {}}},
+                timeout=15)
+            assert r.status_code == 200 and not r.json()["result"].get("isError"), r.text
+            parent = server.wait_for_server_span(name="tools/call capped_multi_tool")
+            names = sorted(s.name for s in _db_spans(server, parent))
+            assert names.count("main query") == 1, names
+            assert names.count("main query prelude") == 2, names

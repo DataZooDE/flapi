@@ -19,6 +19,7 @@ import json
 import os
 import pathlib
 import shutil
+import subprocess
 import tempfile
 import time
 
@@ -26,7 +27,7 @@ import pytest
 import requests
 
 from otel_helpers import flapi_binary
-from test_duckdb_upgrade import Run
+from test_duckdb_upgrade import AUTH, ENV, Run
 
 pytestmark = [
     pytest.mark.standalone_server,
@@ -362,3 +363,221 @@ def test_rest_parquet_page_is_bounded(server):
     assert r.status_code == 200, r.text
     assert len(r.json()["data"]) == CAP and r.json()["next"]
     assert_bounded("REST GET /pq", seconds, grown)
+
+
+# --- configuration ----------------------------------------------------------------------------
+
+@pytest.mark.parametrize("block", ["mcp-tool", "mcp-resource"])
+@pytest.mark.parametrize("max_rows", [0, -1])
+def test_max_rows_below_one_is_refused_at_validation(tmp_path, block, max_rows):
+    """max-rows: 0 would answer every call with [] and truncated:true, and a paged tool with a
+    `next` that names the same page: an agent following it pages forever."""
+    root = str(tmp_path)
+    write_project(root, os.path.join(root, "unused.parquet"))
+    with open(os.path.join(root, "sqls", "zero.yaml"), "w") as f:
+        f.write(f"template-source: n.sql\nconnection: [c]\n"
+                f"{block}:\n  name: zero\n  description: zero\n  response:\n    max-rows: {max_rows}\n")
+    r = subprocess.run([flapi_binary(), "-c", "flapi.yaml", "--validate-config", "--log-level", "error"],
+                       cwd=root, capture_output=True, text=True, timeout=120, env=ENV)
+    out = r.stdout + r.stderr
+    assert r.returncode == 1, out[-3000:]
+    assert f"{block}.response.max-rows must be at least 1" in out, out[-3000:]
+
+
+def test_max_rows_of_one_is_accepted(tmp_path):
+    root = str(tmp_path)
+    write_project(root, os.path.join(root, "unused.parquet"))
+    with open(os.path.join(root, "sqls", "one.yaml"), "w") as f:
+        f.write("template-source: n.sql\nconnection: [c]\n"
+                "mcp-tool:\n  name: one\n  description: one\n  response:\n    max-rows: 1\n")
+    r = subprocess.run([flapi_binary(), "-c", "flapi.yaml", "--validate-config", "--log-level", "error"],
+                       cwd=root, capture_output=True, text=True, timeout=120, env=ENV)
+    assert r.returncode == 0, (r.stdout + r.stderr)[-3000:]
+
+
+# --- edge paths of the streaming read ---------------------------------------------------------
+
+def edge_project(root, connections, endpoints, extra=""):
+    """A project with its own connections and endpoints: {file name: text} under sqls/."""
+    sqls = os.path.join(root, "sqls")
+    os.makedirs(sqls, exist_ok=True)
+    with open(os.path.join(root, "flapi.yaml"), "w") as f:
+        f.write("project-name: row-cap-edges\ntemplate:\n  path: ./sqls\n"
+                f"connections:\n{connections}{extra}rate_limit:\n  enabled: false\n")
+    for name, text in endpoints.items():
+        with open(os.path.join(sqls, name), "w") as f:
+            f.write(text)
+
+
+def capped_tool_yaml(name, sql_file, connection="c", extra=""):
+    return (f"template-source: {sql_file}\nconnection: [{connection}]\n{extra}"
+            f"mcp-tool:\n  name: {name}\n  description: {name}\n  response:\n    max-rows: {CAP}\n")
+
+
+@pytest.fixture
+def edge_root():
+    root = tempfile.mkdtemp(prefix="flapi_rowcap_edge_")
+    yield root
+    shutil.rmtree(root, ignore_errors=True)
+
+
+def test_a_capped_template_that_parses_only_after_its_prelude_ran(edge_root):
+    """Uncapped, DuckDB parses a multi-statement template one statement at a time, so an earlier
+    statement can change how a later one parses. Adding max-rows must not change whether the
+    template works."""
+    deep = "(" + "+".join(["i"] * 1500) + ")"   # deeper than the default max_expression_depth
+    sql = f"SET max_expression_depth TO 100000;\nSELECT {deep} AS v FROM range(10000000) t(i)\n"
+    edge_project(edge_root, "  c:\n    properties: {}\n", {
+        "deep.sql": sql,
+        "deep.yaml": capped_tool_yaml("deep_tool", "deep.sql"),
+        "deep_free.yaml": ("template-source: deep.sql\nconnection: [c]\n"
+                           "mcp-tool:\n  name: deep_free\n  description: uncapped, small\n"),
+        "deep_small.sql": sql.replace("range(10000000)", "range(3)"),
+        "deep_small.yaml": ("template-source: deep_small.sql\nconnection: [c]\n"
+                            "mcp-tool:\n  name: deep_small\n  description: uncapped\n"),
+    })
+    run = Run(flapi_binary(), edge_root)
+    try:
+        # Precondition: the template works uncapped.
+        assert [r["v"] for r in tool_rows(call_tool(run.base, "deep_small"))] == [0, 1500, 3000], run.output()[-2000:]
+        for _ in range(2):
+            result = call_tool(run.base, "deep_tool")
+            assert not result.get("isError"), run.output()[-2000:]
+            rows = tool_rows(result)
+            assert [r["v"] for r in rows] == [i * 1500 for i in range(CAP)]
+            assert_tool_truncated(result, True)
+    finally:
+        run.stop()
+
+
+def test_a_capped_template_with_a_multi_statement_pragma_before_it(edge_root):
+    """PRAGMA copy_database expands into two COPY statements before the final SELECT runs."""
+    sql = ("DETACH DATABASE IF EXISTS pdst;\n"
+           "ATTACH IF NOT EXISTS ':memory:' AS psrc;\n"
+           "CREATE OR REPLACE TABLE psrc.t AS SELECT i FROM range(100000) t(i);\n"
+           "ATTACH ':memory:' AS pdst;\n"
+           "PRAGMA copy_database(psrc, pdst);\n"
+           "SELECT i FROM pdst.t ORDER BY i\n")
+    edge_project(edge_root, "  c:\n    properties: {}\n", {
+        "prag.sql": sql,
+        "prag.yaml": capped_tool_yaml("prag_tool", "prag.sql"),
+    })
+    run = Run(flapi_binary(), edge_root)
+    try:
+        for _ in range(3):
+            result = call_tool(run.base, "prag_tool")
+            assert [r["i"] for r in tool_rows(result)] == list(range(CAP)), run.output()[-3000:]
+            assert_tool_truncated(result, True)
+    finally:
+        run.stop()
+
+
+def test_a_capped_tool_over_a_ducklake_cache_is_read_twice_and_refreshed(edge_root):
+    """Closing the stream aborts a read inside a DuckLake snapshot: the cache must stay readable
+    and refreshable afterwards."""
+    edge_project(edge_root, "  c:\n    properties: {}\n", {
+        "lake.yaml": ("url-path: /lake\nmethod: GET\ntemplate-source: lake.sql\nconnection: [c]\n"
+                      "cache:\n  enabled: true\n  table: lake_cache\n  schedule: 1h\n"
+                      "  template-file: lake_populate.sql\n"
+                      f"mcp-tool:\n  name: lake_tool\n  description: cached\n  response:\n    max-rows: {CAP}\n"),
+        "lake.sql": "SELECT * FROM {{{cache.catalog}}}.{{{cache.schema}}}.{{{cache.table}}} ORDER BY id\n",
+        "lake_populate.sql": ("CREATE OR REPLACE TABLE {{{cache.catalog}}}.{{{cache.schema}}}.{{{cache.table}}} AS "
+                              "SELECT i AS id, md5(i::VARCHAR) AS h FROM range(1000000) t(i)\n"),
+    }, extra=("ducklake:\n  enabled: true\n  alias: cache\n  metadata-path: ./cache.ducklake\n"
+              "  data-path: ./cache\n"))
+    run = Run(flapi_binary(), edge_root)
+
+    def refresh():
+        # The startup populate (or the previous refresh) may still be running: 409 until it is done.
+        deadline = time.time() + 60
+        while True:
+            r = requests.post(f"{run.base}/api/v1/_config/endpoints/-lake/cache/refresh",
+                              headers=AUTH, timeout=120)
+            if r.status_code != 409 or time.time() > deadline:
+                break
+            time.sleep(0.2)
+        assert r.status_code == 200, f"refresh: {r.status_code} {r.text}\n{run.output()[-3000:]}"
+
+    try:
+        refresh()
+        for round_ in range(2):
+            for _ in range(2):
+                result = call_tool(run.base, "lake_tool")
+                assert [r["id"] for r in tool_rows(result)] == list(range(CAP)), run.output()[-3000:]
+                assert_tool_truncated(result, True)
+            r = requests.get(f"{run.base}/lake?limit=5", timeout=60)
+            assert r.status_code == 200 and [x["id"] for x in r.json()["data"]] == list(range(5)), r.text
+            if round_ == 0:
+                refresh()
+    finally:
+        run.stop()
+
+
+def test_capped_tools_on_a_serialised_sqlite_connection(edge_root):
+    """A SQLite attachment serialises access to its connection (#116): a capped read holds that
+    lock while its stream is open and must release it when the stream is closed early."""
+    import concurrent.futures
+    import sqlite3
+    db_path = os.path.join(edge_root, "shop.db")
+    with sqlite3.connect(db_path) as db:
+        db.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
+        db.executemany("INSERT INTO items VALUES (?, ?)", ((i, f"item{i}") for i in range(200_000)))
+    edge_project(edge_root,
+                 "  shop:\n    init: |\n      INSTALL sqlite;\n      LOAD sqlite;\n"
+                 f"      ATTACH IF NOT EXISTS '{db_path}' AS shop (TYPE sqlite);\n", {
+                     "items.sql": "SELECT id, name FROM shop.items ORDER BY id\n",
+                     "items.yaml": ("url-path: /items\nmethod: GET\n"
+                                    + capped_tool_yaml("items_tool", "items.sql", connection="shop")),
+                 })
+    run = Run(flapi_binary(), edge_root)
+    try:
+        def one():
+            result = call_tool(run.base, "items_tool")
+            assert [r["id"] for r in tool_rows(result)] == list(range(CAP))
+            assert_tool_truncated(result, True)
+        for _ in range(3):
+            one()
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            for f in [pool.submit(one) for _ in range(8)]:
+                f.result(timeout=60)
+        r = requests.get(f"{run.base}/items?limit=3", timeout=30)
+        assert r.status_code == 200 and [x["id"] for x in r.json()["data"]] == [0, 1, 2], r.text
+    finally:
+        run.stop()
+
+
+def test_tasks_cancel_while_a_capped_task_is_reading_then_the_next_call_works(edge_root):
+    """The task's query is interrupted (#111) while its stream is being fetched - one row came
+    early, the rest are a scan away - and the connection serves the next call."""
+    from test_mcp_tasks import META_TASKS, _headers, _wait_status
+    edge_project(edge_root, "  c:\n    properties: {}\n", {
+        # Row 7 arrives at once; the next match is never found, so the fetch scans on.
+        "slow.sql": "SELECT i FROM range(100000000000) t(i) WHERE i = 7 OR i = 99999999999\n",
+        "slow.yaml": capped_tool_yaml("slow_capped", "slow.sql").replace(
+            "mcp-tool:\n", "mcp-tool:\n  async: true\n"),
+        "fast.sql": N_SQL,
+        "fast.yaml": capped_tool_yaml("fast_capped", "fast.sql", extra=(
+            "request:\n  - field-name: n\n    field-in: query\n    required: true\n"
+            "    validators:\n      - type: int\n        min: 0\n        max: 100000000\n")),
+    }, extra="duckdb:\n  threads: 2\n")
+    run = Run(flapi_binary(), edge_root)
+    try:
+        r = requests.post(f"{run.base}/mcp/jsonrpc", headers=_headers("tools/call", "slow_capped"),
+                          json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                "params": {"name": "slow_capped", "arguments": {}, "_meta": META_TASKS}},
+                          timeout=30)
+        result = r.json()["result"]
+        assert result["resultType"] == "task", result
+        task_id = result["task"]["taskId"]
+        time.sleep(1.0)
+        c = requests.post(f"{run.base}/mcp/jsonrpc", headers=_headers("tasks/cancel"),
+                          json={"jsonrpc": "2.0", "id": 3, "method": "tasks/cancel",
+                                "params": {"taskId": task_id, "_meta": META_TASKS}}, timeout=10)
+        assert "error" not in c.json(), c.text
+        assert _wait_status(run.base, task_id, "cancelled", tries=40) is not None, run.output()[-3000:]
+        for n in (CAP + 1, 5):
+            result = call_tool(run.base, "fast_capped", {"n": n})
+            assert len(tool_rows(result)) == min(n, CAP)
+            assert_tool_truncated(result, n > CAP)
+    finally:
+        run.stop()
