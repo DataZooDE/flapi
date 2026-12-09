@@ -604,9 +604,11 @@ Tools without `allowed-roles` are denied — this is the secure-by-default stanc
 **Response shaping:** the tool's `mcp-tool.response` block (see [CONFIG_REFERENCE § 2.6](./CONFIG_REFERENCE.md#26-mcp-configuration)) applies redaction, row-count caps, or summary-only sampling to the result before it enters the content block.
 
 **`max-rows` stops the query.** The cap is applied while the result is read, not to a finished
-result: flAPI fetches `max-rows` + 1 rows from a streaming result (the extra row says whether rows
-were cut) and closes it, which stops DuckDB. A tool over a 10M-row source answers in milliseconds
-with bounded memory. A capped tool's result says whether it was cut:
+result: flAPI takes `max-rows` + 1 rows from a streaming result (the extra row says whether rows
+were cut) and closes it, which stops DuckDB. DuckDB works in chunks of about 2048 rows per thread,
+so it stops within about one chunk of the cap, not at the exact row: an error in a row just past the
+cap (a failing cast, `error()`) can still fail the call. A tool over a 10M-row source answers in
+milliseconds with bounded memory. A capped tool's result says whether it was cut:
 
 ```json
 {
@@ -756,8 +758,8 @@ unvalidated - a `{{{ params.id }}}` was open to injection on this surface only. 
 
 **The result is shaped.** `mcp-resource.response` takes `max-rows` and `redact-columns` like
 `mcp-tool.response`; without it the same file's `mcp-tool.response` applies, and `max-rows` defaults
-to **1000**. The cap applies while the result is read: flAPI reads `max-rows` + 1 rows and stops the
-query. A capped read says so on the content item: `"_meta": {"truncated": true, "max_rows": 1000}`.
+to **1000**. The cap applies while the result is read: the query stops within about one chunk
+(~2048 rows) of the cap. A capped read says so on the content item: `"_meta": {"truncated": true, "max_rows": 1000}`.
 There is no `row_count` total any more: counting the rows would be the full read the cap avoids. An
 empty result is `"text": "[]"` (it was a `-32603` internal error).
 

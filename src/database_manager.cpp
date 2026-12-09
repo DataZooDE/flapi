@@ -2410,8 +2410,16 @@ static QueryResult RunPaginated(QueryExecutor& executor, const std::string& sql,
             deliver = std::min<idx_t>(deliver, static_cast<idx_t>(std::max<int64_t>(window.limit, 0)));
         }
         bool more = false;
-        const idx_t got = take(deliver, &more);
-        executor.closeStream(got + (more ? 1 : 0));
+        idx_t got = 0;
+        try {
+            got = take(deliver, &more);
+        } catch (...) {
+            // A streaming result reports a runtime error (or an interrupt) only through a
+            // failed fetch: close the stream as failed so its DB span says so, then rethrow.
+            executor.closeStream(0, /*failed=*/true, /*finished=*/false);
+            throw;
+        }
+        executor.closeStream(got + (more ? 1 : 0), /*failed=*/false, /*finished=*/!more);
         if (more && (!window.paged || static_cast<int64_t>(*row_cap) < window.limit)) {
             result.truncated = true;
             if (window.paged) {

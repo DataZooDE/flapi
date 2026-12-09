@@ -34,7 +34,7 @@ REST endpoint too. One SQL template serves both.
 - **An MCP call has no default row limit.** REST pages at 100 rows. A `tools/call` with no
   `limit` argument returns every row the SQL produces (1500 rows in the customers
   fixture). Declare a `limit` request field with an `int` validator and a `default`, and/or
-  set `mcp-tool.response.max-rows`. `max-rows` stops the query after max-rows + 1 rows and
+  set `mcp-tool.response.max-rows`. `max-rows` stops the query within about one chunk (~2048 rows) of the cap and
   says so: `structuredContent.truncated` (and `_meta.truncated` when rows were cut).
 - **Do not write `LIMIT` in the template.** flAPI wraps the query in `LIMIT/OFFSET`, both for
   REST pagination and for an MCP `limit` argument. See `flapi-rest`.
@@ -139,7 +139,7 @@ become `string` with `format`. A string validator's `regex` becomes `pattern`, a
 | `description` | required | What the agent reads. Scanned (below) |
 | `result-mime-type` | `application/json` | MIME type of the result |
 | `allowed-roles` | unset | Roles that may call it. **Required on every tool once `mcp.auth.enabled: true`**: a tool without it is denied. `[]` denies everyone. Ignored while MCP auth is off |
-| `response.max-rows` | unset | Cap rows returned to the agent. The query stops after max-rows + 1 rows; the result carries `structuredContent.truncated` |
+| `response.max-rows` | unset | Cap rows returned to the agent. The query stops within about one chunk (~2048 rows) of the cap; the result carries `structuredContent.truncated` |
 | `response.redact-columns` | `[]` | Replace these columns' values with `"<redacted>"` (the key stays) |
 | `response.sample` | `false` | Return only `{sampled, row_count, columns}`, never rows |
 | `rate-limit` | off | `{enabled, max, interval}`: per tool, per principal (anonymous callers share one bucket) |

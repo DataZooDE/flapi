@@ -1,5 +1,6 @@
 #include "query_executor.hpp"
 #include "external_access_policy.hpp"
+#include <exception>
 #include <set>
 #include "sql_utils.hpp"
 #include "database_health.hpp"
@@ -504,7 +505,7 @@ duckdb_value ProfilingMetric(duckdb_profiling_info root, const std::string& dott
 }
 }  // namespace
 
-void QueryExecutor::attachProfilingMetrics(SpanScope& span) const {
+void QueryExecutor::attachProfilingMetrics(SpanScope& span, bool operator_metrics) const {
     if (!profiling_enabled_ || !span) {
         return;
     }
@@ -515,7 +516,7 @@ void QueryExecutor::attachProfilingMetrics(SpanScope& span) const {
     const bool detailed = flapi::Tracing().dbProfiling() == flapi::DbProfiling::Detailed;
 
     for (const auto& m : kProfMetrics) {
-        if (m.detailed_only && !detailed) {
+        if (m.detailed_only && (!detailed || !operator_metrics)) {
             continue;
         }
         DuckDBValue value(ProfilingMetric(info, m.duckdb_key));
@@ -650,26 +651,46 @@ void QueryExecutor::executePrepared(duckdb_prepared_statement stmt,
     }
 }
 
-void QueryExecutor::closeStream(idx_t rows_read) {
+void QueryExecutor::closeStream(idx_t rows_read, bool failed, bool finished) {
     if (!streaming_) {
         return;
     }
     // Destroying an unfinished streaming result aborts the statement; for a read that only
-    // means DuckDB stops producing rows and frees what the pipelines hold.
+    // means DuckDB stops producing rows and frees what the pipelines hold. It also ends the
+    // query's profile (CleanupInternal -> EndQueryProfiling), so the metrics read below are
+    // this statement's.
     duckdb_destroy_result(&result);
     has_result = false;
     streaming_ = false;
+    if (stream_stmt_ != nullptr) {
+        duckdb_destroy_prepare(&stream_stmt_);
+        stream_stmt_ = nullptr;
+    }
     unregisterActiveExecutor(stream_thread_);
     SpanScope span = std::move(stream_span_);
     if (span) {
         span.setAttr(semconv::db::kReturnedRows, static_cast<std::int64_t>(rows_read));
-        attachProfilingMetrics(span);
+        if (failed) {
+            span.setError("query_failed");
+        }
+        attachProfilingMetrics(span, finished && !failed);
     }
+}
+
+void QueryExecutor::keepForStreamOrDestroy(duckdb_prepared_statement& stmt) {
+    if (streaming_ && stream_stmt_ == nullptr) {
+        stream_stmt_ = stmt;
+    } else {
+        duckdb_destroy_prepare(&stmt);
+    }
+    stmt = nullptr;
 }
 
 void QueryExecutor::releaseResult() {
     if (streaming_) {
-        closeStream(0);
+        // Still open here means nobody closed it: an exception is unwinding through the read
+        // (the executor's destructor), or the next statement replaces an abandoned stream.
+        closeStream(0, std::uncaught_exceptions() > 0, false);
         return;
     }
     if (has_result) {
@@ -707,7 +728,7 @@ void QueryExecutor::streamLastOf(const std::string& query, const std::string& co
                 duckdb_destroy_prepare(&stmt);
                 throw;
             }
-            duckdb_destroy_prepare(&stmt);
+            keepForStreamOrDestroy(stmt);
         }
     } catch (...) {
         duckdb_destroy_extracted(&extracted);
@@ -835,7 +856,7 @@ void QueryExecutor::executeWithBindings(const std::string& sql,
         duckdb_destroy_prepare(&stmt);
         throw;
     }
-    duckdb_destroy_prepare(&stmt);
+    keepForStreamOrDestroy(stmt);
 }
 
 crow::json::wvalue QueryExecutor::toJson(idx_t max_rows, bool* more) const {

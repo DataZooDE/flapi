@@ -340,8 +340,8 @@ context and, on a warehouse, money.
   this unless the description says so, which is why `find_customers` ends with "pass
   limit and offset". Do not write `LIMIT {{ params.limit }}` in a template: that limit
   applies before flAPI's offset.
-- **Always set `max-rows`, and say so in the description.** The query stops once
-  `max-rows` + 1 rows are read, so the cap bounds the work, not just the answer. The result
+- **Always set `max-rows`, and say so in the description.** The query stops within about
+  one chunk (~2048 rows) of the cap, so the cap bounds the work, not just the answer. The result
   says when rows were cut: `structuredContent.truncated: true` and `_meta.truncated` on the
   text block (resources carry the same `_meta`).
 - **Prefer cached tools over live warehouse queries.** A tool on a
@@ -384,7 +384,7 @@ mcp '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"customer_co
 ```
 
 `redact-columns` keeps the column, so the agent can see that it exists. `max-rows` stops the
-query after 21 rows (the 21st only says `truncated: true`), but a query that must see every
+query within about one chunk of the cap (flAPI reads a 21st row only to say `truncated: true`), but a query that must see every
 row before its first one - `ORDER BY`, an aggregate - still does that work, so put a filter in
 front of a big sorted query.
 

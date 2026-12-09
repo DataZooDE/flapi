@@ -830,12 +830,22 @@ a top-N. Under a cap, a query that must see every row first (`ORDER BY`, aggrega
 
 **Why the extra row:** without it, a result of exactly max-rows rows cannot be told from a cut one.
 
+**Precision:** DuckDB evaluates whole chunks (~2048 rows per thread) and fills a small streaming buffer ahead of the
+reader, so it stops within about one chunk of the cap. An error in a row just past the cap (a failing cast,
+`error()`) can therefore still fail the call; one far past it is never reached.
+
 **Why no total:** counting the rows is the full read the cap avoids. A cut result has `total_count` -1, and a capped
 `resources/read` reports `_meta: {truncated, max_rows}` without the `row_count` it used to have.
 
-**Observability:** the DB span of a streaming query stays open until the stream closes, so its latency, returned rows
-(the rows read, probe included) and profiling metrics describe the read that happened. The executor stays registered
-for `interruptActiveExecutor` (#111) while the stream is open: the work happens in the fetches.
+**Observability:** the DB span of a streaming query stays open until the stream closes, so its latency and returned
+rows (the rows read, probe included) describe the read that happened. A fetch that fails mid-read (a runtime error,
+an interrupt) closes the stream as `query_failed`. Destroying an unfinished stream ends the query's profile
+(`CleanupInternal` -> `EndQueryProfiling`), so the query-level metrics are its own (an aborted parquet stream reports
+its own bytes read). DuckDB does not merge the operator metrics of cancelled pipelines, though (`cpu_time` reads 0),
+so a stream closed before its end leaves `cpu_time_ms` and `rows_scanned` absent rather than reporting a zero. The
+executor stays registered for `interruptActiveExecutor` (#111) while the stream is open: the work happens in the
+fetches. When the executor prepared the streaming statement itself (no pooled statement cache), it keeps the
+statement alive until the stream is closed.
 
 **Code:** `src/query_executor.cpp` (`executePrepared(..., streaming)`, `streamLastOf`, `closeStream`, `DriveChunks`),
 `src/database_manager.cpp` (`RunPaginated`'s `row_cap`), `src/mcp_tool_handler.cpp`, `src/mcp_route_handlers.cpp`;

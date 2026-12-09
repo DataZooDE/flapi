@@ -2245,8 +2245,11 @@ crow::json::wvalue MCPRouteHandlers::readResourceContent(
             std::string result_text = row_count > 0 ? query_result.dumpData() : std::string("[]");
 
             const bool truncated = query_result.truncated;
-            if (!shape.isNoOp() && row_count > 0) {
-                result_text = MCPResponseShaper().shape(result_text, shape);
+            // The executor applied the cap; only redaction is left for the shaper.
+            ResponseShape post_shape = shape;
+            post_shape.max_rows.reset();
+            if (!post_shape.isNoOp() && row_count > 0) {
+                result_text = MCPResponseShaper().shape(result_text, post_shape);
             }
 
             // Convert the result to MCP resource content format

@@ -214,7 +214,11 @@ public:
     // Destroys an open streaming result - DuckDB stops the statement (a read just stops) - and
     // ends its span with `rows_read` as db.response.returned_rows and the profiling metrics.
     // The connection is free for the next statement afterwards. No-op without a stream.
-    void closeStream(idx_t rows_read);
+    //   `failed`: a fetch failed (runtime error, interrupt); the span ends as query_failed.
+    //   `finished`: the stream was read to its end. DuckDB finalises the query-level profile of
+    //   a stream closed early (latency, bytes read are this query's), but does not merge the
+    //   operator metrics of its cancelled pipelines, so those are left absent, not zero.
+    void closeStream(idx_t rows_read, bool failed = false, bool finished = true);
 
     // Not valid on a streaming result (DuckDB does not know the count until the end).
     idx_t rowCount() const { return has_result ? duckdb_row_count(&result) : 0; }
@@ -245,7 +249,9 @@ public:
     // executor, and only when a recording span will actually carry the result.
     bool profiling_enabled_ = false;
     void enableProfilingIfRequested(const SpanScope& span);
-    void attachProfilingMetrics(SpanScope& span) const;
+    // `operator_metrics`: also the detailed-tier, operator-derived metrics (cpu time, rows
+    // scanned); false for a stream closed before its end (see closeStream).
+    void attachProfilingMetrics(SpanScope& span, bool operator_metrics = true) const;
     mutable duckdb_result result;
     bool has_result;
 
@@ -256,6 +262,11 @@ private:
     bool streaming_ = false;
     SpanScope stream_span_;
     std::thread::id stream_thread_;
+    // The prepared statement of an open stream when the executor prepared it itself (no pooled
+    // statement cache): kept alive until closeStream() rather than freed under the open result.
+    duckdb_prepared_statement stream_stmt_ = nullptr;
+    // Hands `stmt` to the open stream, or destroys it when no stream is open.
+    void keepForStreamOrDestroy(duckdb_prepared_statement& stmt);
     void releaseResult();
     void streamLastOf(const std::string& query, const std::string& context);
     duckdb_prepared_statement cachedPrepare(const std::string& sql);

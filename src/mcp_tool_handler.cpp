@@ -381,7 +381,10 @@ MCPToolExecutionResult MCPToolHandler::executeToolImpl(const MCPToolCallRequest&
         if (endpoint_config->mcp_tool) {
             const auto& shape_yaml = endpoint_config->mcp_tool->response;
             ResponseShape shape_config;
-            shape_config.max_rows = shape_yaml.max_rows;
+            // B3: the executor already capped the rows (executeQueryWithEndpoint); the shaper
+            // applying max-rows again would be a second place that decides the cut. Under
+            // sample: true the read is uncapped and sampling ignores max-rows anyway.
+            shape_config.max_rows = std::nullopt;
             shape_config.redact_columns = shape_yaml.redact_columns;
             shape_config.sample = shape_yaml.sample;
             if (!shape_config.isNoOp()) {
@@ -389,6 +392,7 @@ MCPToolExecutionResult MCPToolHandler::executeToolImpl(const MCPToolCallRequest&
                 formatted_result = shaper.shape(formatted_result, shape_config);
                 shaped = true;
             }
+            shaped = shaped || shape_yaml.max_rows.has_value();
         }
 
         // Create metadata
