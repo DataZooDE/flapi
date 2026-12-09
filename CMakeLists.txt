@@ -418,6 +418,7 @@ add_library(flapi-lib STATIC
     src/oidc_discovery_client.cpp
     src/oidc_jwks_manager.cpp
     src/oidc_auth_handler.cpp
+    src/oidc_handler_registry.cpp
     src/oidc_provider_presets.cpp
     src/http_client.cpp
     src/config_token_utils.cpp
