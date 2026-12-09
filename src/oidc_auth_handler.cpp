@@ -6,15 +6,17 @@
 
 namespace flapi {
 
-OIDCAuthHandler::OIDCAuthHandler(const Config& config)
-    : config_(config) {
-    discovery_client_ = std::make_unique<OIDCDiscoveryClient>();
-    jwks_manager_ = std::make_unique<OIDCJWKSManager>();
-
-    if (config_.jwks_cache_hours > 0) {
-        jwks_manager_->setCacheTTL(config_.jwks_cache_hours);
+OIDCIssuerCache::OIDCIssuerCache(int jwks_cache_hours) {
+    if (jwks_cache_hours > 0) {
+        jwks.setCacheTTL(jwks_cache_hours);
     }
+}
 
+OIDCAuthHandler::OIDCAuthHandler(const Config& config,
+                                 std::shared_ptr<OIDCIssuerCache> issuer_cache)
+    : config_(config),
+      issuer_(issuer_cache ? std::move(issuer_cache)
+                           : std::make_shared<OIDCIssuerCache>(config.jwks_cache_hours)) {
     CROW_LOG_INFO << "Initialized OIDCAuthHandler for issuer: " << config_.issuer_url;
 }
 
@@ -84,7 +86,7 @@ std::optional<OIDCTokenClaims> OIDCAuthHandler::validateToken(const std::string&
 
     // The key whose kid matches AND which fits the alg. getKey refetches the
     // JWKS once when no cached key fits (key rotation).
-    const auto lookup = jwks_manager_->getKey(kid, *accepted_alg, *jwks_uri);
+    const auto lookup = issuer_->jwks.getKey(kid, *accepted_alg, *jwks_uri);
     if (!lookup.key) {
         logError(lookup.problem);
         return std::nullopt;
@@ -220,7 +222,7 @@ std::optional<OIDCTokenClaims> OIDCAuthHandler::validateToken(const std::string&
 }
 
 std::optional<OIDCProviderMetadata> OIDCAuthHandler::getProviderMetadata() {
-    return discovery_client_->getProviderMetadata(config_.issuer_url);
+    return issuer_->discovery.getProviderMetadata(config_.issuer_url);
 }
 
 bool OIDCAuthHandler::isTokenExpired(const OIDCTokenClaims& claims) const {
@@ -251,19 +253,21 @@ bool OIDCAuthHandler::validateAudience(const OIDCTokenClaims& claims) const {
 std::optional<std::string> OIDCAuthHandler::cachedJwksUri() {
     // Requests run on several threads; the first ones race to fill this (#289).
     // The discovery fetch runs under the lock, so it happens once.
-    std::lock_guard<std::mutex> lock(metadata_mutex_);
-    if (!cached_metadata_) {
-        cached_metadata_ = getProviderMetadata();
-        if (!cached_metadata_) {
+    // The cache is the issuer's, so handlers for other settings of the same
+    // issuer wait here too instead of discovering again.
+    std::lock_guard<std::mutex> lock(issuer_->metadata_mutex);
+    if (!issuer_->metadata) {
+        issuer_->metadata = getProviderMetadata();
+        if (!issuer_->metadata) {
             return std::nullopt;
         }
     }
-    return cached_metadata_->jwks_uri;
+    return issuer_->metadata->jwks_uri;
 }
 
 bool OIDCAuthHandler::refreshJWKS() {
     const auto jwks_uri = cachedJwksUri();
-    return jwks_uri && jwks_manager_->refreshJWKS(*jwks_uri);
+    return jwks_uri && issuer_->jwks.refreshJWKS(*jwks_uri);
 }
 
 std::string OIDCAuthHandler::extractTokenFromHeader(const std::string& auth_header) {
