@@ -37,7 +37,8 @@ public:
                       std::shared_ptr<DatabaseManager> db_manager,
                       bool config_service_enabled = false,
                       const std::string& config_service_token = "",
-                      std::function<void(FlapiApp&)> host_routes = {});
+                      std::function<void(FlapiApp&)> host_routes = {},
+                      McpCallAuthorizer mcp_call_authorizer = {});
     ~APIServer();
 
     crow::response getConfig();

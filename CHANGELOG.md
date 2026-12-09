@@ -29,6 +29,11 @@ All notable changes to flAPI are documented here. Versions follow `vYY.MM.DD` (t
 - **`flapi::Embedder`** runs flAPI inside a C++ host program on the host's own DuckDB instance,
   with the host's routes registered next to flAPI's (`src/include/embedder.hpp`,
   `examples/embed_host`).
+- **`Embedder::Options::authorize_mcp_call`** lets the host decide every MCP `tools/call`,
+  `resources/read` and `prompts/get` before flAPI resolves or runs it (after flAPI's MCP
+  authentication); a refusal is the host's JSON-RPC error (code, message, `data`), an exception in
+  the host's function refuses with -32603. **`Embedder::Options::mcp_only`** refuses a
+  configuration with a REST endpoint, so no query is reachable past that decision.
 
 ### Changes
 

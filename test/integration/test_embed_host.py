@@ -600,7 +600,7 @@ def test_mcp_only_refuses_a_configuration_with_a_rest_endpoint(workdir):
     log = host.log()
     assert "REST endpoint /orders" in log, log
     assert "orders.yaml" in log, log
-    assert "mcp-only" in log, log
+    assert "serves MCP only" in log, log
 
 
 @pytest.mark.asyncio

@@ -1299,8 +1299,71 @@ crow::json::wvalue MCPRouteHandlers::endpointToMCPResourceDefinition(const Endpo
     return resource_def;
 }
 
+std::optional<MCPResponse> MCPRouteHandlers::askHostAboutCall(const MCPRequest& request,
+                                                               const crow::request& http_req) const {
+    if (!call_authorizer_) {
+        return std::nullopt;
+    }
+    const char* name_key = nullptr;
+    if (request.method == "tools/call" || request.method == "prompts/get") {
+        name_key = "name";
+    } else if (request.method == "resources/read") {
+        name_key = "uri";
+    } else {
+        return std::nullopt;
+    }
+    // The name as the client sent it; anything but a string is "" (the host
+    // still decides: a malformed call is refused or left to flAPI's checks).
+    std::string name;
+    auto params = crow::json::load(request.params.dump());
+    if (params && params.t() == crow::json::type::Object && params.has(name_key)
+        && params[name_key].t() == crow::json::type::String) {
+        name = params[name_key].s();
+    }
+
+    std::optional<McpCallRefusal> refusal;
+    bool failed = false;
+    try {
+        refusal = call_authorizer_(McpCall{request.method, name, http_req});
+    } catch (const std::exception& e) {
+        CROW_LOG_ERROR << "the host's MCP call authorizer failed on " << request.method << ": " << e.what();
+        failed = true;
+    } catch (...) {
+        CROW_LOG_ERROR << "the host's MCP call authorizer failed on " << request.method;
+        failed = true;
+    }
+    if (failed) {
+        // Fail closed, and keep the exception's text out of the response.
+        refusal = McpCallRefusal{-32603, "Internal error: the host could not authorize " + request.method + " " + name, ""};
+    }
+    if (!refusal) {
+        return std::nullopt;
+    }
+
+    crow::json::wvalue error;
+    error["code"] = refusal->code;
+    error["message"] = refusal->message;
+    if (!refusal->data_json.empty()) {
+        auto data = crow::json::load(refusal->data_json);
+        if (data) {
+            error["data"] = crow::json::wvalue(data);
+        } else {
+            CROW_LOG_WARNING << "the host's MCP call refusal carried data that is not JSON; sent without it";
+        }
+    }
+    MCPResponse response = initResponse(request);
+    response.error = error.dump();
+    return response;
+}
+
 // JSON-RPC message handling methods
 MCPResponse MCPRouteHandlers::handleMessage(const MCPRequest& request, const crow::request& http_req) const {
+    // The embedding host decides first whether a call that runs something may go
+    // ahead (flapi::Embedder::Options::authorize_mcp_call).
+    if (auto refused = askHostAboutCall(request, http_req)) {
+        return *refused;
+    }
+
     MCPResponse response;
     response.id = request.id;
 

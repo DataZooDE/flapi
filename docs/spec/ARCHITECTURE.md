@@ -286,6 +286,7 @@ flAPI can be extended through:
 4. **Cache Strategies** - Custom refresh logic via templates
 5. **Embedding** - A C++ program runs flAPI on its own DuckDB instance with
    `flapi::Embedder` (`src/include/embedder.hpp`); `examples/embed_host` is a working host
+   (the host may also decide every MCP call that runs something: `Options::authorize_mcp_call`)
 
 ## Related Documentation
 

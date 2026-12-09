@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "flapi_app.hpp"
+#include "mcp_call_authorizer.hpp"
 
 namespace duckdb {
 class DuckDB;
@@ -73,6 +74,19 @@ public:
         /// that needs protecting must check credentials itself. A callback that
         /// throws fails the construction (which then rolls back).
         std::function<void(FlapiApp&)> register_routes;
+        /// Asked before every MCP tools/call, resources/read and prompts/get,
+        /// on every MCP path (`mcp.path` and /mcp/jsonrpc): after flAPI's MCP
+        /// authentication (when `mcp.auth` is on), before flAPI resolves the
+        /// target or applies its per-tool role checks. A refusal ends the call
+        /// with the host's JSON-RPC error (see McpCallAuthorizer). Listing
+        /// (tools/list, ...) is not a call and is not put to it. REST endpoints
+        /// are not covered: a host that must decide every query should configure
+        /// MCP-only endpoints (no `url-path`). Empty: flAPI decides alone.
+        McpCallAuthorizer authorize_mcp_call;
+        /// Refuse a configuration with a REST endpoint (`url-path`): every query
+        /// is then reached over MCP only, where authorize_mcp_call is asked. The
+        /// construction throws naming the first one and its file.
+        bool mcp_only = false;
     };
 
     /// Loads the configuration and prepares flAPI on `db`: connection inits,

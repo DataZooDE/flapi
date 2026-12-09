@@ -36,7 +36,8 @@ APIServer::APIServer(std::shared_ptr<ConfigManager> cm,
                      std::shared_ptr<DatabaseManager> db_manager, 
                      bool config_service_enabled,
                      const std::string& config_service_token,
-                     std::function<void(FlapiApp&)> host_routes)
+                     std::function<void(FlapiApp&)> host_routes,
+                     McpCallAuthorizer mcp_call_authorizer)
     : configManager(cm), dbManager(db_manager), openAPIDocGenerator(std::make_shared<OpenAPIDocGenerator>(cm, db_manager)), requestHandler(dbManager, cm), startedAt(std::chrono::steady_clock::now())
 {
     // Initialize MCP session manager
@@ -94,6 +95,13 @@ APIServer::APIServer(std::shared_ptr<ConfigManager> cm,
     } catch (const std::exception& e) {
         CROW_LOG_ERROR << "Failed to initialize MCP Route Handlers: " << e.what();
         mcpRouteHandlers = nullptr;
+    }
+
+    if (mcpRouteHandlers) {
+        mcpRouteHandlers->setCallAuthorizer(std::move(mcp_call_authorizer));
+    } else if (mcp_call_authorizer) {
+        // The host asked to decide every MCP call; without the handlers there are none to decide.
+        throw std::runtime_error("the MCP route handlers did not initialize, so the host's MCP call authorizer cannot be installed");
     }
 
     CROW_LOG_INFO << "APIServer MCP Route Handlers status: " << (mcpRouteHandlers ? "initialized" : "failed to initialize");

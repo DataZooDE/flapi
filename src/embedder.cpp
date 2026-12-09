@@ -57,6 +57,16 @@ void Embedder::Impl::build(duckdb::DuckDB& db, const Options& options) {
     } catch (const std::exception& e) {
         throw std::runtime_error("Error while loading configuration, Details: " + std::string(e.what()));
     }
+    if (options.mcp_only) {
+        for (const auto& endpoint : *config->getEndpoints()) {
+            if (endpoint.isRESTEndpoint()) {
+                throw std::runtime_error("Error while loading configuration, Details: REST endpoint " + endpoint.urlPath +
+                                         " in " + endpoint.config_file_path +
+                                         ": this host serves MCP only (Embedder::Options::mcp_only); remove its "
+                                         "url-path and method");
+            }
+        }
+    }
     if (options.port > 0) {
         config->setHttpPort(options.port);
     }
@@ -82,7 +92,8 @@ void Embedder::Impl::build(duckdb::DuckDB& db, const Options& options) {
             throw std::runtime_error("duckdb-hardening: " + RedactUrlsInText(e.what()));
         }
         try {
-            server = std::make_shared<APIServer>(config, database, false, "", options.register_routes);
+            server = std::make_shared<APIServer>(config, database, false, "", options.register_routes,
+                                                  options.authorize_mcp_call);
         } catch (const std::exception& e) {
             throw std::runtime_error("Error while setting up the server, Details: " + std::string(e.what()));
         }

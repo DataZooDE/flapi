@@ -15,6 +15,7 @@
 #include "database_manager.hpp"
 #include "mcp_tool_handler.hpp"
 #include "mcp_types.hpp"
+#include "mcp_call_authorizer.hpp"
 #include "mcp_constants.hpp"
 #include "mcp_session_manager.hpp"
 #include "mcp_client_capabilities.hpp"
@@ -71,6 +72,13 @@ public:
      */
     MCPServerCapabilities getServerCapabilities() const { return capabilities_; }
 
+    /**
+     * The embedding host's authorizer (flapi::Embedder::Options::authorize_mcp_call),
+     * asked before every tools/call, resources/read and prompts/get. Set once,
+     * before the server starts serving.
+     */
+    void setCallAuthorizer(McpCallAuthorizer authorizer) { call_authorizer_ = std::move(authorizer); }
+
 private:
     // HTTP route handlers
     crow::response handleInitialize(const crow::request& req);
@@ -79,6 +87,9 @@ private:
     crow::response handleResourcesList(const crow::request& req);
     crow::response handleResourcesRead(const crow::request& req);
     crow::response handleHealth(const crow::request& req);
+
+    // The host's answer for a call that runs something, or nullopt to go on.
+    std::optional<MCPResponse> askHostAboutCall(const MCPRequest& request, const crow::request& http_req) const;
 
     // JSON-RPC message handling
     MCPResponse handleMessage(const MCPRequest& request, const crow::request& http_req) const;
@@ -250,6 +261,7 @@ private:
     std::unique_ptr<MCPToolHandler> tool_handler_;
     std::unique_ptr<MCPAuthHandler> auth_handler_;
     std::unique_ptr<ConfigToolAdapter> config_tool_adapter_;
+    McpCallAuthorizer call_authorizer_;
     std::unique_ptr<MCPTaskManager> task_manager_;
     int port_ = 8080;
 

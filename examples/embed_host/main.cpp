@@ -18,6 +18,11 @@
 //                            new Embedder once the first is gone
 //   --destroy-while-serving  on SIGTERM, destroy the Embedder while serve()
 //                            still runs instead of calling stop()
+//   --refuse-mcp-calls       Options::authorize_mcp_call refuses every call
+//   --allow-mcp-calls        Options::authorize_mcp_call allows every call
+//   --throwing-mcp-authorizer  Options::authorize_mcp_call throws
+//   --mcp-only               Options::mcp_only
+// Each authorizer prints "embed_host: asked about <method> <name>".
 
 #include <atomic>
 #include <chrono>
@@ -25,6 +30,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -54,7 +60,7 @@ void onSignal(int) {
 int usage() {
     std::cerr << "usage: embed_host --config <flapi.yaml> --port <port> [--try-config <yaml>] "
                  "[--try-throwing-routes] [--extension-key <key>]... [--harden-host-database] [--lifecycle-checks] "
-                 "[--destroy-while-serving]\n";
+                 "[--destroy-while-serving] [--refuse-mcp-calls|--allow-mcp-calls|--throwing-mcp-authorizer] [--mcp-only]\n";
     return 2;
 }
 
@@ -77,6 +83,7 @@ int main(int argc, char* argv[]) {
     bool try_throwing_routes = false;
     bool lifecycle_checks = false;
     bool destroy_while_serving = false;
+    std::string mcp_authorizer;
     for (int i = 1; i < argc; ++i) {
         const std::string flag = argv[i];
         const bool has_value = i + 1 < argc;
@@ -96,6 +103,10 @@ int main(int argc, char* argv[]) {
             lifecycle_checks = true;
         } else if (flag == "--destroy-while-serving") {
             destroy_while_serving = true;
+        } else if (flag == "--refuse-mcp-calls" || flag == "--allow-mcp-calls" || flag == "--throwing-mcp-authorizer") {
+            mcp_authorizer = flag;
+        } else if (flag == "--mcp-only") {
+            options.mcp_only = true;
         } else {
             return usage();
         }
@@ -122,6 +133,24 @@ int main(int argc, char* argv[]) {
     options.register_routes = [](flapi::FlapiApp& app) {
         CROW_ROUTE(app, "/host/ping")([] { return crow::response(200, "text/plain", "pong"); });
     };
+
+    if (!mcp_authorizer.empty()) {
+        options.authorize_mcp_call =
+            [mcp_authorizer](const flapi::McpCall& call) -> std::optional<flapi::McpCallRefusal> {
+            std::cerr << "embed_host: asked about " << call.method << " " << call.name << std::endl;
+            if (mcp_authorizer == "--throwing-mcp-authorizer") {
+                throw std::runtime_error("the host's authorizer failed on purpose");
+            }
+            if (mcp_authorizer == "--allow-mcp-calls") {
+                return std::nullopt;
+            }
+            flapi::McpCallRefusal refusal;
+            refusal.message = "HOST-001 refused: " + call.method + " " + call.name;
+            // The method and name are ASCII in the tests; a real host escapes them.
+            refusal.data_json = R"({"code":"refused","method":")" + call.method + R"(","name":")" + call.name + R"("})";
+            return refusal;
+        };
+    }
 
     if (!try_config.empty() || try_throwing_routes) {
         auto first = options;
