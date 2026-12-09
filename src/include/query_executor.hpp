@@ -10,6 +10,7 @@
 #include <thread>
 #include <vector>
 
+#include "duckdb_http_log_sink.hpp"
 #include "prepared_template_rewriter.hpp"
 #include "trace_scope.hpp"
 
@@ -261,6 +262,9 @@ private:
     // interruptActiveExecutor (#111), until closeStream().
     bool streaming_ = false;
     SpanScope stream_span_;
+    // The scan of an open stream runs in the fetches after execute() returned, partly on DuckDB
+    // worker threads: their HTTP requests are attributed (#252) until closeStream().
+    std::optional<HttpRequestAttributionGuard> stream_attribution_;
     std::thread::id stream_thread_;
     // The prepared statement of an open stream when the executor prepared it itself (no pooled
     // statement cache): kept alive until closeStream() rather than freed under the open result.
@@ -268,7 +272,9 @@ private:
     // Hands `stmt` to the open stream, or destroys it when no stream is open.
     void keepForStreamOrDestroy(duckdb_prepared_statement& stmt);
     void releaseResult();
-    void streamLastOf(const std::string& query, const std::string& context);
+    // Runs every statement of `query` but the last, and opens the last as a stream. False when
+    // the statements cannot be extracted up front (nothing ran): run `query` materialised.
+    bool streamLastOf(const std::string& query, const std::string& context);
     duckdb_prepared_statement cachedPrepare(const std::string& sql);
 };
 

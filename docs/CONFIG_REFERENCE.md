@@ -740,7 +740,7 @@ mcp:
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `mcp-tool.allowed-roles` | array | - | Required JWT/OIDC roles to call this tool. Required when `mcp.auth.enabled: true` |
-| `mcp-tool.response.max-rows` | integer | - | Cap the rows a call returns. Applied while the result is read: flAPI takes `max-rows` + 1 rows from a streaming result and closes it, so DuckDB stops within about one chunk (~2048 rows per thread) of the cap and a call over a 10M-row source costs about that much, not 10M rows. The result then carries `structuredContent.truncated` (and `_meta.truncated` on the text block when rows were cut). Not applied under `sample: true` |
+| `mcp-tool.response.max-rows` | integer (>= 1) | - | Cap the rows a call returns. Applied while the result is read: flAPI takes `max-rows` + 1 rows from a streaming result and closes it, so DuckDB stops within about one chunk (~2048 rows per thread) of the cap and a call over a 10M-row source costs about that much, not 10M rows. The result then carries `structuredContent.truncated` (and `_meta.truncated` on the text block when rows were cut). Not applied under `sample: true` |
 | `mcp-tool.response.redact-columns` | array | - | Replace listed columns with the redaction sentinel before returning rows |
 | `mcp-tool.response.sample` | boolean | `false` | Return only summary metadata (`row_count`, `columns`, `sampled: true`), never row data |
 | `mcp-tool.rate-limit.enabled` | boolean | `true` when the block is present | Per-tool rate limit (keyed on authenticated principal, falling back to anonymous) |
@@ -1422,7 +1422,7 @@ MCP resources expose data as readable resources for AI models.
 | `mcp-resource.description` | string | **required** | Resource description |
 | `mcp-resource.mime-type` | string | `application/json` | Content MIME type |
 | `mcp-resource.uri-template` | string | - | `flapi://customers/{id}`: a parameterised resource, listed in `resources/templates/list` only. Each `{var}` must be a `request:` field; its validators run on `resources/read` |
-| `mcp-resource.response.max-rows` | integer | the file's `mcp-tool.response.max-rows`, else `1000` | Cap the rows a read returns. The read stops within about one chunk (~2048 rows) of the cap; a capped read carries `_meta.truncated` and `_meta.max_rows` (no total: counting it would be the full read the cap avoids) |
+| `mcp-resource.response.max-rows` | integer (>= 1) | the file's `mcp-tool.response.max-rows`, else `1000` | Cap the rows a read returns. The read stops within about one chunk (~2048 rows) of the cap; a capped read carries `_meta.truncated` and `_meta.max_rows` (no total: counting it would be the full read the cap avoids) |
 | `mcp-resource.response.redact-columns` | array[string] | the file's `mcp-tool.response.redact-columns` | Columns replaced by `"<redacted>"` |
 
 **Example:**

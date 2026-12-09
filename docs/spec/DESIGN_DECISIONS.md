@@ -828,7 +828,16 @@ stays. A second wrapper for the cap would compose with it in string form and wit
 destroying an unfinished streaming read just stops it. What LIMIT would add is a planner hint: a sorted query becomes
 a top-N. Under a cap, a query that must see every row first (`ORDER BY`, aggregates) still does that work.
 
-**Why the extra row:** without it, a result of exactly max-rows rows cannot be told from a cut one.
+**Why the extra row:** without it, a result of exactly max-rows rows cannot be told from a cut one. `max-rows` must be
+at least 1: with 0 every call would be an empty, truncated result whose `next` names the same page.
+
+**Several statements:** every statement but the last runs to completion and gets its own DB span named
+`<context> prelude` (`main query prelude`); only the last, the result, is `main query`, as the single span of the
+uncapped path is. The statements are extracted (parsed) up front, while `duckdb_query` parses one at a time - so a
+statement that parses only after an earlier one ran (`SET max_expression_depth`, a `LOAD` that adds syntax) cannot be
+extracted. Such a template runs the uncapped way and the cap applies to its materialised result: the same rows and
+`truncated` flag, without the bound. A multi-statement `PRAGMA` (`copy_database`) is expanded at extraction and runs
+as its statements.
 
 **Precision:** DuckDB evaluates whole chunks (~2048 rows per thread) and fills a small streaming buffer ahead of the
 reader, so it stops within about one chunk of the cap. An error in a row just past the cap (a failing cast,
@@ -845,11 +854,15 @@ its own bytes read). DuckDB does not merge the operator metrics of cancelled pip
 so a stream closed before its end leaves `cpu_time_ms` and `rows_scanned` absent rather than reporting a zero. The
 executor stays registered for `interruptActiveExecutor` (#111) while the stream is open: the work happens in the
 fetches. When the executor prepared the streaming statement itself (no pooled statement cache), it keeps the
-statement alive until the stream is closed.
+statement alive until the stream is closed. So does the HTTP request attribution (#252): the scan's object-store
+requests, made by DuckDB worker threads during the fetches, are logged with the request id until the stream closes.
+Attribution guards on one connection are reference-counted, so the stream's guard outlives the call that opened it.
 
 **Code:** `src/query_executor.cpp` (`executePrepared(..., streaming)`, `streamLastOf`, `closeStream`, `DriveChunks`),
 `src/database_manager.cpp` (`RunPaginated`'s `row_cap`), `src/mcp_tool_handler.cpp`, `src/mcp_route_handlers.cpp`;
-tests `test/integration/test_row_cap_at_execution.py`, `test/integration/test_embed_host.py`.
+`src/duckdb_http_log_sink.cpp` (attribution), `src/endpoint_config_parser.cpp` (`max-rows` >= 1); tests
+`test/integration/test_row_cap_at_execution.py`, `test/integration/test_embed_host.py`,
+`test/integration/test_http_debug_log.py`, `test/integration/test_tracing_db_profiling.py`.
 
 ## Summary
 

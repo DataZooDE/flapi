@@ -424,15 +424,14 @@ def edge_root():
 def test_a_capped_template_that_parses_only_after_its_prelude_ran(edge_root):
     """Uncapped, DuckDB parses a multi-statement template one statement at a time, so an earlier
     statement can change how a later one parses. Adding max-rows must not change whether the
-    template works."""
+    template works: such a template runs materialised and the cap applies to that result (correct,
+    not bounded - hence a small source here)."""
     deep = "(" + "+".join(["i"] * 1500) + ")"   # deeper than the default max_expression_depth
-    sql = f"SET max_expression_depth TO 100000;\nSELECT {deep} AS v FROM range(10000000) t(i)\n"
+    sql = f"SET max_expression_depth TO 100000;\nSELECT {deep} AS v FROM range(20000) t(i)\n"
     edge_project(edge_root, "  c:\n    properties: {}\n", {
         "deep.sql": sql,
         "deep.yaml": capped_tool_yaml("deep_tool", "deep.sql"),
-        "deep_free.yaml": ("template-source: deep.sql\nconnection: [c]\n"
-                           "mcp-tool:\n  name: deep_free\n  description: uncapped, small\n"),
-        "deep_small.sql": sql.replace("range(10000000)", "range(3)"),
+        "deep_small.sql": sql.replace("range(20000)", "range(3)"),
         "deep_small.yaml": ("template-source: deep_small.sql\nconnection: [c]\n"
                             "mcp-tool:\n  name: deep_small\n  description: uncapped\n"),
     })

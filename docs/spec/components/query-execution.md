@@ -359,7 +359,10 @@ whether there are more, and `QueryExecutor::closeStream()` destroys the result, 
 DuckDB. A cut result has `QueryResult::truncated` set and `total_count` -1. MCP tools pass
 `mcp-tool.response.max-rows` (not under `sample: true`), `resources/read` its resource cap
 (default 1000). REST does not use it: its pages are bounded by the `LIMIT/OFFSET` wrapper.
-See [DESIGN_DECISIONS § 15](../DESIGN_DECISIONS.md#15-row-caps-stop-the-query-b3).
+In a multi-statement template the statements before the last run first, each with a
+`main query prelude` span; a template whose statements cannot all be parsed up front runs
+materialised and is capped afterwards. The HTTP request attribution (#252) is held until the
+stream closes. See [DESIGN_DECISIONS § 15](../DESIGN_DECISIONS.md#15-row-caps-stop-the-query-b3).
 
 ## Write Operations
 

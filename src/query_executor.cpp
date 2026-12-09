@@ -554,11 +554,10 @@ void QueryExecutor::execute(const std::string& query, const std::string& context
         }
         t_pooled.dirty = true;   // not a cacheable SELECT: it may change the session
     }
-    if (streaming) {
-        streamLastOf(query, context);
+    if (streaming && streamLastOf(query, context)) {
         return;
     }
-    
+
     SpanScope span = startDbSpan(context, query);
     enableProfilingIfRequested(span);
 
@@ -642,6 +641,7 @@ void QueryExecutor::executePrepared(duckdb_prepared_statement stmt,
         streaming_ = true;
         stream_thread_ = std::this_thread::get_id();
         stream_span_ = std::move(span);
+        stream_attribution_.emplace(conn);
         return;
     }
     if (span) {
@@ -668,6 +668,7 @@ void QueryExecutor::closeStream(idx_t rows_read, bool failed, bool finished) {
     }
     unregisterActiveExecutor(stream_thread_);
     SpanScope span = std::move(stream_span_);
+    stream_attribution_.reset();
     if (span) {
         span.setAttr(semconv::db::kReturnedRows, static_cast<std::int64_t>(rows_read));
         if (failed) {
@@ -701,17 +702,23 @@ void QueryExecutor::releaseResult() {
 
 // A streaming execute() of SQL text that is not a cached prepared statement: every statement
 // but the last runs to completion (as duckdb_query would run them), the last one streams.
-void QueryExecutor::streamLastOf(const std::string& query, const std::string& context) {
+bool QueryExecutor::streamLastOf(const std::string& query, const std::string& context) {
     duckdb_extracted_statements extracted = nullptr;
     const idx_t count = duckdb_extract_statements(conn, query.c_str(), &extracted);
     std::string context_msg = context.empty() ? "" : " during " + context;
     if (count == 0) {
-        const char* err = duckdb_extract_statements_error(extracted);
-        std::string error_message = err ? err : "no statement to execute";
+        // Extraction parses every statement before any runs; duckdb_query parses one at a time,
+        // so a statement can parse there only after an earlier one ran (SET max_expression_depth,
+        // a LOAD that adds syntax). Not streamable then: the caller runs the template the
+        // uncapped way and the cap applies to the materialised result - correct, not bounded. A
+        // template that does not parse at all fails there with the same error as uncapped.
         duckdb_destroy_extracted(&extracted);
-        DatabaseHealth::NoteDatabaseError(error_message);
-        throw std::runtime_error("Query execution failed" + context_msg + ": " + error_message);
+        CROW_LOG_DEBUG << "capped template not parseable up front; running it materialised";
+        return false;
     }
+    // Every statement gets its own DB span; only the last one, the result, is the `context`
+    // span, as the single span of the uncapped path is.
+    const std::string prelude_context = (context.empty() ? std::string("duckdb.query") : context) + " prelude";
     try {
         for (idx_t i = 0; i < count; ++i) {
             duckdb_prepared_statement stmt = nullptr;
@@ -723,7 +730,8 @@ void QueryExecutor::streamLastOf(const std::string& query, const std::string& co
                 throw std::runtime_error("Query execution failed" + context_msg + ": " + error_message);
             }
             try {
-                executePrepared(stmt, context, i + 1 == count);
+                const bool last = i + 1 == count;
+                executePrepared(stmt, last ? context : prelude_context, last);
             } catch (...) {
                 duckdb_destroy_prepare(&stmt);
                 throw;
@@ -735,6 +743,7 @@ void QueryExecutor::streamLastOf(const std::string& query, const std::string& co
         throw;
     }
     duckdb_destroy_extracted(&extracted);
+    return true;
 }
 
 namespace {

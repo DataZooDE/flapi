@@ -45,8 +45,21 @@ std::string lowered(std::string_view in) {
 
 using AttributionKey = std::pair<const void*, std::uint64_t>;
 
+// The id and how many live guards hold it. Nested guards on one connection share the
+// first guard's id; the entry goes when the last of them ends, whichever order they end in
+// (a B3 streaming result's guard outlives the execute() call that opened it).
+struct Attribution {
+    std::string request_id;
+    std::size_t holders = 0;
+};
+
 std::mutex g_attribution_mutex;
-std::map<AttributionKey, std::string> g_attribution;
+std::map<AttributionKey, Attribution> g_attribution;
+
+void holdAttribution(const AttributionKey& key, std::string request_id) {
+    std::lock_guard<std::mutex> lock(g_attribution_mutex);
+    ++g_attribution.try_emplace(key, Attribution{std::move(request_id), 0}).first->second.holders;
+}
 
 // ---- the sink -------------------------------------------------------------
 
@@ -286,16 +299,15 @@ HttpRequestAttributionGuard::HttpRequestAttributionGuard(duckdb_connection conn)
     }
     database_ = connection->context->db.get();
     connection_id_ = connection->context->GetConnectionId();
-    std::lock_guard<std::mutex> lock(g_attribution_mutex);
-    registered_ = g_attribution.emplace(AttributionKey{database_, connection_id_},
-                                        std::string(rc->requestIdView())).second;
+    holdAttribution(AttributionKey{database_, connection_id_}, std::string(rc->requestIdView()));
+    registered_ = true;
 }
 
 HttpRequestAttributionGuard::HttpRequestAttributionGuard(const void* database, std::uint64_t connection_id,
                                                          std::string request_id)
     : database_(database), connection_id_(connection_id) {
-    std::lock_guard<std::mutex> lock(g_attribution_mutex);
-    registered_ = g_attribution.emplace(AttributionKey{database_, connection_id_}, std::move(request_id)).second;
+    holdAttribution(AttributionKey{database_, connection_id_}, std::move(request_id));
+    registered_ = true;
 }
 
 HttpRequestAttributionGuard::~HttpRequestAttributionGuard() {
@@ -303,7 +315,10 @@ HttpRequestAttributionGuard::~HttpRequestAttributionGuard() {
         return;
     }
     std::lock_guard<std::mutex> lock(g_attribution_mutex);
-    g_attribution.erase(AttributionKey{database_, connection_id_});
+    const auto it = g_attribution.find(AttributionKey{database_, connection_id_});
+    if (it != g_attribution.end() && --it->second.holders == 0) {
+        g_attribution.erase(it);
+    }
 }
 
 std::optional<std::string> LookupHttpRequestAttribution(const void* database, std::uint64_t connection_id) {
@@ -312,7 +327,7 @@ std::optional<std::string> LookupHttpRequestAttribution(const void* database, st
     if (it == g_attribution.end()) {
         return std::nullopt;
     }
-    return it->second;
+    return it->second.request_id;
 }
 
 // ---- formatting -----------------------------------------------------------

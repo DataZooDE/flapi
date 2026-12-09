@@ -52,7 +52,19 @@ All notable changes to flAPI are documented here. Versions follow `vYY.MM.DD` (t
 - **The DB span of a capped read** stays open until the stream closes. It ends as `query_failed` when
   a fetch fails mid-read, and a stream closed early carries the query-level profile (latency, bytes
   read) but not `cpu_time_ms`/`rows_scanned`: DuckDB does not merge the operator metrics of cancelled
-  pipelines, so they are left absent rather than reported as zero.
+  pipelines, so they are left absent rather than reported as zero. In a capped multi-statement
+  template only the last statement's span is `main query`; the ones before it are
+  `main query prelude`.
+- **Breaking: `max-rows` must be at least 1** (`mcp-tool.response` and `mcp-resource.response`).
+  `max-rows: 0` is refused at startup and by `--validate-config`: it answered every call with no rows
+  and `truncated: true`, on a paged tool with a `next` naming the same page.
+- **A capped read keeps its HTTP request log attribution (#252).** The object-store requests a
+  capped scan makes on DuckDB worker threads, while the stream is read, are logged with the
+  request id instead of `-`.
+- **A capped template parses like an uncapped one.** A multi-statement template whose last
+  statement parses only after an earlier one ran (`SET max_expression_depth`, a `LOAD` that adds
+  syntax) is run the uncapped way and capped afterwards, instead of failing with a parser error
+  once `max-rows` was set.
 - The RFC 9728 `/.well-known/oauth-protected-resource` document names `mcp.path` (default
   `/mcp`) as the `resource`, not `/mcp/jsonrpc`, unless `mcp.auth.canonical-resource-uri` is set.
 
