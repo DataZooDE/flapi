@@ -72,6 +72,24 @@ private:
 };
 
 /**
+ * What a handler caches about its issuer: the discovery document and the JWKS.
+ *
+ * Neither depends on an endpoint's audiences or claim mapping, so every
+ * handler for one issuer (and JWKS cache lifetime) shares one: the issuer is
+ * discovered once however many endpoint configurations use it (#289, #293).
+ * Thread-safe: discovery runs once, under `metadata_mutex`; the JWKS manager
+ * locks its own cache.
+ */
+struct OIDCIssuerCache {
+    explicit OIDCIssuerCache(int jwks_cache_hours);
+
+    OIDCDiscoveryClient discovery;
+    OIDCJWKSManager jwks;
+    std::mutex metadata_mutex;
+    std::optional<OIDCProviderMetadata> metadata;  // guarded by metadata_mutex
+};
+
+/**
  * OIDCAuthHandler validates OIDC/OAuth 2.0 tokens
  * Verifies RS256/384/512 and ES256/384 signatures against the issuer's JWKS
  * (nothing else: see JwsAlgorithm) and validates the claims
@@ -94,10 +112,18 @@ public:
         bool enable_refresh_tokens = false;
         std::vector<std::string> scopes;
         int jwks_cache_hours = 24;
+        // A field added here must also go into OIDCHandlerRegistry::KeyFor,
+        // or endpoints differing only in it share one handler (#293).
     };
 
-    explicit OIDCAuthHandler(const Config& config);
+    /// `issuer_cache` is shared with other handlers for the same issuer; null
+    /// gives the handler a cache of its own.
+    explicit OIDCAuthHandler(const Config& config,
+                             std::shared_ptr<OIDCIssuerCache> issuer_cache = nullptr);
     ~OIDCAuthHandler();
+
+    /// The settings this handler validates with.
+    const Config& config() const { return config_; }
 
     /**
      * Validate an OIDC token (JWT)
@@ -171,10 +197,7 @@ public:
 
 private:
     Config config_;
-    std::unique_ptr<OIDCDiscoveryClient> discovery_client_;
-    std::unique_ptr<OIDCJWKSManager> jwks_manager_;
-    std::optional<OIDCProviderMetadata> cached_metadata_;  // guarded by metadata_mutex_
-    std::mutex metadata_mutex_;
+    std::shared_ptr<OIDCIssuerCache> issuer_;  // discovery + JWKS, shared per issuer
 
     /// The issuer's jwks_uri, discovering it on first use (thread-safe).
     std::optional<std::string> cachedJwksUri();
