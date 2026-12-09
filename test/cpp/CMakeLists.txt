@@ -20,6 +20,7 @@ add_executable(flapi_tests
     config_parsing_fixes_test.cpp
     config_manager_test.cpp
     config_manager_yaml_validation_test.cpp
+    mcp_path_config_test.cpp
     config_manager_path_resolution_test.cpp
     config_service_test.cpp
     config_service_filesystem_test.cpp

@@ -304,6 +304,49 @@ def test_a_registered_endpoint_extension_key_loads(workdir):
         assert host.stop() == 0, host.log()
 
 
+def test_a_host_route_is_served_next_to_the_endpoints(embed_host):
+    ping = requests.get(f"{embed_host.base_url}/host/ping", timeout=10)
+    assert ping.status_code == 200, ping.text
+    assert ping.text == "pong"
+    # flAPI's own endpoints and its catch-all still answer.
+    assert requests.get(f"{embed_host.base_url}/orders", timeout=10).json()["data"] == HOST_ROWS
+    assert requests.get(f"{embed_host.base_url}/no/such/endpoint", timeout=10).status_code == 404
+
+
+async def _list_tools(url):
+    async with _streamable_http_client(url) as streams:
+        async with ClientSession(streams[0], streams[1]) as session:
+            await session.initialize()
+            return [tool.name for tool in (await session.list_tools()).tools]
+
+
+@pytest.mark.asyncio
+async def test_mcp_jsonrpc_stays_an_alias_of_mcp(embed_host):
+    assert "list_orders" in await _list_tools(f"{embed_host.base_url}/mcp/jsonrpc")
+
+
+def _set_mcp_path(workdir, path):
+    config = (workdir / "flapi.yaml").read_text()
+    config = config.replace("mcp:\n  enabled: true\n", f"mcp:\n  enabled: true\n  path: {path}\n")
+    assert f"path: {path}" in config
+    (workdir / "flapi.yaml").write_text(config)
+
+
+@pytest.mark.asyncio
+async def test_the_mcp_path_is_configurable(workdir):
+    _set_mcp_path(workdir, "/agents/mcp")
+    host = EmbedHost(workdir, find_free_port()).start()
+    try:
+        host.wait_until_serving()
+        assert "list_orders" in await _list_tools(f"{host.base_url}/agents/mcp")
+        assert "list_orders" in await _list_tools(f"{host.base_url}/mcp/jsonrpc")
+        # Moved, so /mcp is no longer MCP: the catch-all answers there.
+        moved = requests.post(f"{host.base_url}/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "ping"}, timeout=10)
+        assert moved.status_code == 404
+    finally:
+        assert host.stop() == 0, host.log()
+
+
 def test_an_empty_endpoint_extension_key_is_refused(workdir):
     host = EmbedHost(workdir, find_free_port()).start("flapi.yaml", "--extension-key", "")
     host.process.wait(timeout=30)
@@ -320,3 +363,44 @@ def test_strict_endpoint_keys_still_refuse_a_misspelled_extension_key(workdir):
     host.process.wait(timeout=30)
     assert host.stop() == 1, host.log()
     assert "x-erpl-pak" in host.log()
+
+
+def test_an_invalid_mcp_path_stops_the_host(workdir):
+    _set_mcp_path(workdir, "agents")
+    host = EmbedHost(workdir, find_free_port()).start()
+    host.process.wait(timeout=30)
+    assert host.stop() == 1
+    assert (
+        "mcp.path must be a URL path such as /mcp: '/' followed by letters, digits, '-', '_', '.' "
+        "or '/', got 'agents'"
+    ) in host.log()
+
+
+def test_a_throwing_register_routes_leaves_nothing_in_the_host_database(workdir):
+    attach_scratch_in_init(workdir)
+    host = EmbedHost(workdir, find_free_port()).start("flapi.yaml", "--try-throwing-routes")
+    log = run_until_serving_then_stop(host)
+
+    assert ("embed_host: first attempt failed: Error while setting up the server, Details: "
+            "the host's routes failed on purpose") in log, log
+    assert "embed_host: host databases after the first attempt: memory\n" in log, log
+    assert "embed_host: host databases after flAPI: memory\n" in log, log
+
+
+def test_the_protected_resource_metadata_names_the_configured_mcp_path(workdir):
+    # RFC 9728: the `resource` an OAuth client checks against the URL it connected to.
+    config = (workdir / "flapi.yaml").read_text().replace(
+        "mcp:\n  enabled: true\n",
+        "mcp:\n  enabled: true\n  path: /agents/mcp\n  auth:\n    enabled: true\n    type: oidc\n"
+        "    oidc:\n      provider-type: generic\n      issuer-url: 'http://127.0.0.1:9/realms/test'\n"
+        "      client-id: flapi\n")
+    assert "type: oidc" in config
+    (workdir / "flapi.yaml").write_text(config)
+    host = EmbedHost(workdir, find_free_port()).start()
+    try:
+        host.wait_until_serving()
+        r = requests.get(f"{host.base_url}/.well-known/oauth-protected-resource", timeout=10)
+        assert r.status_code == 200, r.text + host.log()
+        assert r.json()["resource"] == f"http://127.0.0.1:{host.port}/agents/mcp"
+    finally:
+        assert host.stop() == 0, host.log()

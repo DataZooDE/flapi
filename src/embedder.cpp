@@ -82,7 +82,7 @@ void Embedder::Impl::build(duckdb::DuckDB& db, const Options& options) {
             throw std::runtime_error("duckdb-hardening: " + RedactUrlsInText(e.what()));
         }
         try {
-            server = std::make_shared<APIServer>(config, database);
+            server = std::make_shared<APIServer>(config, database, false, "", options.register_routes);
         } catch (const std::exception& e) {
             throw std::runtime_error("Error while setting up the server, Details: " + std::string(e.what()));
         }

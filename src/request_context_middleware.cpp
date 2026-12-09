@@ -120,17 +120,12 @@ SpanContextIds metaTraceContextFromBody(const crow::request& req) {
     return parseTraceparent(std::string(raw));
 }
 
-bool isMcpEndpoint(std::string_view raw_path) {
+bool isMcpEndpoint(std::string_view raw_path, std::string_view mcp_path) {
     // Exact match on the path, ignoring any query string: a prefix match would
     // also catch /mcp/jsonrpc-something-else.
     const auto query = raw_path.find('?');
     const auto path = query == std::string_view::npos ? raw_path : raw_path.substr(0, query);
-    for (const char* mcp_path : mcp::constants::kMcpEndpointPaths) {
-        if (path == mcp_path) {
-            return true;
-        }
-    }
-    return false;
+    return path == mcp_path || path == mcp::constants::MCP_LEGACY_PATH;
 }
 
 bool isExcludedRoute(const std::vector<std::string>& excluded, std::string_view raw_path) {
@@ -165,6 +160,7 @@ const char* errorTypeFor(int status_code) {
 
 void RequestContextMiddleware::setConfigManager(std::shared_ptr<ConfigManager> config_manager) {
     config_manager_ = std::move(config_manager);
+    mcp_path_ = config_manager_ ? config_manager_->getMCPConfig().path : MCPConfig{}.path;
     // Resolve the logger once at bootstrap. getAuditLogger() initialises lazily
     // and is not synchronised, so resolving it here - on the single-threaded
     // startup path - keeps every Crow worker off that race, and keeps the hot
@@ -219,9 +215,9 @@ void RequestContextMiddleware::before_handle(crow::request& req, crow::response&
     // can be joined to a flAPI audit line. Gating this on tracing.enabled broke
     // exactly that, and the SEP-414 correlation tests caught it.
     //
-    // The cost is bounded and narrow: only POSTs to /mcp/jsonrpc, only bodies
+    // The cost is bounded and narrow: only POSTs to the MCP endpoint, only bodies
     // under 64 KiB.
-    const auto meta_ids = isMcpEndpoint(ctx.rc.raw_path) ? metaTraceContextFromBody(req)
+    const auto meta_ids = isMcpEndpoint(ctx.rc.raw_path, mcp_path_) ? metaTraceContextFromBody(req)
                                                          : SpanContextIds{};
     const auto resolved = resolvePrecedence(meta_ids, header_ids);
     if (resolved.ids.valid()) {
@@ -362,7 +358,7 @@ void RequestContextMiddleware::finish(crow::response& res, context& ctx) {
             // route_template DEFAULTS to "<unmatched>" rather than being empty,
             // so testing it for emptiness here would be dead code.
             const std::string_view route =
-                isMcpEndpoint(ctx.rc.raw_path) ? std::string_view(semconv::kMcpRoute)
+                isMcpEndpoint(ctx.rc.raw_path, mcp_path_) ? std::string_view(semconv::kMcpRoute)
                                                : ctx.rc.route_template;
             // An MCP call is ONE span carrying both attribute sets, named by the
             // MCP convention - "tools/call query_customers" is what a consumer of

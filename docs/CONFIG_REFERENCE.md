@@ -701,13 +701,14 @@ Configures the Model Context Protocol (MCP) server.
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `mcp.enabled` | boolean | `true` | Enable MCP server |
+| `mcp.path` | string | `/mcp` | URL path of the MCP JSON-RPC endpoint: `/` followed by letters, digits, `-`, `_`, `.` or `/`, with no trailing `/` and no empty, `.` or `..` segment. Not one of flAPI's own routes (`/health`, `/doc`, `/doc.yaml`, `/config`, `/api/v1/_config`, `/api/v1/doc.yaml`, `/.well-known`, `/mcp/health`, or anything below them), and neither it nor `/mcp/jsonrpc` may be an endpoint's `url-path`; each stops startup. `/mcp/jsonrpc` always answers as well. The RFC 9728 `/.well-known/oauth-protected-resource` document names it as the `resource` (unless `mcp.auth.canonical-resource-uri` is set) |
 | `mcp.instructions` | string | - | Inline instructions for LLM clients |
 | `mcp.instructions-file` | string | - | Path to instructions markdown file |
 | `mcp.strict-descriptions` | boolean | `false` | Reject tool descriptions containing control characters, JSON-breakout patterns, or role-override phrases ("ignore previous instructions") at config-load time |
 
 > **MCP has no port or host of its own.** It is served by the same server as the
 > REST API, on the HTTP port and host (`http-port`, `-p/--port`/`FLAPI_PORT`,
-> `--host`/`FLAPI_HOST`), at `/mcp/jsonrpc`. `mcp.port`, `mcp.host` and
+> `--host`/`FLAPI_HOST`), at `mcp.path` (default `/mcp`) and at `/mcp/jsonrpc`. `mcp.port`, `mcp.host` and
 > `mcp.allow-list-changed-notifications` were documented in earlier versions but
 > never took effect; flAPI now logs a warning when any of them is set.
 

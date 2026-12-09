@@ -19,6 +19,8 @@
 #include "path_validator.hpp"
 #include "password_hasher.hpp"
 #include <tuple>
+#include "mcp_constants.hpp"
+#include <algorithm>
 #include <cctype>
 #include <algorithm>
 #include <stdexcept>
@@ -164,6 +166,7 @@ void ConfigManager::loadConfig() {
 
         std::filesystem::path template_path = getTemplateConfig().path;
         loadEndpointConfigsRecursively(template_path);
+        checkMcpPathAgainstEndpoints();
 
         // Propagate global OIDC config to endpoints that have type:oidc but no local oidc block
         if (global_auth_config.oidc) {
@@ -201,6 +204,22 @@ void ConfigManager::loadConfig() {
         CROW_LOG_DEBUG << "Current configuration structure:";
         printConfig();
         throw std::runtime_error(error_msg.str());
+    }
+}
+
+// The MCP routes are registered before the endpoints' catch-all, so an endpoint
+// on the same path would never be reached.
+void ConfigManager::checkMcpPathAgainstEndpoints() const {
+    const auto snapshot = endpointsSnapshot();
+    for (const auto& mcp_path : {mcp_config.path, std::string(mcp::constants::MCP_LEGACY_PATH)}) {
+        for (const auto& endpoint : *snapshot) {
+            if (endpoint.urlPath == mcp_path) {
+                throw ConfigurationError("the MCP endpoint '" + mcp_path + "' is also the url-path of " +
+                                             endpoint.getIdentifier() + ", which it would hide; set mcp.path or "
+                                             "change the endpoint's url-path",
+                                         "mcp.path");
+            }
+        }
     }
 }
 
@@ -998,6 +1017,43 @@ void ConfigManager::parseMCPConfig() {
             CROW_LOG_WARNING << "mcp." << ignored.key << " is set but ignored: "
                              << ignored.why << ". Remove it from the configuration.";
         }
+    }
+    if (mcp["path"]) {
+        const auto path = safeGet<std::string>(mcp, "path", "mcp.path");
+        const bool valid = path.size() > 1 && path.front() == '/' &&
+                           std::all_of(path.begin(), path.end(), [](unsigned char c) {
+                               return std::isalnum(c) || c == '/' || c == '-' || c == '_' || c == '.';
+                           });
+        if (!valid) {
+            throw ConfigurationError("mcp.path must be a URL path such as /mcp: '/' followed by letters, digits, "
+                                     "'-', '_', '.' or '/', got '" + path + "'",
+                                     "mcp.path");
+        }
+        bool odd_segment = path.back() == '/';
+        for (std::size_t start = 1; start <= path.size() && !odd_segment; ) {
+            const auto end = std::min(path.find('/', start), path.size());
+            const auto segment = path.substr(start, end - start);
+            odd_segment = segment.empty() || segment == "." || segment == "..";
+            start = end + 1;
+        }
+        if (odd_segment) {
+            throw ConfigurationError("mcp.path '" + path + "' must not end with '/' or contain an empty, '.' or "
+                                     "'..' segment: clients and proxies normalise those differently",
+                                     "mcp.path");
+        }
+        // flAPI's own routes: MCP there would hide them, or they it.
+        const auto under = [&path](const std::string& route) {
+            return path == route || path.rfind(route + "/", 0) == 0;
+        };
+        if (under("/health") || under("/doc") || path == "/doc.yaml" || under("/config") ||
+            under("/api/v1/_config") || path == "/api/v1/doc.yaml" || under("/.well-known") ||
+            under("/mcp/health")) {
+            throw ConfigurationError("mcp.path '" + path + "' is a route flAPI serves itself (/health, /doc, "
+                                     "/doc.yaml, /config, /api/v1/_config, /api/v1/doc.yaml, /.well-known, "
+                                     "/mcp/health); choose another path",
+                                     "mcp.path");
+        }
+        mcp_config.path = path;
     }
     mcp_config.strict_descriptions = safeGet<bool>(mcp, "strict-descriptions", "mcp.strict-descriptions", false);
     mcp_config.page_size = safeGet<int>(mcp, "page-size", "mcp.page-size", 0);

@@ -541,6 +541,9 @@ struct MCPAuthConfig {
 
 struct MCPConfig {
     bool enabled = true;
+    // Where the MCP JSON-RPC endpoint is served (mcp.path). /mcp/jsonrpc always
+    // answers as well, where flAPI served it before the path was configurable.
+    std::string path = "/mcp";
     MCPAuthConfig auth;
     std::string instructions;           // Inline instructions content
     std::string instructions_file;      // Path to markdown file (optional)
@@ -1103,6 +1106,8 @@ protected:
     DuckDBConfig duckdb_config;
     TemplateConfig template_config;
     std::vector<std::string> registered_endpoint_extension_keys_;
+    // Throws when mcp.path or the /mcp/jsonrpc alias is a configured endpoint's url-path.
+    void checkMcpPathAgainstEndpoints() const;
     HttpsConfig https_config;
     CorsConfig cors_config;
     GlobalHeartbeatConfig global_heartbeat_config;

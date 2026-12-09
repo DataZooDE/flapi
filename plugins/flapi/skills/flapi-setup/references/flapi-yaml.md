@@ -106,7 +106,8 @@ Cache design is covered in `flapi-cache-design` and refresh tuning in `flapi-cac
 
 | Key | Default | Notes |
 |---|---|---|
-| `mcp.enabled` | `true` | MCP JSON-RPC at `/mcp/jsonrpc` on the HTTP port |
+| `mcp.enabled` | `true` | MCP JSON-RPC on the HTTP port, at `mcp.path` and at `/mcp/jsonrpc` |
+| `mcp.path` | `/mcp` | URL path of the MCP endpoint; `/mcp/jsonrpc` keeps answering as an alias |
 | `mcp.instructions` / `mcp.instructions-file` | – | server instructions for LLM clients |
 | `mcp.strict-descriptions` | `false` | refuse to start on suspicious tool descriptions |
 | `mcp.page-size` | `0` (no pagination) | page size for MCP list results (`tools/list` etc.) |

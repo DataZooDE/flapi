@@ -647,7 +647,7 @@ void MCPRouteHandlers::registerRoutes(flapi::FlapiApp& app, int port) {
                 ? (std::string(req.get_header_value("X-Forwarded-Proto").empty() ? "http" : req.get_header_value("X-Forwarded-Proto"))
                    + "://"
                    + (req.get_header_value("Host").empty() ? ("localhost:" + std::to_string(port_)) : req.get_header_value("Host"))
-                   + "/mcp/jsonrpc")
+                   + config_manager_->getMCPConfig().path)
                 : auth.canonical_resource_uri;
             crow::json::wvalue servers = crow::json::wvalue::list();
             servers[0] = auth.oidc->issuer_url;
@@ -748,9 +748,13 @@ void MCPRouteHandlers::registerRoutes(flapi::FlapiApp& app, int port) {
             }
         };
 
-    // The MCP endpoint answers at /mcp, the path MCP clients expect, and at
-    // /mcp/jsonrpc, where it has always been.
-    for (const char* path : mcp::constants::kMcpEndpointPaths) {
+    // The MCP endpoint answers at mcp.path (default /mcp) and at /mcp/jsonrpc,
+    // where it has always been.
+    std::vector<std::string> paths{config_manager_->getMCPConfig().path};
+    if (paths.front() != mcp::constants::MCP_LEGACY_PATH) {
+        paths.emplace_back(mcp::constants::MCP_LEGACY_PATH);
+    }
+    for (const auto& path : paths) {
         app.route_dynamic(path).methods("POST"_method)(handle_jsonrpc);
         app.route_dynamic(path).methods("GET"_method)(handle_get);
         app.route_dynamic(path).methods("DELETE"_method)(handle_delete);
