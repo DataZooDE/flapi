@@ -13,6 +13,7 @@
 #include "config_manager.hpp"
 #include "database_manager.hpp"
 #include "oidc_auth_handler.hpp"
+#include "oidc_handler_registry.hpp"
 
 
 namespace flapi {
@@ -108,7 +109,7 @@ private:
     std::shared_ptr<ConfigManager> config_manager;
     std::shared_ptr<DatabaseManager> db_manager;
     std::shared_ptr<AwsHelper> aws_helper;
-    std::unordered_map<std::string, std::shared_ptr<OIDCAuthHandler>> oidc_handlers;  // Cache per issuer
+    OIDCHandlerRegistry oidc_handlers;  // one handler per issuer, shared by request threads
 
     // Initalize AWS secrets
     void initializeAwsSecretsManager();

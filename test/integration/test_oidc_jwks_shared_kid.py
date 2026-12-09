@@ -18,6 +18,7 @@ import http.server
 import json
 import os
 import signal
+import socket
 import subprocess
 import tempfile
 import threading
@@ -86,13 +87,17 @@ class Issuer:
         self.ec_first = (EcKey("shared-b"), RsaKey("shared-b"))
         self.twins = (EcKey("dup"), EcKey("dup"))
         self.keys = [*self.rsa_first, *self.ec_first, *self.twins]
+        # Counted under a lock: the handler threads run concurrently, and a lost
+        # increment would hide a second discovery.
         self.discovery_fetches = 0
+        self._count_lock = threading.Lock()
         issuer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):  # noqa: N802
                 if self.path == "/.well-known/openid-configuration":
-                    issuer.discovery_fetches += 1
+                    with issuer._count_lock:
+                        issuer.discovery_fetches += 1
                     time.sleep(0.2)  # widen the window concurrent first requests race in
                     body = {"issuer": issuer.url, "jwks_uri": f"{issuer.url}/jwks",
                             "authorization_endpoint": f"{issuer.url}/authorize",
@@ -124,7 +129,8 @@ class Issuer:
 
     def token(self, key, sub="alice") -> str:
         now = int(time.time())
-        claims = {"iss": self.url, "aud": AUDIENCE, "sub": sub, "iat": now, "exp": now + 600}
+        claims = {"iss": self.url, "aud": AUDIENCE, "sub": sub, "iat": now, "exp": now + 600,
+                  "roles": ["analyst"]}
         header = {"alg": key.alg, "typ": "JWT", "kid": key.kid}
         signing_input = (_b64url(json.dumps(header, separators=(",", ":")).encode()) + "." +
                          _b64url(json.dumps(claims, separators=(",", ":")).encode()))
@@ -132,14 +138,17 @@ class Issuer:
 
 
 class Flapi:
-    def __init__(self, issuer: Issuer):
+    def __init__(self, issuer: Issuer, mcp: bool = False, port: int = 0):
         self.tmp = tempfile.mkdtemp(prefix="flapi_oidc_kid_")
-        self.port = free_port()
+        self.port = port or free_port()
         self.base = f"http://127.0.0.1:{self.port}"
         self.log_path = os.path.join(self.tmp, "server.log")
         os.makedirs(os.path.join(self.tmp, "sqls"))
         with open(os.path.join(self.tmp, "sqls", "whoami.yaml"), "w") as f:
             f.write("url-path: /whoami\ntemplate-source: whoami.sql\nconnection: [inmem]\n")
+            if mcp:
+                f.write("mcp-tool:\n  name: whoami\n  description: Shows the caller.\n"
+                        "  allowed-roles: [analyst]\n")
         with open(os.path.join(self.tmp, "sqls", "whoami.sql"), "w") as f:
             f.write("SELECT '{{{ auth.username }}}' AS who\n")
         with open(os.path.join(self.tmp, "flapi.yaml"), "w") as f:
@@ -148,6 +157,11 @@ class Flapi:
                     "auth:\n  enabled: true\n  type: oidc\n  oidc:\n"
                     f"    issuer-url: {issuer.url}\n    client-id: flapi\n"
                     f"    allowed-audiences: [{AUDIENCE}]\n")
+            if mcp:
+                f.write("mcp:\n  enabled: true\n  auth:\n    enabled: true\n    type: oidc\n"
+                        "    oidc:\n"
+                        f"      issuer-url: {issuer.url}\n      client-id: flapi\n"
+                        f"      allowed-audiences: [{AUDIENCE}]\n")
         self.proc = subprocess.Popen(
             [flapi_binary(), "-c", os.path.join(self.tmp, "flapi.yaml"), "-p", str(self.port),
              "--log-level", "debug"],
@@ -178,6 +192,13 @@ class Flapi:
     def get(self, token):
         return requests.get(f"{self.base}/whoami", timeout=15,
                             headers={"Authorization": f"Bearer {token}"})
+
+    def mcp_whoami(self, token):
+        return requests.post(f"{self.base}/mcp/jsonrpc", timeout=15,
+                             headers={"Authorization": f"Bearer {token}",
+                                      "Content-Type": "application/json"},
+                             json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                   "params": {"name": "whoami", "arguments": {}}})
 
 
 @pytest.fixture(scope="module")
@@ -224,17 +245,66 @@ def test_an_alg_no_key_with_that_kid_fits_is_refused(server, issuer):
         server.log()[-2000:]
 
 
-def test_concurrent_first_requests_share_one_discovery(issuer):
-    """#289: the first requests ran discovery unsynchronised on several threads."""
-    from concurrent.futures import ThreadPoolExecutor
-    srv = Flapi(issuer)
+def distinct_free_ports(n):
+    """n different free ports: free_port() called from parallel starts can repeat one."""
+    socks = []
     try:
-        before = issuer.discovery_fetches
-        key = issuer.ec_first[0]
-        tokens = [issuer.token(key, sub=f"c{i}") for i in range(16)]
-        with ThreadPoolExecutor(max_workers=16) as pool:
-            codes = list(pool.map(lambda t: srv.get(t).status_code, tokens))
-        assert codes == [200] * 16, f"{codes}\n{srv.log()[-2000:]}"
-        assert issuer.discovery_fetches - before == 1, issuer.discovery_fetches - before
+        for _ in range(n):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.bind(("127.0.0.1", 0))
+            socks.append(sock)
+        return [sock.getsockname()[1] for sock in socks]
     finally:
-        srv.stop()
+        for sock in socks:
+            sock.close()
+
+
+CONCURRENT_REQUESTS = 48
+FRESH_SERVERS = 16
+
+
+@pytest.mark.parametrize("surface", ["rest", "mcp"])
+def test_concurrent_first_requests_share_one_discovery(issuer, surface):
+    """#289: the first requests ran discovery unsynchronised on several threads.
+
+    Both the handler's discovery cache and the per-issuer handler map in front
+    of it (AuthMiddleware for REST, MCPAuthHandler for MCP) raced. One fresh
+    server is one race, and a lost race is rare, so the test runs
+    FRESH_SERVERS of them (started in parallel); the requests to each leave
+    together from a barrier so they reach flapi's worker threads at once.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=FRESH_SERVERS) as pool:
+        servers = list(pool.map(lambda port: Flapi(issuer, mcp=(surface == "mcp"), port=port),
+                                distinct_free_ports(FRESH_SERVERS)))
+    fetches_per_server = []
+    try:
+        for round_no, srv in enumerate(servers):
+            key = issuer.ec_first[0]
+            tokens = [issuer.token(key, sub=f"c{round_no}-{i}")
+                      for i in range(CONCURRENT_REQUESTS)]
+            call = srv.get if surface == "rest" else srv.mcp_whoami
+            start = threading.Barrier(CONCURRENT_REQUESTS)
+            codes = [None] * CONCURRENT_REQUESTS
+
+            def fire(i):
+                start.wait()
+                r = call(tokens[i])
+                ok = r.status_code == 200 and (surface == "rest" or (
+                    "error" not in r.json() and r.json()["result"].get("isError") is not True))
+                codes[i] = r.status_code if ok else f"{r.status_code} {r.text[:200]}"
+
+            before = issuer.discovery_fetches
+            threads = [threading.Thread(target=fire, args=(i,))
+                       for i in range(CONCURRENT_REQUESTS)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            fetches_per_server.append(issuer.discovery_fetches - before)
+            assert codes == [200] * CONCURRENT_REQUESTS, f"{codes}\n{srv.log()[-2000:]}"
+    finally:
+        for srv in servers:
+            srv.stop()
+    assert fetches_per_server == [1] * FRESH_SERVERS, \
+        f"discovery fetches per fresh server: {fetches_per_server}"

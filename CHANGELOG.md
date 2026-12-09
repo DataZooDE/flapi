@@ -54,6 +54,15 @@ All notable changes to flAPI are documented here. Versions follow `vYY.MM.DD` (t
   are now shared, not borrowed. An unknown `kid` refetches the JWKS once per request, not up to
   three times.
 
+### Fixed
+
+- **Concurrent first OIDC requests no longer race on the per-issuer handler map.** The REST auth
+  middleware and the MCP auth handler got-or-created each issuer's OIDC handler in a map without a
+  lock, so the first requests arriving together built several handlers, each fetching the discovery
+  document again, and wrote to the map at once (undefined behaviour, a possible crash). The #289 fix
+  locked discovery inside one handler but not this map. Both paths now share one locked registry;
+  discovery still runs outside that lock, in the handler.
+
 ### Upgrade notes
 
 - A JWK that declares `alg` now verifies only tokens with that `alg`; an RSA key published with

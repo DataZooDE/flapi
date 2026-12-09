@@ -8,6 +8,7 @@
 #include "config_manager.hpp"
 #include "mcp_types.hpp"
 #include "oidc_auth_handler.hpp"
+#include "oidc_handler_registry.hpp"
 
 namespace flapi {
 
@@ -27,7 +28,7 @@ public:
 
 private:
     std::shared_ptr<ConfigManager> config_manager_;
-    std::unordered_map<std::string, std::shared_ptr<OIDCAuthHandler>> oidc_handlers;  // Cache per issuer
+    OIDCHandlerRegistry oidc_handlers;  // one handler per issuer, shared by request threads
 
     std::optional<MCPSession::AuthContext> authenticateBasic(const std::string& auth_header);
     std::optional<MCPSession::AuthContext> authenticateBearer(const std::string& auth_header);
