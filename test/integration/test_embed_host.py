@@ -504,7 +504,10 @@ def _start_refusing_host(workdir, *flags):
 @pytest.mark.asyncio
 async def test_the_host_refuses_a_tool_call_with_its_own_error(workdir):
     """The official MCP client sees the host's JSON-RPC error: its code, message and data."""
-    from mcp.shared.exceptions import McpError
+    try:  # mcp < 2 calls it McpError, with the error in .error; 2.x MCPError carries code/message/data itself
+        from mcp.shared.exceptions import McpError
+    except ImportError:
+        from mcp.shared.exceptions import MCPError as McpError
 
     host = _start_refusing_host(workdir, "--refuse-mcp-calls")
     try:
@@ -515,7 +518,7 @@ async def test_the_host_refuses_a_tool_call_with_its_own_error(workdir):
                 assert "list_orders" in [t.name for t in (await session.list_tools()).tools]
                 with pytest.raises(McpError) as refused:
                     await session.call_tool("list_orders", {})
-        error = refused.value.error
+        error = getattr(refused.value, "error", refused.value)
         assert error.code == -32000
         assert error.message == "HOST-001 refused: tools/call list_orders"
         assert error.data == {"code": "refused", "method": "tools/call", "name": "list_orders"}
