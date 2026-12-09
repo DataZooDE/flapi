@@ -340,9 +340,10 @@ context and, on a warehouse, money.
   this unless the description says so, which is why `find_customers` ends with "pass
   limit and offset". Do not write `LIMIT {{ params.limit }}` in a template: that limit
   applies before flAPI's offset.
-- **Always set `max-rows`, and say so in the description.** For tools the cut is
-  **silent**: `row_count` reports the rows kept, and nothing says that rows were dropped.
-  Resources do say so, with `_meta.truncated`.
+- **Always set `max-rows`, and say so in the description.** The query stops once
+  `max-rows` + 1 rows are read, so the cap bounds the work, not just the answer. The result
+  says when rows were cut: `structuredContent.truncated: true` and `_meta.truncated` on the
+  text block (resources carry the same `_meta`).
 - **Prefer cached tools over live warehouse queries.** A tool on a
   [cached endpoint](./caching.md) reads the local cache table, so an agent that calls it
   fifty times in a conversation does not run fifty warehouse queries.
@@ -351,8 +352,8 @@ context and, on a warehouse, money.
 - **Put a per-tool rate limit on every tool** ([below](#per-tool-rate-limits)). It is a
   cost guard against an agent stuck in a loop.
 
-`response:` shapes the result after the query has run. It applies to MCP only, so the REST
-endpoint is unaffected:
+`response:` shapes what the agent gets. It applies to MCP only, so the REST endpoint is
+unaffected:
 
 `sqls/contacts.yaml`:
 <!-- flapi: endpoint group=agent file=contacts.yaml -->
@@ -382,9 +383,10 @@ mcp '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"customer_co
 # ... "c_phone":"<redacted>" ... "row_count":20
 ```
 
-`redact-columns` keeps the column, so the agent can see that it exists. The database still
-computes the full result before `max-rows` cuts it, so put a filter in front of a big
-query.
+`redact-columns` keeps the column, so the agent can see that it exists. `max-rows` stops the
+query after 21 rows (the 21st only says `truncated: true`), but a query that must see every
+row before its first one - `ORDER BY`, an aggregate - still does that work, so put a filter in
+front of a big sorted query.
 
 ## Tool-only endpoints, resources and prompts
 

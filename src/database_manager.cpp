@@ -1327,7 +1327,8 @@ DatabaseManager::AccessLocks DatabaseManager::lockSerialisedReadAccess(const End
 }
 
 QueryResult DatabaseManager::executeQuery(const EndpointConfig& endpoint, std::map<std::string, std::string>& params,
-                                          bool with_pagination, TotalCount total, const ResultSink* sink)
+                                          bool with_pagination, TotalCount total, const ResultSink* sink,
+                                          std::optional<idx_t> row_cap)
 {
     // #116: a read concurrent with a write wedges a SQLite attachment for good,
     // so on those connections a read waits its turn like a write does.
@@ -1337,7 +1338,7 @@ QueryResult DatabaseManager::executeQuery(const EndpointConfig& endpoint, std::m
     // blocks them, and failing a GET because some unrelated POST held a lock is
     // the least defensible outcome of the lot.
     return retryOnLockContention([&]() -> QueryResult {
-        return executeQueryOnce(endpoint, params, with_pagination, total, sink);
+        return executeQueryOnce(endpoint, params, with_pagination, total, sink, row_cap);
     }, "query");
 }
 
@@ -1353,7 +1354,8 @@ std::int64_t SteadyNowMs() {
 }  // namespace
 
 QueryResult DatabaseManager::executeQueryOnce(const EndpointConfig& endpoint, std::map<std::string, std::string>& params,
-                                              bool with_pagination, TotalCount total, const ResultSink* sink)
+                                              bool with_pagination, TotalCount total, const ResultSink* sink,
+                                              std::optional<idx_t> row_cap)
 {
     cache_manager->addQueryCacheParamsIfNecessary(config_manager, endpoint, params);
 
@@ -1398,10 +1400,10 @@ QueryResult DatabaseManager::executeQueryOnce(const EndpointConfig& endpoint, st
     // Endpoint reads reuse this thread's connection and its prepared statements.
     QueryExecutor::ReuseConnectionScope reuse;
     if (prepared.bindings.empty()) {
-        return executeQueryText(prepared.sql, params, with_pagination, total, sink, count_cache);
+        return executeQueryText(prepared.sql, params, with_pagination, total, sink, count_cache, row_cap);
     }
     return executeQueryWithBindings(prepared.sql, prepared.bindings, bind_values, params, with_pagination, total,
-                                    sink, count_cache);
+                                    sink, count_cache, row_cap);
 }
 
 QueryResult DatabaseManager::executeCacheQuery(const EndpointConfig& endpoint, const CacheConfig& cacheConfig, std::map<std::string, std::string>& params) 
@@ -2364,11 +2366,17 @@ std::optional<std::int64_t> CountGeneration(QueryExecutor& executor, CountCacheS
 //   * TotalCount::Skip (MCP, `total-count: false`): never; one row past the page tells `next`;
 //   * a DuckLake-cached endpoint (`count_cache`): reused while the catalog's snapshot id is
 //     unchanged (#242, CountCache).
+//
+// `row_cap` (B3): the main query runs as a streaming result, at most row_cap (and, on a page,
+// limit) rows are delivered, one more is read to learn whether there are more, and the stream is
+// closed - DuckDB stops there. A result the cap cut is `truncated`, with total_count -1 (counting
+// would be the full read the cap avoids) and, on a page, `next` at offset + row_cap. A result
+// that ended within the cap goes through the paging rules below like any other.
 template <class Run>
 static QueryResult RunPaginated(QueryExecutor& executor, const std::string& sql,
                                 const std::map<std::string, std::string>& params, bool with_pagination,
                                 DatabaseManager::TotalCount total, const ResultSink* sink,
-                                const CountCacheUse* count_cache, Run&& run) {
+                                const CountCacheUse* count_cache, std::optional<idx_t> row_cap, Run&& run) {
     const PageWindow window = ReadPageWindow(with_pagination, params);
     const bool skip = total == DatabaseManager::TotalCount::Skip;
     std::string page_sql = sql;
@@ -2378,34 +2386,62 @@ static QueryResult RunPaginated(QueryExecutor& executor, const std::string& sql,
                    " OFFSET " + std::to_string(window.offset);
     }
 
-    run(page_sql, "main query");
-    const auto rows = static_cast<int64_t>(executor.rowCount());
+    run(page_sql, "main query", row_cap.has_value());
 
     QueryResult result;
     result.columns = executor.columnNames();
-    const auto take = [&](idx_t max_rows) {
+    const auto take = [&](idx_t max_rows, bool* more) {
         if (sink && sink->reset) {
             sink->reset();
         }
         if (sink) {
             result.streamed = true;
-            result.streamed_rows = QueryResult::streamResult(executor.result, max_rows, *sink);
-        } else {
-            result.data = executor.toJson(max_rows);
+            result.streamed_rows = QueryResult::streamResult(executor.result, max_rows, *sink, more);
+            return result.streamed_rows;
         }
+        result.data = executor.toJson(max_rows, more);
+        return static_cast<idx_t>(result.data.size());
     };
-    if (!with_pagination) {
-        take(static_cast<idx_t>(-1));
-        return result;
-    }
-    if (!window.paged) {
-        take(static_cast<idx_t>(-1));
-        result.total_count = rows;
-        return result;
-    }
 
-    const int64_t shown = std::min(rows, window.limit);
-    take(static_cast<idx_t>(std::max<int64_t>(shown, 0)));
+    int64_t rows = 0;
+    if (row_cap) {
+        idx_t deliver = *row_cap;
+        if (window.paged) {
+            deliver = std::min<idx_t>(deliver, static_cast<idx_t>(std::max<int64_t>(window.limit, 0)));
+        }
+        bool more = false;
+        const idx_t got = take(deliver, &more);
+        executor.closeStream(got + (more ? 1 : 0));
+        if (more && (!window.paged || static_cast<int64_t>(*row_cap) < window.limit)) {
+            result.truncated = true;
+            if (window.paged) {
+                result.next = NextLink(PageWindow{true, static_cast<int64_t>(*row_cap), window.offset}, params);
+            }
+            return result;
+        }
+        // The whole result (or page, plus its probe row) was read: the usual rules apply.
+        rows = static_cast<int64_t>(got) + (more ? 1 : 0);
+        if (!with_pagination) {
+            return result;
+        }
+        if (!window.paged) {
+            result.total_count = rows;
+            return result;
+        }
+    } else {
+        rows = static_cast<int64_t>(executor.rowCount());
+        if (!with_pagination) {
+            take(static_cast<idx_t>(-1), nullptr);
+            return result;
+        }
+        if (!window.paged) {
+            take(static_cast<idx_t>(-1), nullptr);
+            result.total_count = rows;
+            return result;
+        }
+        const int64_t shown = std::min(rows, window.limit);
+        take(static_cast<idx_t>(std::max<int64_t>(shown, 0)), nullptr);
+    }
     const bool short_page = rows < window.limit && (rows > 0 || window.offset == 0);
     if (skip) {
         if (rows > window.limit) {
@@ -2441,7 +2477,7 @@ static QueryResult RunPaginated(QueryExecutor& executor, const std::string& sql,
             result.total_count = *known;
         } else {
             // Same connection: the page result is already converted.
-            run("SELECT COUNT(*) FROM (" + sql + ") AS subquery", "count query");
+            run("SELECT COUNT(*) FROM (" + sql + ") AS subquery", "count query", false);
             if (executor.rowCount() > 0) {
                 result.total_count = duckdb_value_int64(&executor.result, 0, 0);
                 if (generation) {
@@ -2461,12 +2497,13 @@ QueryResult DatabaseManager::executeQueryWithBindings(
     const std::vector<PreparedBindingSpec>& bindings,
     const std::map<std::string, std::string>& bind_values,
     const std::map<std::string, std::string>& for_template_params,
-    bool with_pagination, TotalCount total, const ResultSink* sink, const CountCacheUse* count_cache)
+    bool with_pagination, TotalCount total, const ResultSink* sink, const CountCacheUse* count_cache,
+    std::optional<idx_t> row_cap)
 {
     auto executor = createQueryExecutor();
-    return RunPaginated(executor, sql, for_template_params, with_pagination, total, sink, count_cache,
-                        [&](const std::string& query, const char* what) {
-                            executor.executeWithBindings(query, bindings, bind_values, what);
+    return RunPaginated(executor, sql, for_template_params, with_pagination, total, sink, count_cache, row_cap,
+                        [&](const std::string& query, const char* what, bool streaming) {
+                            executor.executeWithBindings(query, bindings, bind_values, what, streaming);
                         });
 }
 
@@ -2479,10 +2516,12 @@ QueryResult DatabaseManager::executeQuery(const std::string& query,
 QueryResult DatabaseManager::executeQueryText(const std::string& query,
                                               const std::map<std::string, std::string>& params,
                                               bool with_pagination, TotalCount total, const ResultSink* sink,
-                                              const CountCacheUse* count_cache) {
+                                              const CountCacheUse* count_cache, std::optional<idx_t> row_cap) {
     auto executor = createQueryExecutor();
-    return RunPaginated(executor, query, params, with_pagination, total, sink, count_cache,
-                        [&](const std::string& sql, const char* what) { executor.execute(sql, what); });
+    return RunPaginated(executor, query, params, with_pagination, total, sink, count_cache, row_cap,
+                        [&](const std::string& sql, const char* what, bool streaming) {
+                            executor.execute(sql, what, streaming);
+                        });
 }
 
 WriteResult DatabaseManager::executeWrite(const EndpointConfig& endpoint, std::map<std::string, std::string>& params) {

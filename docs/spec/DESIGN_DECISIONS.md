@@ -814,6 +814,33 @@ runs); a local `flapi.yaml` with a remote
 `src/external_access_policy.cpp`, `src/config_manager.cpp` (`parseDuckDBHardeningConfig`), `src/main.cpp`;
 tests `test/integration/test_external_access.py`.
 
+## 15. Row Caps Stop the Query (B3)
+
+**Decision:** `mcp-tool.response.max-rows` and `mcp-resource.response.max-rows` are applied while the result is
+read. The capped query runs as a DuckDB streaming result (`duckdb_pending_prepared_streaming` +
+`duckdb_execute_pending`); `QueryResult::streamResult` delivers at most max-rows rows, reads one more to learn
+whether there are more, and `QueryExecutor::closeStream()` destroys the result, which stops the statement.
+
+**Why not `LIMIT max-rows + 1` around the SQL:** REST pages already wrap the query in `LIMIT/OFFSET` text, and that
+stays. A second wrapper for the cap would compose with it in string form and with every template quirk (a trailing
+`-- comment`, several statements). The streaming result needs no rewrite, keeps multi-statement templates working
+(every statement but the last runs to completion first, as `duckdb_query` runs them), and the C API documents that
+destroying an unfinished streaming read just stops it. What LIMIT would add is a planner hint: a sorted query becomes
+a top-N. Under a cap, a query that must see every row first (`ORDER BY`, aggregates) still does that work.
+
+**Why the extra row:** without it, a result of exactly max-rows rows cannot be told from a cut one.
+
+**Why no total:** counting the rows is the full read the cap avoids. A cut result has `total_count` -1, and a capped
+`resources/read` reports `_meta: {truncated, max_rows}` without the `row_count` it used to have.
+
+**Observability:** the DB span of a streaming query stays open until the stream closes, so its latency, returned rows
+(the rows read, probe included) and profiling metrics describe the read that happened. The executor stays registered
+for `interruptActiveExecutor` (#111) while the stream is open: the work happens in the fetches.
+
+**Code:** `src/query_executor.cpp` (`executePrepared(..., streaming)`, `streamLastOf`, `closeStream`, `DriveChunks`),
+`src/database_manager.cpp` (`RunPaginated`'s `row_cap`), `src/mcp_tool_handler.cpp`, `src/mcp_route_handlers.cpp`;
+tests `test/integration/test_row_cap_at_execution.py`, `test/integration/test_embed_host.py`.
+
 ## Summary
 
 These design decisions prioritize:
@@ -827,5 +854,6 @@ These design decisions prioritize:
 8. **Elasticity** - Nothing heavy on the boot path; batch data is produced once and read in place (#11)
 9. **Honesty** - A key that is configured is enforced, or warns that it is not (#12)
 10. **Least privilege** - Templates from a remote origin reach only what the deployment uses (#14)
+11. **Bounded work** - A row cap bounds the query, not only the answer (#15)
 
 For implementation details, see the [component documentation](./components/).

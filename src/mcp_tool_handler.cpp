@@ -395,6 +395,12 @@ MCPToolExecutionResult MCPToolHandler::executeToolImpl(const MCPToolCallRequest&
         std::unordered_map<std::string, std::string> metadata;
         metadata["tool_name"] = request.tool_name;
         metadata["query_rows"] = std::to_string(query_result.rowCount());
+        // B3: a capped tool says whether the cap cut its rows (structuredContent.truncated).
+        if (endpoint_config->mcp_tool && endpoint_config->mcp_tool->response.max_rows &&
+            !endpoint_config->mcp_tool->response.sample) {
+            metadata[kTruncatedMetadataKey] = query_result.truncated ? "true" : "false";
+            metadata[kMaxRowsMetadataKey] = std::to_string(*endpoint_config->mcp_tool->response.max_rows);
+        }
         metadata["execution_time_ms"] = "0"; // Simplified
         if (shaped) {
             metadata["response_shaped"] = "true";
@@ -617,7 +623,15 @@ QueryResult MCPToolHandler::executeQueryWithEndpoint(const EndpointConfig& endpo
         QueryResult::appendRow(row, columns, text);
         first = false;
     };
-    auto result = db_manager->executeQuery(endpoint_config, params, true, DatabaseManager::TotalCount::Skip, &sink);
+    // B3: `response.max-rows` caps the read itself - the query streams and stops after max-rows + 1
+    // rows. `sample: true` reports the row count of the whole result, so it reads uncapped.
+    std::optional<idx_t> row_cap;
+    if (endpoint_config.mcp_tool && endpoint_config.mcp_tool->response.max_rows &&
+        !endpoint_config.mcp_tool->response.sample) {
+        row_cap = static_cast<idx_t>(*endpoint_config.mcp_tool->response.max_rows);
+    }
+    auto result = db_manager->executeQuery(endpoint_config, params, true, DatabaseManager::TotalCount::Skip, &sink,
+                                           row_cap);
     text += ']';
     result.streamed_json = std::move(text);
     return result;

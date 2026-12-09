@@ -54,6 +54,12 @@ ENDPOINTS = {
         "    validators:\n      - type: int\n        min: 1\n"
     ),
     "filtered.sql": "SELECT r.range AS v FROM range(200000) r WHERE r.range = {{ params.id }}\n",
+    # B3: a capped tool streams its result; the DB span stays open until the stream closes.
+    "capped.yaml": (
+        "template-source: capped.sql\nconnection: [inmem]\n"
+        "mcp-tool:\n  name: capped_tool\n  description: Capped\n  response:\n    max-rows: 5\n"
+    ),
+    "capped.sql": "SELECT r.range AS v, md5(r.range::VARCHAR) AS h FROM range(10000000) r\n",
 }
 
 
@@ -173,3 +179,20 @@ class TestDbProfiling:
             db = _db_spans(server, parent)
             assert db, "an MCP tools/call produced no DB span"
             assert "flapi.db.latency_ms" in db[0].attributes
+
+    def test_a_capped_streaming_tool_call_is_profiled_and_counts_the_rows_read(self):
+        # B3: max-rows streams the result and closes it early. The DB span must still end
+        # with the profiling summary and the rows actually read (5 shown + 1 probe).
+        for server in _server("summary"):
+            r = requests.post(
+                f"{server.base_url}/mcp/jsonrpc",
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                      "params": {"name": "capped_tool", "arguments": {}}},
+                timeout=15)
+            assert r.status_code == 200, r.text
+            assert r.json()["result"]["structuredContent"]["truncated"] is True
+
+            parent = server.wait_for_server_span(name="tools/call capped_tool")
+            db = [s for s in _db_spans(server, parent) if "flapi.db.latency_ms" in s.attributes]
+            assert db, "a capped MCP tools/call produced no profiled DB span"
+            assert db[0].attributes["db.response.returned_rows"] == 6

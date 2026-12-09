@@ -96,6 +96,15 @@ def write_project(root, parquet_path):
             "    validators:\n      - type: int\n        min: 0\n        max: 100000000\n"
             f"mcp-tool:\n  name: n_tool\n  description: n rows\n  response:\n    max-rows: {CAP}\n"
         ),
+        # Fails at row `fail_at`: past the cap the stream is closed before DuckDB gets there.
+        "boom.sql": "SELECT CASE WHEN i < {{ params.fail_at }} THEN i ELSE error('boom') END AS id "
+                    "FROM range(10000000) t(i)\n",
+        "boom.yaml": (
+            "template-source: boom.sql\nconnection: [c]\n"
+            "request:\n  - field-name: fail_at\n    field-in: query\n    required: true\n"
+            "    validators:\n      - type: int\n        min: 0\n        max: 100000000\n"
+            f"mcp-tool:\n  name: boom_tool\n  description: fails at fail_at\n  response:\n    max-rows: {CAP}\n"
+        ),
         "small.yaml": (
             "url-path: /small\nmethod: GET\ntemplate-source: n.sql\nconnection: [c]\n"
             "request:\n  - field-name: n\n    field-in: query\n    required: true\n"
@@ -238,6 +247,26 @@ def test_a_capped_tool_still_pages_with_limit_and_offset(server):
     rows = tool_rows(result := call_tool(server.base, "n_tool", {"n": 1000, "limit": 10, "offset": 20}))
     assert [r["id"] for r in rows] == list(range(20, 30))
     assert_tool_truncated(result, False)   # the page, not the cap, bounded it
+
+
+def test_a_page_larger_than_the_cap_is_cut_by_the_cap(server):
+    rows = tool_rows(result := call_tool(server.base, "n_tool", {"n": 1000, "limit": 500, "offset": 3}))
+    assert [r["id"] for r in rows] == list(range(3, 3 + CAP))
+    assert_tool_truncated(result, True)
+
+
+def test_an_error_past_the_cap_is_never_reached(server):
+    rows = tool_rows(call_tool(server.base, "boom_tool", {"fail_at": 5_000_000}))
+    assert len(rows) == CAP
+
+
+def test_an_error_within_the_cap_is_a_tool_error(server):
+    """A streaming result reports a runtime error only when a fetch fails; it must not
+    turn into a short, successful answer."""
+    result = call_tool(server.base, "boom_tool", {"fail_at": 10})
+    assert result.get("isError") is True, result
+    # And the connection is usable afterwards.
+    assert len(tool_rows(call_tool(server.base, "small_tool", {"n": 2}))) == 2
 
 
 def test_the_process_serves_on_after_a_capped_call(server):

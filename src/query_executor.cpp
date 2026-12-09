@@ -235,10 +235,7 @@ QueryExecutor::QueryExecutor(duckdb_database db, const std::optional<std::string
 }
 
 QueryExecutor::~QueryExecutor() {
-    if (has_result) {
-        duckdb_destroy_result(&result);
-        has_result = false;
-    }
+    releaseResult();
     if (borrowed_) {
         t_pooled.in_use = false;
         if (t_pooled.dirty || profiling_enabled_ ||
@@ -544,20 +541,21 @@ void QueryExecutor::attachProfilingMetrics(SpanScope& span) const {
     // `info` is owned by the connection - there is no duckdb_destroy_profiling_info.
 }
 
-void QueryExecutor::execute(const std::string& query, const std::string& context) {
+void QueryExecutor::execute(const std::string& query, const std::string& context, bool streaming) {
     // HTTP requests this query makes - on any DuckDB thread - belong to the
     // ambient flAPI request (#252). A no-op unless the HTTP request log is on.
     HttpRequestAttributionGuard attribute_http(conn);
-    if (has_result) {
-        duckdb_destroy_result(&result);
-        has_result = false;
-    }
+    releaseResult();
     if (borrowed_) {
         if (duckdb_prepared_statement stmt = cachedPrepare(query)) {
-            executePrepared(stmt, context);
+            executePrepared(stmt, context, streaming);
             return;
         }
         t_pooled.dirty = true;   // not a cacheable SELECT: it may change the session
+    }
+    if (streaming) {
+        streamLastOf(query, context);
+        return;
     }
     
     SpanScope span = startDbSpan(context, query);
@@ -589,12 +587,9 @@ void QueryExecutor::execute(const std::string& query, const std::string& context
 }
 
 void QueryExecutor::executePrepared(duckdb_prepared_statement stmt,
-                                    const std::string& context) {
+                                    const std::string& context, bool streaming) {
     HttpRequestAttributionGuard attribute_http(conn);   // see execute()
-    if (has_result) {
-        duckdb_destroy_result(&result);
-        has_result = false;
-    }
+    releaseResult();
 
     // The span lives HERE, not in executeWithBindings, because this is the one
     // choke point both callers pass through - executeWithBindings delegates to
@@ -604,7 +599,29 @@ void QueryExecutor::executePrepared(duckdb_prepared_statement stmt,
     enableProfilingIfRequested(span);
 
     duckdb_state pstate;
-    {
+    if (streaming) {
+        // B3: a pending streaming statement, executed to a result that produces rows only as
+        // they are fetched. The executor stays registered for interrupts (#111) while the
+        // stream is open - the work happens in the fetches, after this returns.
+        registerActiveExecutor(std::this_thread::get_id(), this);
+        duckdb_pending_result pending = nullptr;
+        pstate = duckdb_pending_prepared_streaming(stmt, &pending);
+        if (pstate == DuckDBError) {
+            const char* err = duckdb_pending_error(pending);
+            std::string error_message = ExplainExternalAccessError(err ? err : "(no detail)");
+            duckdb_destroy_pending(&pending);
+            unregisterActiveExecutor(std::this_thread::get_id());
+            DatabaseHealth::NoteDatabaseError(error_message);
+            span.setError("query_failed");
+            std::string context_msg = context.empty() ? "" : " during " + context;
+            throw std::runtime_error("Prepared statement execution failed" + context_msg + ": " + error_message);
+        }
+        pstate = duckdb_execute_pending(pending, &result);
+        duckdb_destroy_pending(&pending);
+        if (pstate == DuckDBError || !duckdb_result_is_streaming(result)) {
+            unregisterActiveExecutor(std::this_thread::get_id());
+        }
+    } else {
         ActiveExecGuard guard(this);
         pstate = duckdb_execute_prepared(stmt, &result);
     }
@@ -619,11 +636,84 @@ void QueryExecutor::executePrepared(duckdb_prepared_statement stmt,
         throw std::runtime_error("Prepared statement execution failed" + context_msg + ": " + error_message);
     }
     has_result = true;
+    if (streaming && duckdb_result_is_streaming(result)) {
+        // Rows and profiling are known when the stream closes: closeStream() ends the span.
+        streaming_ = true;
+        stream_thread_ = std::this_thread::get_id();
+        stream_span_ = std::move(span);
+        return;
+    }
     if (span) {
         span.setAttr(semconv::db::kReturnedRows,
                      static_cast<std::int64_t>(duckdb_row_count(&result)));
         attachProfilingMetrics(span);
     }
+}
+
+void QueryExecutor::closeStream(idx_t rows_read) {
+    if (!streaming_) {
+        return;
+    }
+    // Destroying an unfinished streaming result aborts the statement; for a read that only
+    // means DuckDB stops producing rows and frees what the pipelines hold.
+    duckdb_destroy_result(&result);
+    has_result = false;
+    streaming_ = false;
+    unregisterActiveExecutor(stream_thread_);
+    SpanScope span = std::move(stream_span_);
+    if (span) {
+        span.setAttr(semconv::db::kReturnedRows, static_cast<std::int64_t>(rows_read));
+        attachProfilingMetrics(span);
+    }
+}
+
+void QueryExecutor::releaseResult() {
+    if (streaming_) {
+        closeStream(0);
+        return;
+    }
+    if (has_result) {
+        duckdb_destroy_result(&result);
+        has_result = false;
+    }
+}
+
+// A streaming execute() of SQL text that is not a cached prepared statement: every statement
+// but the last runs to completion (as duckdb_query would run them), the last one streams.
+void QueryExecutor::streamLastOf(const std::string& query, const std::string& context) {
+    duckdb_extracted_statements extracted = nullptr;
+    const idx_t count = duckdb_extract_statements(conn, query.c_str(), &extracted);
+    std::string context_msg = context.empty() ? "" : " during " + context;
+    if (count == 0) {
+        const char* err = duckdb_extract_statements_error(extracted);
+        std::string error_message = err ? err : "no statement to execute";
+        duckdb_destroy_extracted(&extracted);
+        DatabaseHealth::NoteDatabaseError(error_message);
+        throw std::runtime_error("Query execution failed" + context_msg + ": " + error_message);
+    }
+    try {
+        for (idx_t i = 0; i < count; ++i) {
+            duckdb_prepared_statement stmt = nullptr;
+            if (duckdb_prepare_extracted_statement(conn, extracted, i, &stmt) == DuckDBError) {
+                const char* err = duckdb_prepare_error(stmt);
+                std::string error_message = ExplainExternalAccessError(err ? err : "(no detail)");
+                duckdb_destroy_prepare(&stmt);
+                DatabaseHealth::NoteDatabaseError(error_message);
+                throw std::runtime_error("Query execution failed" + context_msg + ": " + error_message);
+            }
+            try {
+                executePrepared(stmt, context, i + 1 == count);
+            } catch (...) {
+                duckdb_destroy_prepare(&stmt);
+                throw;
+            }
+            duckdb_destroy_prepare(&stmt);
+        }
+    } catch (...) {
+        duckdb_destroy_extracted(&extracted);
+        throw;
+    }
+    duckdb_destroy_extracted(&extracted);
 }
 
 namespace {
@@ -689,7 +779,7 @@ void bindOne(duckdb_prepared_statement stmt,
 void QueryExecutor::executeWithBindings(const std::string& sql,
                                         const std::vector<PreparedBindingSpec>& bindings,
                                         const std::map<std::string, std::string>& values,
-                                        const std::string& context) {
+                                        const std::string& context, bool streaming) {
     HttpRequestAttributionGuard attribute_http(conn);   // see execute(); covers the prepare too
     if (borrowed_) {
         if (duckdb_prepared_statement cached = cachedPrepare(sql)) {
@@ -707,7 +797,7 @@ void QueryExecutor::executeWithBindings(const std::string& sql,
                 }
                 bindOne(cached, spec.position + 1, outcome.value, spec);
             }
-            executePrepared(cached, context);
+            executePrepared(cached, context, streaming);
             return;
         }
         t_pooled.dirty = true;
@@ -740,7 +830,7 @@ void QueryExecutor::executeWithBindings(const std::string& sql,
             // DuckDB parameter indexes are 1-based.
             bindOne(stmt, spec.position + 1, outcome.value, spec);
         }
-        executePrepared(stmt, context);
+        executePrepared(stmt, context, streaming);
     } catch (...) {
         duckdb_destroy_prepare(&stmt);
         throw;
@@ -748,12 +838,12 @@ void QueryExecutor::executeWithBindings(const std::string& sql,
     duckdb_destroy_prepare(&stmt);
 }
 
-crow::json::wvalue QueryExecutor::toJson(idx_t max_rows) const {
+crow::json::wvalue QueryExecutor::toJson(idx_t max_rows, bool* more) const {
     if (!has_result) {
         throw std::runtime_error("No result available - execute query first");
     }
 
-    return QueryResult::convertResultToJson(result, max_rows);
+    return QueryResult::convertResultToJson(result, max_rows, more);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -961,8 +1051,61 @@ void appendEscaped(const char* s, idx_t n, std::string& out) {
 
 }  // namespace
 
+namespace {
+
+// The next chunk of `result`, NULL at its end. A streaming result reports a failure (a cast
+// error in row 5M, an interrupt) only here, as a NULL chunk with an error set.
+duckdb_data_chunk FetchChunk(duckdb_result& result) {
+    duckdb_data_chunk chunk = duckdb_fetch_chunk(result);
+    if (chunk == NULL) {
+        if (const char* err = duckdb_result_error(&result)) {
+            std::string error_message = ExplainExternalAccessError(err);
+            DatabaseHealth::NoteDatabaseError(error_message);
+            throw std::runtime_error("Query execution failed while reading the result: " + error_message);
+        }
+    }
+    return chunk;
+}
+
+// Hands `deliver(chunk, rows, delivered_before)` the rows of each chunk until `max_rows` rows
+// went out, then stops fetching. `more`: whether a row past `max_rows` exists - the rest of the
+// last chunk, else one more fetch (B3: a row cap reads max_rows + 1 rows, not the result).
+template <class Deliver>
+idx_t DriveChunks(duckdb_result& result, idx_t max_rows, bool* more, Deliver&& deliver) {
+    idx_t delivered = 0;
+    bool past = false;
+    while (delivered < max_rows) {
+        duckdb_data_chunk chunk = FetchChunk(result);
+        if (chunk == NULL) {
+            break;
+        }
+        const idx_t size = duckdb_data_chunk_get_size(chunk);
+        const idx_t take = std::min<idx_t>(size, max_rows - delivered);
+        if (take > 0) {
+            deliver(chunk, take, delivered);
+        }
+        delivered += take;
+        past = take < size;
+        duckdb_destroy_data_chunk(&chunk);
+    }
+    if (more != nullptr) {
+        while (!past && delivered >= max_rows) {
+            duckdb_data_chunk chunk = FetchChunk(result);
+            if (chunk == NULL) {
+                break;
+            }
+            past = duckdb_data_chunk_get_size(chunk) > 0;
+            duckdb_destroy_data_chunk(&chunk);
+        }
+        *more = past;
+    }
+    return delivered;
+}
+
+}  // namespace
+
 idx_t QueryResult::streamResultAsJsonText(const duckdb_result& const_result, const std::vector<std::string>& names,
-                                          idx_t max_rows, std::string& out) {
+                                          idx_t max_rows, std::string& out, bool* more) {
     auto& result = const_cast<duckdb_result&>(const_result);
     const idx_t cols = names.size();
     std::vector<CellKind> kinds(cols);
@@ -979,17 +1122,14 @@ idx_t QueryResult::streamResultAsJsonText(const duckdb_result& const_result, con
     std::vector<const void*> data(cols);
     std::vector<uint64_t*> validity(cols);
 
-    idx_t delivered = 0;
-    duckdb_data_chunk chunk;
-    while ((chunk = duckdb_fetch_chunk(result)) != NULL) {
-        const idx_t row_count = duckdb_data_chunk_get_size(chunk);
+    return DriveChunks(result, max_rows, more, [&](duckdb_data_chunk chunk, idx_t row_count, idx_t before) {
         for (idx_t c = 0; c < cols; ++c) {
             vectors[c] = duckdb_data_chunk_get_vector(chunk, c);
             data[c] = duckdb_vector_get_data(vectors[c]);
             validity[c] = duckdb_vector_get_validity(vectors[c]);
         }
-        for (idx_t row = 0; row < row_count && delivered < max_rows; row++, delivered++) {
-            if (delivered > 0) {
+        for (idx_t row = 0; row < row_count; row++) {
+            if (before + row > 0) {
                 out += ',';
             }
             for (idx_t c = 0; c < cols; ++c) {
@@ -1083,12 +1223,10 @@ idx_t QueryResult::streamResultAsJsonText(const duckdb_result& const_result, con
             }
             out += '}';
         }
-        duckdb_destroy_data_chunk(&chunk);
-    }
-    return delivered;
+    });
 }
 
-idx_t QueryResult::streamResult(const duckdb_result& result, idx_t max_rows, const ResultSink& sink) {
+idx_t QueryResult::streamResult(const duckdb_result& result, idx_t max_rows, const ResultSink& sink, bool* more) {
     auto [names, types] = extractNamesAndTypes(const_cast<duckdb_result&>(result));
     if (sink.begin) {
         sink.begin(names);
@@ -1099,32 +1237,26 @@ idx_t QueryResult::streamResult(const duckdb_result& result, idx_t max_rows, con
         std::vector<std::string> sorted = names;
         std::sort(sorted.begin(), sorted.end());
         if (std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end()) {
-            return streamResultAsJsonText(result, names, max_rows, *sink.json_rows);
+            return streamResultAsJsonText(result, names, max_rows, *sink.json_rows, more);
         }
-        idx_t delivered = 0;
-        duckdb_data_chunk chunk;
-        while ((chunk = duckdb_fetch_chunk(const_cast<duckdb_result&>(result))) != NULL) {
-            const idx_t row_count = duckdb_data_chunk_get_size(chunk);
-            for (idx_t row_idx = 0; row_idx < row_count && delivered < max_rows; row_idx++, delivered++) {
+        return DriveChunks(const_cast<duckdb_result&>(result), max_rows, more,
+                           [&](duckdb_data_chunk chunk, idx_t row_count, idx_t before) {
+            for (idx_t row_idx = 0; row_idx < row_count; row_idx++) {
                 crow::json::wvalue row;
                 for (idx_t col_idx = 0; col_idx < names.size(); col_idx++) {
                     auto vector = duckdb_data_chunk_get_vector(chunk, col_idx);
                     row[names[col_idx]] = convertVectorEntryToJson(vector, row_idx);
                 }
-                if (delivered > 0) {
+                if (before + row_idx > 0) {
                     *sink.json_rows += ',';
                 }
                 appendRow(row, names, *sink.json_rows);
             }
-            duckdb_destroy_data_chunk(&chunk);
-        }
-        return delivered;
+        });
     }
-    idx_t delivered = 0;
-    duckdb_data_chunk chunk;
-    while ((chunk = duckdb_fetch_chunk(const_cast<duckdb_result&>(result))) != NULL) {
-        const idx_t row_count = duckdb_data_chunk_get_size(chunk);
-        for (idx_t row_idx = 0; row_idx < row_count && delivered < max_rows; row_idx++, delivered++) {
+    return DriveChunks(const_cast<duckdb_result&>(result), max_rows, more,
+                       [&](duckdb_data_chunk chunk, idx_t row_count, idx_t) {
+        for (idx_t row_idx = 0; row_idx < row_count; row_idx++) {
             crow::json::wvalue row;
             for (idx_t col_idx = 0; col_idx < names.size(); col_idx++) {
                 auto vector = duckdb_data_chunk_get_vector(chunk, col_idx);
@@ -1132,29 +1264,27 @@ idx_t QueryResult::streamResult(const duckdb_result& result, idx_t max_rows, con
             }
             sink.row(row);
         }
-        duckdb_destroy_data_chunk(&chunk);
-    }
-    return delivered;
+    });
 }
 
 void QueryResult::appendRow(const crow::json::wvalue& row, const std::vector<std::string>& columns, std::string& out) {
     appendJson(row, out, columns.empty() ? nullptr : &columns, true);
 }
 
-crow::json::wvalue QueryResult::convertResultToJson(const duckdb_result& result, idx_t max_rows) {
+crow::json::wvalue QueryResult::convertResultToJson(const duckdb_result& result, idx_t max_rows, bool* more) {
     auto [names, types] = extractNamesAndTypes(const_cast<duckdb_result&>(result));
 
     std::vector<crow::json::wvalue> rows;
-    duckdb_data_chunk chunk;
-    while ((chunk = duckdb_fetch_chunk(const_cast<duckdb_result&>(result))) != NULL) {
-        for (auto &row : QueryResult::convertChunkToJson(names, chunk)) {
+    DriveChunks(const_cast<duckdb_result&>(result), max_rows, more,
+                [&](duckdb_data_chunk chunk, idx_t row_count, idx_t) {
+        for (idx_t row_idx = 0; row_idx < row_count; row_idx++) {
+            crow::json::wvalue row;
+            for (idx_t col_idx = 0; col_idx < names.size(); col_idx++) {
+                row[names[col_idx]] = convertVectorEntryToJson(duckdb_data_chunk_get_vector(chunk, col_idx), row_idx);
+            }
             rows.push_back(std::move(row));
         }
-        duckdb_destroy_data_chunk(&chunk);
-    }
-    if (rows.size() > max_rows) {
-        rows.resize(max_rows);
-    }
+    });
     crow::json::wvalue out;
     out = std::move(rows);   // crow has no list&& constructor; the copying one deep-copied every row
     return out;

@@ -603,6 +603,25 @@ Tools without `allowed-roles` are denied — this is the secure-by-default stanc
 
 **Response shaping:** the tool's `mcp-tool.response` block (see [CONFIG_REFERENCE § 2.6](./CONFIG_REFERENCE.md#26-mcp-configuration)) applies redaction, row-count caps, or summary-only sampling to the result before it enters the content block.
 
+**`max-rows` stops the query.** The cap is applied while the result is read, not to a finished
+result: flAPI fetches `max-rows` + 1 rows from a streaming result (the extra row says whether rows
+were cut) and closes it, which stops DuckDB. A tool over a 10M-row source answers in milliseconds
+with bounded memory. A capped tool's result says whether it was cut:
+
+```json
+{
+  "content": [{"type": "text", "text": "[...100 rows...]",
+               "_meta": {"truncated": true, "max_rows": 100}}],
+  "structuredContent": {"rows": [...], "row_count": 100, "truncated": true}
+}
+```
+
+`structuredContent.truncated` is present on every result of a tool with `max-rows` (`false` when the
+rows fit; exactly `max-rows` rows is not truncated); `_meta` is on the text block only when rows were
+cut, the same `_meta` a capped `resources/read` carries. A tool without `max-rows` has neither. With
+`limit`/`offset` arguments the page is read the same way, and `truncated` is `true` only when
+`max-rows` (not the page size) cut it. `sample: true` reads the whole result, uncapped, to count it.
+
 #### 4.4.1 Dry-run mode
 
 Set `arguments._dryRun: true` to run the validate → render → plan pipeline without executing the query. Useful for:
@@ -737,9 +756,10 @@ unvalidated - a `{{{ params.id }}}` was open to injection on this surface only. 
 
 **The result is shaped.** `mcp-resource.response` takes `max-rows` and `redact-columns` like
 `mcp-tool.response`; without it the same file's `mcp-tool.response` applies, and `max-rows` defaults
-to **1000**. A capped read says so on the content item:
-`"_meta": {"truncated": true, "row_count": 16282, "max_rows": 1000}`. An empty result is
-`"text": "[]"` (it was a `-32603` internal error).
+to **1000**. The cap applies while the result is read: flAPI reads `max-rows` + 1 rows and stops the
+query. A capped read says so on the content item: `"_meta": {"truncated": true, "max_rows": 1000}`.
+There is no `row_count` total any more: counting the rows would be the full read the cap avoids. An
+empty result is `"text": "[]"` (it was a `-32603` internal error).
 
 > **Implementation:** `src/mcp_route_handlers.cpp`, `src/mcp_content_types.cpp` | **Tests:** `test/integration/test_mcp_integration.py`, `test/integration/test_cluster_e2_config_mcp.py`
 

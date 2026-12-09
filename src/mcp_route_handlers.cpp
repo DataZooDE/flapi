@@ -289,10 +289,26 @@ std::string mcpAuthFailureError(const crow::request& http_req, const std::string
 // JSON, as structuredContent too. The rows go in as the TEXT the tool handler
 // produced (columns in SELECT/RETURNING order, shortest doubles); routing them
 // through a wvalue scrambled the keys of every row object.
-std::string toolSuccessResultJson(const std::string& result_text) {
+//
+// B3: a tool with `response.max-rows` carries structuredContent.truncated, and when the cap cut
+// its rows, `_meta: {truncated, max_rows}` on the text block - what a capped resources/read
+// carries on its content item.
+std::string toolSuccessResultJson(const std::string& result_text,
+                                  const std::unordered_map<std::string, std::string>& metadata = {}) {
+    const auto truncated_it = metadata.find(kTruncatedMetadataKey);
+    const bool capped = truncated_it != metadata.end();
+    const bool truncated = capped && truncated_it->second == "true";
     mcp::ContentResponse content_response;
     content_response.addText(result_text);
-    std::string out = content_response.toJson().dump();
+    crow::json::wvalue envelope = content_response.toJson();
+    if (truncated) {
+        envelope["content"][0]["_meta"]["truncated"] = true;
+        const auto max_rows = metadata.find(kMaxRowsMetadataKey);
+        if (max_rows != metadata.end()) {
+            envelope["content"][0]["_meta"]["max_rows"] = static_cast<int64_t>(std::stoll(max_rows->second));
+        }
+    }
+    std::string out = envelope.dump();
     const auto rows = crow::json::load(result_text);
     if (!rows) {
         return out;
@@ -300,6 +316,9 @@ std::string toolSuccessResultJson(const std::string& result_text) {
     std::string structured = "{\"rows\":" + result_text;
     if (rows.t() == crow::json::type::List) {
         structured += ",\"row_count\":" + std::to_string(rows.size());
+    }
+    if (capped) {
+        structured += truncated ? ",\"truncated\":true" : ",\"truncated\":false";
     }
     structured += '}';
     const auto close = out.find_last_of('}');
@@ -767,7 +786,7 @@ void MCPRouteHandlers::registerRoutes(flapi::FlapiApp& app, int port) {
 }
 
 void MCPRouteHandlers::cacheOutputSchemaFromRows(const std::string& tool_name,
-                                                const std::string& rows_json) const {
+                                                const std::string& rows_json, bool capped) const {
     {
         std::lock_guard<std::mutex> lock(output_schema_mu_);
         if (output_schema_cache_.count(tool_name)) {
@@ -812,6 +831,9 @@ void MCPRouteHandlers::cacheOutputSchemaFromRows(const std::string& tool_name,
     schema["properties"]["rows"]["items"]["type"] = "object";
     schema["properties"]["rows"]["items"]["properties"] = std::move(row_props);
     schema["properties"]["row_count"]["type"] = "integer";
+    if (capped) {
+        schema["properties"]["truncated"]["type"] = "boolean";   // B3: response.max-rows cut the rows
+    }
 
     std::lock_guard<std::mutex> lock(output_schema_mu_);
     output_schema_cache_.emplace(tool_name, schema.dump());
@@ -1761,7 +1783,7 @@ MCPResponse MCPRouteHandlers::handleToolsCallRequest(const MCPRequest& request, 
                         });
                         auto r = handler->executeTool(tool_request);
                         if (r.success) {
-                            return toolSuccessResultJson(r.result);
+                            return toolSuccessResultJson(r.result, r.metadata);
                         }
                         mcp::ContentResponse cr;
                         cr.addText(r.error_message);
@@ -1834,13 +1856,14 @@ MCPResponse MCPRouteHandlers::handleToolsCallRequest(const MCPRequest& request, 
                         content_response.setStructuredContent(std::move(structured));
                         response.result = content_response.toJson().dump();
                     } else {
-                        response.result = toolSuccessResultJson(result.result);
+                        response.result = toolSuccessResultJson(result.result, result.metadata);
                     }
                     // Learn this tool's outputSchema from the real result columns
                     // so a subsequent tools/list can advertise it - never from a
                     // dry-run preview, whose shape is not the tool's.
                     if (!is_dry_run) {
-                        cacheOutputSchemaFromRows(tool_name, result.result);
+                        cacheOutputSchemaFromRows(tool_name, result.result,
+                                                  result.metadata.count(kTruncatedMetadataKey) > 0);
                     }
                 } else if (result.failure_kind == MCPToolExecutionResult::FailureKind::NotFound) {
                     // Unknown tool is a protocol-level error the model cannot fix.
@@ -2206,7 +2229,14 @@ crow::json::wvalue MCPRouteHandlers::readResourceContent(
             // Execute the query using the same method as tools, binding any
             // params extracted from a URI template.
             std::map<std::string, std::string> query_params = params;
-            auto query_result = db_manager_->executeQuery(resource_config, query_params, false);
+            // Response shaping: mcp-resource.response, else the same file's
+            // mcp-tool.response, and max-rows defaults to a cap either way.
+            // B3: the cap is applied while reading - the query streams and stops
+            // after max-rows + 1 rows - so the total is never known.
+            const auto shape = resourceResponseShape(resource_config);
+            auto query_result = db_manager_->executeQuery(resource_config, query_params, false,
+                                                          DatabaseManager::TotalCount::Skip, nullptr,
+                                                          static_cast<idx_t>(*shape.max_rows));
 
             // An empty result is a valid read ("[]"), not an internal error:
             // it used to throw "Resource query returned no data" -> -32603.
@@ -2214,10 +2244,7 @@ crow::json::wvalue MCPRouteHandlers::readResourceContent(
             const size_t row_count = query_result.data.size();
             std::string result_text = row_count > 0 ? query_result.dumpData() : std::string("[]");
 
-            // Response shaping: mcp-resource.response, else the same file's
-            // mcp-tool.response, and max-rows defaults to a cap either way.
-            const auto shape = resourceResponseShape(resource_config);
-            const bool truncated = shape.max_rows.has_value() && row_count > *shape.max_rows;
+            const bool truncated = query_result.truncated;
             if (!shape.isNoOp() && row_count > 0) {
                 result_text = MCPResponseShaper().shape(result_text, shape);
             }
@@ -2231,7 +2258,6 @@ crow::json::wvalue MCPRouteHandlers::readResourceContent(
                 // Said in the result, not only the log, so the reader knows it
                 // holds a prefix and how to get the rest.
                 content_item["_meta"]["truncated"] = true;
-                content_item["_meta"]["row_count"] = static_cast<int64_t>(row_count);
                 content_item["_meta"]["max_rows"] = static_cast<int64_t>(*shape.max_rows);
             }
 

@@ -41,6 +41,11 @@ struct MCPToolExecutionResult {
     std::unordered_map<std::string, std::string> metadata;
 };
 
+// B3: set on a tool with `response.max-rows` ("true"/"false"), and its cap. The transport puts
+// them into structuredContent.truncated and, when true, the text block's _meta.
+inline constexpr const char* kTruncatedMetadataKey = "truncated";
+inline constexpr const char* kMaxRowsMetadataKey = "max_rows";
+
 struct MCPToolCallRequest {
     std::string tool_name;
     crow::json::wvalue arguments;
