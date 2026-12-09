@@ -99,6 +99,9 @@ public:
     explicit OIDCAuthHandler(const Config& config);
     ~OIDCAuthHandler();
 
+    /// The settings this handler validates with.
+    const Config& config() const { return config_; }
+
     /**
      * Validate an OIDC token (JWT)
      * @param token Authorization header value or raw token

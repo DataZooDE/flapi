@@ -27,6 +27,9 @@ public:
     /// The handler for `config` (provider presets applied), created on first use.
     std::shared_ptr<OIDCAuthHandler> getOrCreate(const OIDCConfig& config);
 
+    /// The map key `config` is stored under (call with provider presets applied).
+    static std::string KeyFor(const OIDCConfig& config);
+
     /// Number of handlers created so far.
     std::size_t size() const;
 

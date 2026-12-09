@@ -49,7 +49,7 @@ std::shared_ptr<OIDCAuthHandler> OIDCHandlerRegistry::getOrCreate(const OIDCConf
         CROW_LOG_ERROR << "OIDC configuration error: " << validation_error;
     }
 
-    const std::string key = config.issuer_url + ":" + config.client_id;
+    const std::string key = KeyFor(config);
 
     // Find-or-create under one lock: unlocked, concurrent first requests each
     // built a handler (each running its own discovery) and inserted into the
@@ -62,6 +62,10 @@ std::shared_ptr<OIDCAuthHandler> OIDCHandlerRegistry::getOrCreate(const OIDCConf
     auto handler = std::make_shared<OIDCAuthHandler>(HandlerConfig(config));
     handlers_[key] = handler;
     return handler;
+}
+
+std::string OIDCHandlerRegistry::KeyFor(const OIDCConfig& config) {
+    return config.issuer_url + ":" + config.client_id;
 }
 
 std::size_t OIDCHandlerRegistry::size() const {
