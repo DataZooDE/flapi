@@ -16,7 +16,11 @@ namespace flapi {
  *
  * AuthMiddleware (REST) and MCPAuthHandler (MCP) each own one. Request
  * threads call getOrCreate() concurrently, so the first requests for an
- * issuer race to create its handler.
+ * issuer race to create its handler: the map is guarded by one mutex and the
+ * handler is created under it, so every thread gets the same instance and
+ * the issuer is discovered once. Creating a handler does no network I/O;
+ * discovery runs later in the handler under its own lock, so a slow issuer
+ * never blocks requests for another one here.
  */
 class OIDCHandlerRegistry {
 public:
@@ -27,6 +31,7 @@ public:
     std::size_t size() const;
 
 private:
+    mutable std::mutex mutex_;
     std::unordered_map<std::string, std::shared_ptr<OIDCAuthHandler>> handlers_;
 };
 

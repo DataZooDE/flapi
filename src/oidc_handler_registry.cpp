@@ -51,6 +51,10 @@ std::shared_ptr<OIDCAuthHandler> OIDCHandlerRegistry::getOrCreate(const OIDCConf
 
     const std::string key = config.issuer_url + ":" + config.client_id;
 
+    // Find-or-create under one lock: unlocked, concurrent first requests each
+    // built a handler (each running its own discovery) and inserted into the
+    // map at once (#289 follow-up). Construction is cheap and does no I/O.
+    std::lock_guard<std::mutex> lock(mutex_);
     auto it = handlers_.find(key);
     if (it != handlers_.end()) {
         return it->second;
@@ -61,6 +65,7 @@ std::shared_ptr<OIDCAuthHandler> OIDCHandlerRegistry::getOrCreate(const OIDCConf
 }
 
 std::size_t OIDCHandlerRegistry::size() const {
+    std::lock_guard<std::mutex> lock(mutex_);
     return handlers_.size();
 }
 
