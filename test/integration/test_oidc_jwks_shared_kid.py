@@ -18,6 +18,7 @@ import http.server
 import json
 import os
 import signal
+import socket
 import subprocess
 import tempfile
 import threading
@@ -137,9 +138,9 @@ class Issuer:
 
 
 class Flapi:
-    def __init__(self, issuer: Issuer, mcp: bool = False):
+    def __init__(self, issuer: Issuer, mcp: bool = False, port: int = 0):
         self.tmp = tempfile.mkdtemp(prefix="flapi_oidc_kid_")
-        self.port = free_port()
+        self.port = port or free_port()
         self.base = f"http://127.0.0.1:{self.port}"
         self.log_path = os.path.join(self.tmp, "server.log")
         os.makedirs(os.path.join(self.tmp, "sqls"))
@@ -244,6 +245,20 @@ def test_an_alg_no_key_with_that_kid_fits_is_refused(server, issuer):
         server.log()[-2000:]
 
 
+def distinct_free_ports(n):
+    """n different free ports: free_port() called from parallel starts can repeat one."""
+    socks = []
+    try:
+        for _ in range(n):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.bind(("127.0.0.1", 0))
+            socks.append(sock)
+        return [sock.getsockname()[1] for sock in socks]
+    finally:
+        for sock in socks:
+            sock.close()
+
+
 CONCURRENT_REQUESTS = 48
 FRESH_SERVERS = 16
 
@@ -260,8 +275,8 @@ def test_concurrent_first_requests_share_one_discovery(issuer, surface):
     """
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(max_workers=FRESH_SERVERS) as pool:
-        servers = list(pool.map(lambda _: Flapi(issuer, mcp=(surface == "mcp")),
-                                range(FRESH_SERVERS)))
+        servers = list(pool.map(lambda port: Flapi(issuer, mcp=(surface == "mcp"), port=port),
+                                distinct_free_ports(FRESH_SERVERS)))
     fetches_per_server = []
     try:
         for round_no, srv in enumerate(servers):
