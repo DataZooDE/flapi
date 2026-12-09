@@ -130,6 +130,7 @@ jobs:
       shell: bash
       run: |
         ./scripts/check_crow_response_fields.py
+        ./scripts/check_embeddable_cmake.py
         ./scripts/check_cxx_standard_uniform.sh build/release
 
     # amd64 only: the guard reads mangled symbols with the runner's own `nm`,

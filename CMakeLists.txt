@@ -116,7 +116,7 @@ if(FLAPI_VERSION_OVERRIDE)
 else()
     execute_process(
         COMMAND git describe --tags --dirty --always
-        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
         OUTPUT_VARIABLE FLAPI_VERSION_STR
         OUTPUT_STRIP_TRAILING_WHITESPACE
         ERROR_QUIET)
@@ -171,10 +171,10 @@ else()
     add_compile_definitions(FLAPI_WITH_TRACING=0)
 endif()
 configure_file(
-    "${CMAKE_SOURCE_DIR}/src/include/flapi_build_config.hpp.in"
-    "${CMAKE_BINARY_DIR}/generated/flapi_build_config.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/include/flapi_build_config.hpp.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/flapi_build_config.hpp"
     @ONLY)
-include_directories("${CMAKE_BINARY_DIR}/generated")
+include_directories("${CMAKE_CURRENT_BINARY_DIR}/generated")
 
 # Compiler flags
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -290,8 +290,8 @@ add_subdirectory(duckdb EXCLUDE_FROM_ALL)
 set(CMAKE_CXX_STANDARD ${FLAPI_CXX_STANDARD})
 
 # Expose DuckDB paths for posthog-telemetry submodule
-set(DUCKDB_SRC_INCLUDE "${CMAKE_SOURCE_DIR}/duckdb/src/include")
-set(DUCKDB_THIRD_PARTY "${CMAKE_SOURCE_DIR}/duckdb/third_party")
+set(DUCKDB_SRC_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/duckdb/src/include")
+set(DUCKDB_THIRD_PARTY "${CMAKE_CURRENT_SOURCE_DIR}/duckdb/third_party")
 add_subdirectory(third_party/posthog-telemetry)
 if(APPLE)
     # DuckDB 2.0's httplib (0.53) reads root certificates from the macOS keychain by default, which
@@ -306,9 +306,9 @@ endif()
 # headers to every consumer here.
 set(DATAZOO_BANNER_TELEMETRY ON CACHE BOOL "" FORCE)
 set(DATAZOO_BANNER_TELEMETRY_INCLUDE_DIR
-    ${CMAKE_SOURCE_DIR}/third_party/posthog-telemetry/include CACHE PATH "" FORCE)
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/posthog-telemetry/include CACHE PATH "" FORCE)
 add_subdirectory(third_party/datazoo-banner)
-include_directories(${CMAKE_SOURCE_DIR}/third_party/datazoo-banner/include)
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/third_party/datazoo-banner/include)
 
 # Include directories
 find_path(JWT_CPP_INCLUDE_DIRS "jwt-cpp/base.h")
@@ -328,12 +328,12 @@ include_directories(
 
 # Swagger UI for /doc: the vendored swagger-ui-dist files are compiled into the
 # binary (about 1.8 MB), so the page works offline and on air-gapped hosts.
-set(FLAPI_SWAGGER_UI_DIR "${CMAKE_SOURCE_DIR}/third_party/swagger-ui-dist")
+set(FLAPI_SWAGGER_UI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/swagger-ui-dist")
 set(FLAPI_SWAGGER_UI_FILES
     "swagger-ui.css:text/css"
     "swagger-ui-bundle.js:application/javascript"
     "swagger-ui-standalone-preset.js:application/javascript")
-set(FLAPI_SWAGGER_UI_CPP "${CMAKE_BINARY_DIR}/generated/swagger_ui_assets_data.cpp")
+set(FLAPI_SWAGGER_UI_CPP "${CMAKE_CURRENT_BINARY_DIR}/generated/swagger_ui_assets_data.cpp")
 # `;` would split the argument on the command line; the script turns `,` back.
 string(REPLACE ";" "," FLAPI_SWAGGER_UI_FILES_ARG "${FLAPI_SWAGGER_UI_FILES}")
 add_custom_command(
@@ -342,11 +342,11 @@ add_custom_command(
             "-DDIR=${FLAPI_SWAGGER_UI_DIR}"
             "-DOUT=${FLAPI_SWAGGER_UI_CPP}"
             "-DFILES=${FLAPI_SWAGGER_UI_FILES_ARG}"
-            -P "${CMAKE_SOURCE_DIR}/scripts/embed_swagger_assets.cmake"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/scripts/embed_swagger_assets.cmake"
     DEPENDS "${FLAPI_SWAGGER_UI_DIR}/swagger-ui.css"
             "${FLAPI_SWAGGER_UI_DIR}/swagger-ui-bundle.js"
             "${FLAPI_SWAGGER_UI_DIR}/swagger-ui-standalone-preset.js"
-            "${CMAKE_SOURCE_DIR}/scripts/embed_swagger_assets.cmake"
+            "${CMAKE_CURRENT_SOURCE_DIR}/scripts/embed_swagger_assets.cmake"
     COMMENT "flapi: embedding Swagger UI assets")
 
 # Create flapi-lib
@@ -456,7 +456,7 @@ add_library(flapi-lib STATIC
 # DUCKDB_STATIC_EXTENSION_AUTOREGISTER (an object compiled into the program, not an archive,
 # or the linker drops it). flapi-lib's own generated loader defines the register function.
 enable_language(C)  # the generated static extension loader is a C source
-set(DUCKDB_MODULE_BASE_DIR ${CMAKE_SOURCE_DIR}/duckdb)  # used by duckdb_write_static_extension_loader
+set(DUCKDB_MODULE_BASE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/duckdb)  # used by duckdb_write_static_extension_loader
 # Link the extension ARCHIVES by file, not by target: the targets export their include
 # directories (parquet re-exports DuckDB's namespaced zstd headers, which shadow the real
 # <zstd.h> flAPI's Arrow code needs), and neither $<LINK_ONLY:> nor BEFORE keeps those out.
@@ -483,7 +483,7 @@ set(FLAPI_EXT_LOADER "${CMAKE_CURRENT_BINARY_DIR}/flapi_static_extension_loader.
 duckdb_write_static_extension_loader(${FLAPI_EXT_LOADER} ${FLAPI_STATIC_CAPABILITIES} ${FLAPI_STATIC_EXTENSIONS})
 target_sources(flapi-lib PRIVATE ${FLAPI_EXT_LOADER})
 set(DUCKDB_STATIC_EXTENSION_AUTOREGISTER
-    ${CMAKE_SOURCE_DIR}/duckdb/extension/loader/static_extension_autoregister.cpp)
+    ${CMAKE_CURRENT_SOURCE_DIR}/duckdb/extension/loader/static_extension_autoregister.cpp)
 
 # Link libraries to flapi-lib
 target_link_libraries(flapi-lib PUBLIC
@@ -569,7 +569,7 @@ if(APPLE)
     set(FLAPI_RESERVED_BUNDLE_MIB "16" CACHE STRING
         "Size in MiB of the reserved __FLAPI/__bundle Mach-O segment.")
     set(FLAPI_BUNDLE_PLACEHOLDER
-        "${CMAKE_BINARY_DIR}/_flapi_bundle_placeholder.bin")
+        "${CMAKE_CURRENT_BINARY_DIR}/_flapi_bundle_placeholder.bin")
     # Use dd directly via execve (no shell). The previous `bash -c
     # "... >/dev/null 2>&1"` wrapping broke under ninja-on-macos because
     # the redirect operators were parsed by the outer shell rather than
@@ -614,7 +614,7 @@ endif()
 add_custom_target(integration_tests
     COMMAND ${CMAKE_COMMAND} -E env "FLAPI_BUILD_TYPE=$<CONFIG>" uv sync
     COMMAND ${CMAKE_COMMAND} -E env "FLAPI_BUILD_TYPE=$<CONFIG>" uv run python -m pytest "*.tavern.yaml" -v
-    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}/test/integration
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/test/integration
     DEPENDS flapi
 )
 
@@ -635,4 +635,4 @@ endif()
 #add_dependencies(flapi-lib web_ui)
 
 # Include embedded UI headers
-target_include_directories(flapi-lib PRIVATE ${CMAKE_SOURCE_DIR}/src/include)
+target_include_directories(flapi-lib PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/include)
