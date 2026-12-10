@@ -332,6 +332,36 @@ TEST_CASE("an endpoint table pin keeps one thread's view across a reload", "[end
         CHECK(cm->getEndpointForPathAndMethod("/added", "GET"));
     }
 
+    SECTION("a writer's duplicate check sees the live table, not its pin") {
+        // Crew R2-1: a config tool running inside a pinned MCP message must not
+        // create a tool a reload just published - the duplicate would then
+        // block every later reload.
+        ConfigManager::EndpointTablePin pin(*cm);
+        writeTool(config, "beta", "beta");
+        REQUIRE(reloadElsewhere(*cm));
+        EndpointConfig again;
+        again.mcp_tool = EndpointConfig::MCPToolInfo{};
+        again.mcp_tool->name = "beta";
+        again.templateSource = "beta.sql";
+        again.config_file_path = (std::filesystem::path(config.sqlsPath()) / "created.yaml").string();
+        CHECK_THAT(cm->DuplicateEndpointProblem(again), ContainsSubstring("Duplicate MCP tool name 'beta'"));
+    }
+
+    SECTION("a write survives the end of an inner pin on the same ConfigManager") {
+        // Crew R2-5: the inner pin's end must not take the outer scope back to
+        // the table from before this thread's own write.
+        ConfigManager::EndpointTablePin outer(*cm);
+        {
+            ConfigManager::EndpointTablePin inner(*cm);
+            EndpointConfig added;
+            added.urlPath = "/added-inside";
+            added.method = "GET";
+            added.templateSource = "alpha.sql";
+            cm->addEndpoint(added);
+        }
+        CHECK(cm->getEndpointForPathAndMethod("/added-inside", "GET"));
+    }
+
     SECTION("a pin on one ConfigManager leaves another alone") {
         TempTestConfig other_config("flapi_reload_pin_other");
         writeTool(other_config, "gamma", "gamma");
@@ -357,7 +387,8 @@ TEST_CASE("concurrent lookups survive a stream of reloads", "[endpoints][reload]
             while (!done.load()) {
                 ConfigManager::EndpointTablePin pin(*cm);
                 const EndpointConfig* stable = nullptr;
-                for (const auto& ep : *cm->getEndpoints()) {   // safe only because of the pin
+                const auto endpoints = cm->getEndpoints();
+                for (const auto& ep : *endpoints) {
                     if (ep.getName() == "stable") {
                         stable = &ep;
                     }
