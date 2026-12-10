@@ -66,7 +66,8 @@ crow::json::wvalue buildCacheMetricsJson(const std::shared_ptr<ConfigManager>& c
     std::map<std::string, std::vector<std::string>> config_endpoints;
     if (config_manager) {
         const std::string alias = config_manager->getDuckLakeConfig().alias;
-        for (const auto& endpoint : *config_manager->getEndpoints()) {
+        const auto pinned_endpoints = config_manager->getEndpoints();
+        for (const auto& endpoint : *pinned_endpoints) {
             if (!endpoint.cache.enabled || endpoint.cache.table.empty()) {
                 continue;
             }
@@ -1799,7 +1800,8 @@ std::string FileDeclaring(const ConfigManager& cm, const std::string& url_path, 
     // both endpoints; this is about files nobody loaded.
     std::error_code canon_ec;   // not `ec`: that one ends the directory walk
     std::vector<std::filesystem::path> loaded;
-    for (const auto& ep : *cm.getEndpoints()) {
+    const auto pinned_endpoints = cm.getEndpoints();
+    for (const auto& ep : *pinned_endpoints) {
         if (!ep.config_file_path.empty()) {
             loaded.push_back(std::filesystem::weakly_canonical(ep.config_file_path, canon_ec));
         }
@@ -3816,7 +3818,8 @@ crow::response CacheConfigHandler::dropCacheTable(const crow::request& req) {
     }
     // Only an OBSOLETE table: one no configured endpoint caches into. Dropping a
     // live cache would turn its endpoint into a 503 until the next refresh.
-    for (const auto& endpoint : *config_manager_->getEndpoints()) {
+    const auto pinned_endpoints = config_manager_->getEndpoints();
+    for (const auto& endpoint : *pinned_endpoints) {
         if (!endpoint.cache.enabled || endpoint.cache.table.empty()) {
             continue;
         }

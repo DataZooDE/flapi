@@ -41,6 +41,18 @@ All notable changes to flAPI are documented here. Versions follow `vYY.MM.DD` (t
   host's database), **`load_cloud_credentials = false`** creates no `zz_flapi_*` secret from
   AWS/GCS/Azure environment variables, and **`service_routes = false`** leaves out `/`, `/health`,
   `/config`, `/doc` and `/mcp/health`.
+- **`Embedder::reloadEndpoints()`** switches a running embedded flAPI to the endpoint files under
+  `template.path` as they are now, without a restart: a host that installs or removes a tool pack
+  calls it after changing the directory. The new set is checked whole first - every file must load
+  and validate (a missing template is an error), no two files may declare one MCP tool, resource or
+  prompt name or one REST route, and with `mcp_only` none may have a `url-path`. On any problem
+  nothing changes and the result lists every problem with its file. Otherwise the new set replaces
+  the old one in one step: a request already running finishes on the set it started with (an MCP
+  call and its `authorize_mcp_call` see one set, and `McpCall::endpoint` stays valid for the call),
+  later requests see only the new set, open MCP sessions stay, and `tools/list`, `resources/list`
+  and `prompts/list` answer from the new set. flapi.yaml is not re-read. In code:
+  `ConfigManager::reloadEndpoints()`, and `ConfigManager::EndpointTablePin`, which pins the endpoint
+  table one thread sees.
 
 ### Changes
 
@@ -110,6 +122,14 @@ All notable changes to flAPI are documented here. Versions follow `vYY.MM.DD` (t
   three times.
 
 ### Fixed
+
+- **A loop over the endpoint table no longer reads a freed table.** `for (... : *cm->getEndpoints())`
+  dropped the table's last owner before the loop body ran (C++20), so an endpoint created, updated,
+  deleted or reloaded at that moment freed the table under the loop - in the MCP call authorizer
+  (whose `McpCall::endpoint` pointed into it), the MCP task path, CORS, OpenAPI, the cache manager,
+  the config service and the security audit. Each walk now holds its snapshot, an MCP message and an
+  MCP task pin one table for their whole run, and `scripts/check_pinned_endpoint_tables.sh` (CI)
+  refuses the pattern.
 
 - **A JSON array posted to the MCP endpoint no longer crashes the server.** The request-context
   middleware looked for `params._meta` in any JSON body with a call that is valid for objects only,

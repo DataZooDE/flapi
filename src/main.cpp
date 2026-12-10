@@ -89,7 +89,8 @@ static std::string deriveAuthKind(const ConfigManager& cfg) {
             return t;
         }
     }
-    for (const auto& endpoint : *cfg.getEndpoints()) {
+    const auto pinned_endpoints = cfg.getEndpoints();
+    for (const auto& endpoint : *pinned_endpoints) {
         if (endpoint.auth.enabled) {
             std::string t = normalize(endpoint.auth.type);
             if (!t.empty()) {
@@ -274,7 +275,8 @@ int validateConfiguration(std::shared_ptr<ConfigManager> config_manager, const s
     }
 
     flapi::VFSReadMemoScope read_memo;  // validation re-reads every template: fetch each remote file once
-    for (const auto& endpoint : *config_manager->getEndpoints()) {
+    const auto pinned_endpoints = config_manager->getEndpoints();
+    for (const auto& endpoint : *pinned_endpoints) {
         auto result = config_manager->validateEndpointConfig(endpoint);
         std::string endpoint_name = getEndpointName(endpoint);
         

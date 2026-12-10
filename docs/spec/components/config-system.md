@@ -91,6 +91,27 @@ It is also the precondition that makes `RequestContext`'s `string_view` fields
 safe to hold for the life of a request. See
 [observability.md](./observability.md).
 
+> **A range-for over `*cm->getEndpoints()` owns nothing.** Under C++20 the
+> `shared_ptr` temporary is destroyed before the loop body runs; a concurrent swap
+> then frees the table being walked. Bind the snapshot to a variable first.
+> `scripts/check_pinned_endpoint_tables.sh` (CI) refuses the pattern.
+
+**Whole-set reload.** `ConfigManager::reloadEndpoints(check)` re-reads every
+endpoint file under `template.path` into a new table aside, validates it whole
+(parser, `validateEndpointConfig` with a missing template as an error,
+`DuplicateEndpointProblemIn` across the new set, `mcp.path`, the caller's
+`check`) and either returns every problem with its file, the served table
+untouched, or publishes the new table with one pointer swap (serialised by
+`reload_mutex`). `flapi::Embedder::reloadEndpoints()` calls it.
+
+**Pinning a thread's view.** `ConfigManager::EndpointTablePin` makes
+`getEndpoints()`, `endpointsSnapshot()` and the `getEndpointFor*` lookups on one
+ConfigManager answer from one snapshot on the current thread for the pin's
+lifetime, so raw `const EndpointConfig*` taken under it stay valid. A write this
+thread makes moves its pin to the new table (read your own writes).
+`MCPRouteHandlers::handleMessage` pins for each message and the MCP Tasks path
+pins the authorized table inside the task.
+
 
 ## Delegated Classes
 

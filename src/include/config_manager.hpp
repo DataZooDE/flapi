@@ -923,6 +923,14 @@ public:
     /// WARNING when their auth differs (naming both and which one answers the
     /// overlapping requests), INFO when it is the same.
     void LogRouteOverlaps(const EndpointConfig& candidate, const EndpointConfig* replacing = nullptr) const;
+    /// DuplicateEndpointProblem against `table` instead of the served table
+    /// (reloadEndpoints() checks a new set before it is served).
+    static std::string DuplicateEndpointProblemIn(const std::vector<EndpointConfig>& table,
+                                                  const EndpointConfig& candidate,
+                                                  const EndpointConfig* replacing = nullptr);
+    /// LogRouteOverlaps against the first `count` endpoints of `table`.
+    static void LogRouteOverlapsIn(const std::vector<EndpointConfig>& table, std::size_t count,
+                                   const EndpointConfig& candidate, const EndpointConfig* replacing = nullptr);
     /// The HTTP method as flapi stores and compares it: trimmed, upper-case,
     /// empty -> GET. Does not judge it; see HttpMethodProblem.
     static std::string CanonicalHttpMethod(const std::string& method);
@@ -1110,6 +1118,17 @@ protected:
         std::mutex m;
     };
     mutable MovableMutex endpoints_mutex;
+    // Serialises reloadEndpoints(); never held together with endpoints_mutex
+    // except in that order.
+    mutable MovableMutex reload_mutex;
+    // The served table, ignoring this thread's EndpointTablePin.
+    std::shared_ptr<const std::vector<EndpointConfig>> liveEndpointsSnapshot() const;
+    // After this thread published `published`: an EndpointTablePin this thread
+    // holds on this ConfigManager moves to it (read your own writes).
+    void movePinTo(const std::shared_ptr<const std::vector<EndpointConfig>>& published) const;
+    // Every endpoint YAML under `template_path` (local directory, bundle or
+    // remote), sorted. Throws when the directory does not exist.
+    std::vector<std::string> endpointFilesUnder(const std::filesystem::path& template_path) const;
     // The remote-template file cache must outlive one call, or its TTL saves nothing.
     mutable MovableMutex remote_provider_mutex;
     mutable std::shared_ptr<IFileProvider> remote_caching_provider_;
@@ -1119,14 +1138,17 @@ protected:
     template <typename Fn>
     auto mutateEndpoints(Fn&& mutate) -> decltype(mutate(std::declval<std::vector<EndpointConfig>&>())) {
         std::vector<std::function<void()>> listeners;
+        std::shared_ptr<const std::vector<EndpointConfig>> published;
         auto result = [&]() {
             std::lock_guard<MovableMutex> guard(endpoints_mutex);
             auto next = std::make_shared<std::vector<EndpointConfig>>(*endpoints_snapshot);
             auto r = mutate(*next);
             endpoints_snapshot = std::shared_ptr<const std::vector<EndpointConfig>>(std::move(next));
+            published = endpoints_snapshot;
             listeners = endpoints_changed_listeners;
             return r;
         }();
+        movePinTo(published);
         notifyEndpointsChanged(listeners);
         return result;
     }
@@ -1134,13 +1156,16 @@ protected:
     template <typename Fn>
     void mutateEndpointsVoid(Fn&& mutate) {
         std::vector<std::function<void()>> listeners;
+        std::shared_ptr<const std::vector<EndpointConfig>> published;
         {
             std::lock_guard<MovableMutex> guard(endpoints_mutex);
             auto next = std::make_shared<std::vector<EndpointConfig>>(*endpoints_snapshot);
             mutate(*next);
             endpoints_snapshot = std::shared_ptr<const std::vector<EndpointConfig>>(std::move(next));
+            published = endpoints_snapshot;
             listeners = endpoints_changed_listeners;
         }
+        movePinTo(published);
         notifyEndpointsChanged(listeners);
     }
 

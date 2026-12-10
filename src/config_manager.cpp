@@ -138,6 +138,38 @@ ConfigManager::ConfigManager(const std::filesystem::path& config_file)
       endpoint_repository(std::make_unique<EndpointRepository>())
 {}
 
+namespace {
+
+// The endpoint table this thread is pinned to (ConfigManager::EndpointTablePin).
+struct ThreadEndpointPin {
+    const ConfigManager* owner = nullptr;
+    std::shared_ptr<const std::vector<EndpointConfig>> snapshot;
+};
+thread_local ThreadEndpointPin t_endpoint_pin;
+
+}  // namespace
+
+ConfigManager::EndpointTablePin::EndpointTablePin(const ConfigManager& cm)
+    : EndpointTablePin(cm, cm.endpointsSnapshot()) {}
+
+ConfigManager::EndpointTablePin::EndpointTablePin(const ConfigManager& cm,
+                                                  std::shared_ptr<const std::vector<EndpointConfig>> snapshot)
+    : previous_owner_(t_endpoint_pin.owner), previous_snapshot_(std::move(t_endpoint_pin.snapshot)) {
+    t_endpoint_pin.owner = &cm;
+    t_endpoint_pin.snapshot = snapshot ? std::move(snapshot) : cm.liveEndpointsSnapshot();
+}
+
+ConfigManager::EndpointTablePin::~EndpointTablePin() {
+    t_endpoint_pin.owner = previous_owner_;
+    t_endpoint_pin.snapshot = std::move(previous_snapshot_);
+}
+
+void ConfigManager::movePinTo(const std::shared_ptr<const std::vector<EndpointConfig>>& published) const {
+    if (t_endpoint_pin.owner == this) {
+        t_endpoint_pin.snapshot = published;
+    }
+}
+
 // Destructor defined here to handle unique_ptr cleanup with complete types
 ConfigManager::~ConfigManager() = default;
 
@@ -1301,28 +1333,41 @@ void ConfigManager::loadEndpointConfigsRecursively(const std::filesystem::path& 
         }
     };
 
-    // Bundled mode: enumerate endpoint YAMLs by prefix-matching the
-    // in-memory archive. EmbeddedArchiveFileProvider::ListFiles is
-    // non-recursive on purpose, so we walk the bundle directly here.
+    const std::vector<std::string> files = endpointFilesUnder(template_path);
+    const bool remote = PathSchemeUtils::IsRemotePath(template_path.string());
+    if (remote) {
+        CROW_LOG_INFO << "Found " << files.size() << " endpoint file(s) under "
+                      << PathSchemeUtils::RedactUrl(template_path.string());
+    }
+    for (const auto& file : files) {
+        total_yaml_files++;
+        if (remote && total_yaml_files % 10 == 0) {
+            CROW_LOG_INFO << "Loading remote endpoint files: " << total_yaml_files << "/" << files.size();
+        }
+        size_t endpoints_before = endpointsSnapshot()->size();
+        loadOne(file);
+        if (endpointsSnapshot()->size() > endpoints_before) {
+            loaded_endpoints++;
+        }
+    }
+
+    size_t skipped_files = total_yaml_files - loaded_endpoints;
+    CROW_LOG_INFO << "Loaded " << loaded_endpoints << " endpoint configurations";
+    if (skipped_files > 0) {
+        CROW_LOG_INFO << "Skipped " << skipped_files << " non-endpoint YAML files (shared configs, templates, etc.)";
+    }
+}
+
+std::vector<std::string> ConfigManager::endpointFilesUnder(const std::filesystem::path& template_path) const {
     const std::string remote_root = template_path.string();
     if (PathSchemeUtils::IsRemotePath(remote_root)) {
         // Remote templates (#219): no directory to walk.
-        std::vector<std::string> names = listRemoteEndpointFiles(remote_root);
-        CROW_LOG_INFO << "Found " << names.size() << " endpoint file(s) under "
-                      << PathSchemeUtils::RedactUrl(remote_root);
-        for (const auto& name : names) {
-            total_yaml_files++;
-            if (total_yaml_files % 10 == 0) {
-                CROW_LOG_INFO << "Loading remote endpoint files: " << total_yaml_files << "/" << names.size();
-            }
-            size_t endpoints_before = endpointsSnapshot()->size();
-            loadOne(name);
-            if (endpointsSnapshot()->size() > endpoints_before) {
-                loaded_endpoints++;
-            }
-        }
-    } else if (auto bundle = FileProviderFactory::GetBundleContents();
-        bundle != nullptr) {
+        return listRemoteEndpointFiles(remote_root);
+    }
+    // Bundled mode: enumerate endpoint YAMLs by prefix-matching the
+    // in-memory archive. EmbeddedArchiveFileProvider::ListFiles is
+    // non-recursive on purpose, so we walk the bundle directly here.
+    if (auto bundle = FileProviderFactory::GetBundleContents(); bundle != nullptr) {
         std::string prefix = template_path.string();
         // Normalise to a key shape that matches archive entries (no
         // leading "./", no leading "/", a single trailing "/").
@@ -1342,23 +1387,16 @@ void ConfigManager::loadEndpointConfigsRecursively(const std::filesystem::path& 
             if (!prefix.empty() && name.rfind(prefix, 0) != 0) {
                 continue;
             }
-            const std::filesystem::path entry_path(name);
-            const auto extension = entry_path.extension();
+            const auto extension = std::filesystem::path(name).extension();
             if (extension != ".yaml" && extension != ".yml") {
                 continue;
             }
             names.push_back(name);
         }
         std::sort(names.begin(), names.end());
-        for (const auto& name : names) {
-            total_yaml_files++;
-            size_t endpoints_before = endpointsSnapshot()->size();
-            loadOne(name);
-            if (endpointsSnapshot()->size() > endpoints_before) {
-                loaded_endpoints++;
-            }
-        }
-    } else if (std::filesystem::exists(template_path) && std::filesystem::is_directory(template_path)) {
+        return names;
+    }
+    if (std::filesystem::exists(template_path) && std::filesystem::is_directory(template_path)) {
         // Sorted by path: recursive_directory_iterator order is whatever the
         // file system returns (creation order on tmpfs), and routing used to
         // depend on it. It no longer does, but load errors and log lines
@@ -1366,31 +1404,22 @@ void ConfigManager::loadEndpointConfigsRecursively(const std::filesystem::path& 
         std::vector<std::filesystem::path> files;
         for (const auto& entry : std::filesystem::recursive_directory_iterator(template_path)) {
             if (entry.is_regular_file()) {
-                auto extension = entry.path().extension();
+                const auto extension = entry.path().extension();
                 if (extension == ".yaml" || extension == ".yml") {
                     files.push_back(entry.path());
                 }
             }
         }
         std::sort(files.begin(), files.end());
+        std::vector<std::string> names;
+        names.reserve(files.size());
         for (const auto& file : files) {
-            total_yaml_files++;
-            size_t endpoints_before = endpointsSnapshot()->size();
-            loadOne(file.string());
-            if (endpointsSnapshot()->size() > endpoints_before) {
-                loaded_endpoints++;
-            }
+            names.push_back(file.string());
         }
-    } else {
-        CROW_LOG_ERROR << "Template path does not exist or is not a directory: " << template_path;
-        throw std::runtime_error("Template path does not exist or is not a directory: " + template_path.string());
+        return names;
     }
-    
-    size_t skipped_files = total_yaml_files - loaded_endpoints;
-    CROW_LOG_INFO << "Loaded " << loaded_endpoints << " endpoint configurations";
-    if (skipped_files > 0) {
-        CROW_LOG_INFO << "Skipped " << skipped_files << " non-endpoint YAML files (shared configs, templates, etc.)";
-    }
+    CROW_LOG_ERROR << "Template path does not exist or is not a directory: " << template_path;
+    throw std::runtime_error("Template path does not exist or is not a directory: " + template_path.string());
 }
 
 void ConfigManager::loadEndpointConfig(const std::string& config_file) {
@@ -2565,6 +2594,13 @@ std::shared_ptr<const std::vector<EndpointConfig>> ConfigManager::getEndpoints()
 }
 
 std::shared_ptr<const std::vector<EndpointConfig>> ConfigManager::endpointsSnapshot() const {
+    if (t_endpoint_pin.owner == this && t_endpoint_pin.snapshot) {
+        return t_endpoint_pin.snapshot;
+    }
+    return liveEndpointsSnapshot();
+}
+
+std::shared_ptr<const std::vector<EndpointConfig>> ConfigManager::liveEndpointsSnapshot() const {
     std::lock_guard<MovableMutex> guard(endpoints_mutex);
     return endpoints_snapshot;
 }
@@ -3781,6 +3817,13 @@ bool skippedFor(const EndpointConfig& ep, const EndpointConfig& candidate, const
 
 std::string ConfigManager::DuplicateEndpointProblem(const EndpointConfig& candidate,
                                                     const EndpointConfig* replacing) const {
+    const auto snapshot = endpointsSnapshot();
+    return DuplicateEndpointProblemIn(*snapshot, candidate, replacing);
+}
+
+std::string ConfigManager::DuplicateEndpointProblemIn(const std::vector<EndpointConfig>& table,
+                                                      const EndpointConfig& candidate,
+                                                      const EndpointConfig* replacing) {
     const auto where = [](const EndpointConfig& ep) {
         return ep.config_file_path.empty() ? std::string("(in memory)") : ep.config_file_path;
     };
@@ -3791,8 +3834,7 @@ std::string ConfigManager::DuplicateEndpointProblem(const EndpointConfig& candid
         return a.has_value() && b.has_value() && !a->name.empty() && a->name == b->name;
     };
     const std::string candidate_method = CanonicalHttpMethod(candidate.method);
-    const auto snapshot = endpointsSnapshot();
-    for (const auto& ep : *snapshot) {
+    for (const auto& ep : table) {
         if (skippedFor(ep, candidate, replacing)) {
             continue;
         }
@@ -3819,7 +3861,7 @@ std::string ConfigManager::DuplicateEndpointProblem(const EndpointConfig& candid
         // `/customers/+7` still reach the open endpoint and name the same row.
         if (const auto overlap = overlapOf(candidate, ep)) {
             if (!(overlap->winner_auth == overlap->loser_auth) && !overlap->winner->allow_shadowing &&
-                !answeredByEquivalentRoute(*overlap, candidate, replacing, *snapshot)) {
+                !answeredByEquivalentRoute(*overlap, candidate, replacing, table)) {
                 return "Overlapping routes with different auth: " + describeOverlap(*overlap) + " (declared in " +
                        where(*overlap->winner) + " and " + where(*overlap->loser) +
                        "). Give both the same auth, make the routes disjoint, filter rows by auth.* inside " +
@@ -3849,7 +3891,14 @@ std::string ConfigManager::DuplicateEndpointProblem(const EndpointConfig& candid
 
 void ConfigManager::LogRouteOverlaps(const EndpointConfig& candidate, const EndpointConfig* replacing) const {
     const auto snapshot = endpointsSnapshot();
-    for (const auto& ep : *snapshot) {
+    LogRouteOverlapsIn(*snapshot, snapshot->size(), candidate, replacing);
+}
+
+void ConfigManager::LogRouteOverlapsIn(const std::vector<EndpointConfig>& table, std::size_t count,
+                                       const EndpointConfig& candidate, const EndpointConfig* replacing) {
+    const std::vector<EndpointConfig> known(table.begin(),
+                                            table.begin() + static_cast<std::ptrdiff_t>(std::min(count, table.size())));
+    for (const auto& ep : known) {
         if (skippedFor(ep, candidate, replacing)) {
             continue;
         }
@@ -3860,7 +3909,7 @@ void ConfigManager::LogRouteOverlaps(const EndpointConfig& candidate, const Endp
         if (overlap->winner_auth == overlap->loser_auth) {
             CROW_LOG_INFO << "Overlapping routes (same auth): " << describeOverlap(*overlap);
         } else if (!overlap->winner->allow_shadowing &&
-                   answeredByEquivalentRoute(*overlap, candidate, replacing, *snapshot)) {
+                   answeredByEquivalentRoute(*overlap, candidate, replacing, known)) {
             CROW_LOG_INFO << "Overlapping routes (the winner's auth is already what a more general route "
                           << "answers with): " << describeOverlap(*overlap);
         } else {
@@ -4806,19 +4855,168 @@ template int ConfigManager::safeGet<int>(const YAML::Node& node, const std::stri
 
 namespace flapi {
 
-EndpointsReloadResult ConfigManager::reloadEndpoints(const EndpointAdmissionCheck&) {
-    EndpointsReloadResult result;
-    result.errors.push_back({"", "not implemented"});
-    return result;
+namespace {
+
+// Validator findings --validate-config counts as errors although the validator
+// files them as warnings: an endpoint without its template answers every
+// request with a 500.
+bool isMissingTemplate(const std::string& warning) {
+    return warning.rfind("Template file does not exist:", 0) == 0 ||
+           warning.rfind("Cache template file does not exist:", 0) == 0;
 }
 
-ConfigManager::EndpointTablePin::EndpointTablePin(const ConfigManager&)
-    : previous_owner_(nullptr) {}
+}  // namespace
 
-ConfigManager::EndpointTablePin::EndpointTablePin(const ConfigManager&,
-                                                  std::shared_ptr<const std::vector<EndpointConfig>>)
-    : previous_owner_(nullptr) {}
+EndpointsReloadResult ConfigManager::reloadEndpoints(const EndpointAdmissionCheck& check) {
+    std::lock_guard<MovableMutex> reload_guard(reload_mutex);
+    EndpointsReloadResult result;
+    const auto refuse = [&](const std::string& file, const std::string& message) {
+        result.errors.push_back({PathSchemeUtils::RedactUrl(file), RedactUrlsInText(message)});
+    };
+    const auto refused = [&]() {
+        result.endpoint_count = liveEndpointsSnapshot()->size();
+        std::string first = result.errors.front().file.empty()
+            ? result.errors.front().message
+            : result.errors.front().file + ": " + result.errors.front().message;
+        CROW_LOG_ERROR << "Endpoint reload refused, nothing changed (" << result.errors.size()
+                       << " problem(s)); first: " << first;
+        return result;
+    };
 
-ConfigManager::EndpointTablePin::~EndpointTablePin() = default;
+    const std::filesystem::path template_path = getTemplateConfig().path;
+    std::vector<std::string> files;
+    try {
+        files = endpointFilesUnder(template_path);
+    } catch (const std::exception& e) {
+        refuse("", e.what());
+        return refused();
+    }
+
+    // Validation reads the templates as they are now, not as a cache remembers them.
+    SQLTemplateProcessor::clearTemplateCache();
+    VFSReadMemoScope read_memo;
+    const bool enforce_containment =
+        PathSchemeUtils::IsRemotePath(getTemplatePath()) || PathSchemeUtils::IsRemotePath(base_path.string());
+
+    // `next` is what will be served; `seen` also holds endpoints refused for
+    // another reason, so a duplicate name is reported even then.
+    auto next = std::make_shared<std::vector<EndpointConfig>>();
+    std::vector<EndpointConfig> seen;
+    for (const auto& file : files) {
+        EndpointConfig endpoint;
+        try {
+            EndpointConfigParser parser(yaml_parser, this);
+            auto parsed = parser.parseFromFile(file);
+            if (!parsed.success) {
+                if (parsed.error_message.find("Not a valid endpoint configuration") != std::string::npos) {
+                    continue;   // a shared config or template, as at startup
+                }
+                refuse(file, parsed.error_message.empty() ? "Parsing failed (no error message provided)"
+                                                          : parsed.error_message);
+                continue;
+            }
+            endpoint = std::move(parsed.config);
+            for (const auto& warning : parsed.warnings) {
+                result.warnings.push_back(PathSchemeUtils::RedactUrl(file) + ": " + warning);
+            }
+        } catch (const std::exception& e) {
+            refuse(file, e.what());
+            continue;
+        }
+
+        const std::size_t problems_before = result.errors.size();
+        const auto validation = validateEndpointConfig(endpoint);
+        for (const auto& error : validation.errors) {
+            refuse(file, error);
+        }
+        for (const auto& warning : validation.warnings) {
+            if (isMissingTemplate(warning)) {
+                refuse(file, warning);
+            } else {
+                result.warnings.push_back(PathSchemeUtils::RedactUrl(file) + ": " + warning);
+            }
+        }
+        if (enforce_containment && !endpoint.isMCPPrompt() && !endpoint.templateSource.empty()) {
+            if (const auto problem = TemplatePathProblem(endpoint.templateSource); !problem.empty()) {
+                refuse(file, "Template source escapes template.path (" + getTemplatePath() + "): " + problem);
+            }
+        }
+        for (const auto& mcp_path : {mcp_config.path, std::string(mcp::constants::MCP_LEGACY_PATH)}) {
+            if (!endpoint.urlPath.empty() && endpoint.urlPath == mcp_path) {
+                refuse(file, "the MCP endpoint '" + mcp_path + "' is also the url-path of " +
+                                 endpoint.getIdentifier() + ", which it would hide; change the endpoint's url-path");
+            }
+        }
+        if (check) {
+            if (const auto why = check(endpoint); !why.empty()) {
+                refuse(file, why);
+            }
+        }
+        if (const auto duplicate = DuplicateEndpointProblemIn(seen, endpoint); !duplicate.empty()) {
+            refuse(file, duplicate);
+        }
+        seen.push_back(endpoint);
+        if (result.errors.size() == problems_before) {
+            next->push_back(std::move(endpoint));
+        }
+    }
+    if (!result.errors.empty()) {
+        return refused();
+    }
+
+    // What loadConfig() does after the startup scan.
+    if (global_auth_config.oidc) {
+        for (auto& ep : *next) {
+            if (ep.auth.type == "oidc" && !ep.auth.oidc) {
+                ep.auth.oidc = global_auth_config.oidc;
+            }
+        }
+    }
+    for (std::size_t i = 0; i < next->size(); ++i) {
+        LogRouteOverlapsIn(*next, i, (*next)[i]);
+    }
+
+    // One swap: a lookup gets the old table or the new one, never a mix.
+    std::shared_ptr<const std::vector<EndpointConfig>> published = next;
+    std::shared_ptr<const std::vector<EndpointConfig>> previous;
+    std::vector<std::function<void()>> listeners;
+    {
+        std::lock_guard<MovableMutex> guard(endpoints_mutex);
+        previous = endpoints_snapshot;
+        endpoints_snapshot = published;
+        listeners = endpoints_changed_listeners;
+    }
+    movePinTo(published);
+    SQLTemplateProcessor::clearTemplateCache();
+    if (endpoint_repository) {
+        endpoint_repository->clear();
+        for (const auto& ep : *published) {
+            endpoint_repository->addEndpoint(ep);
+        }
+    }
+
+    std::set<std::string> old_keys;
+    std::set<std::string> new_keys;
+    for (const auto& ep : *previous) {
+        old_keys.insert(EndpointKey(ep));
+    }
+    for (const auto& ep : *published) {
+        new_keys.insert(EndpointKey(ep));
+    }
+    std::set_difference(new_keys.begin(), new_keys.end(), old_keys.begin(), old_keys.end(),
+                        std::back_inserter(result.added));
+    std::set_difference(old_keys.begin(), old_keys.end(), new_keys.begin(), new_keys.end(),
+                        std::back_inserter(result.removed));
+    result.ok = true;
+    result.endpoint_count = published->size();
+    CROW_LOG_INFO << "Reloaded endpoints from " << PathSchemeUtils::RedactUrl(template_path.string()) << ": "
+                  << published->size() << " endpoint(s), " << result.added.size() << " added, "
+                  << result.removed.size() << " removed";
+    for (const auto& warning : result.warnings) {
+        CROW_LOG_WARNING << "  - " << warning;
+    }
+    notifyEndpointsChanged(listeners);
+    return result;
+}
 
 }  // namespace flapi

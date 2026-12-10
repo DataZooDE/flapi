@@ -62,7 +62,7 @@ std::set<std::string> toolNames(const ConfigManager& cm) {
     std::set<std::string> names;
     const auto endpoints = cm.getEndpoints();
     for (const auto& ep : *endpoints) {
-        names.insert(ep.getName());
+        names.insert(ep.isMCPTool() ? ep.mcp_tool->name : ep.getName());
     }
     return names;
 }
@@ -233,6 +233,13 @@ TEST_CASE("a reload of a missing template directory changes nothing", "[endpoint
     CHECK(cm->endpointsSnapshot() == before);
 }
 
+// A reload on another thread: the pinned thread's own writes move its pin.
+bool reloadElsewhere(ConfigManager& cm) {
+    bool ok = false;
+    std::thread([&] { ok = cm.reloadEndpoints().ok; }).join();
+    return ok;
+}
+
 TEST_CASE("an endpoint table pin keeps one thread's view across a reload", "[endpoints][reload][pin]") {
     TempTestConfig config("flapi_reload_pin");
     writeTool(config, "alpha", "alpha");
@@ -247,7 +254,7 @@ TEST_CASE("an endpoint table pin keeps one thread's view across a reload", "[end
         }
         writeTool(config, "beta", "beta");
         std::filesystem::remove(std::filesystem::path(config.sqlsPath()) / "alpha.yaml");
-        REQUIRE(cm->reloadEndpoints().ok);
+        REQUIRE(reloadElsewhere(*cm));
 
         // This thread still sees the table it pinned, and the pointer into it lives.
         CHECK(toolNames(*cm) == std::set<std::string>{"alpha"});
@@ -263,9 +270,16 @@ TEST_CASE("an endpoint table pin keeps one thread's view across a reload", "[end
         {
             ConfigManager::EndpointTablePin pin(*cm);
             writeTool(config, "beta", "beta");
-            REQUIRE(cm->reloadEndpoints().ok);
+            REQUIRE(reloadElsewhere(*cm));
             CHECK(toolNames(*cm) == std::set<std::string>{"alpha"});
         }
+        CHECK(toolNames(*cm) == std::set<std::string>{"alpha", "beta"});
+    }
+
+    SECTION("a thread reads its own reload under a pin") {
+        ConfigManager::EndpointTablePin pin(*cm);
+        writeTool(config, "beta", "beta");
+        REQUIRE(cm->reloadEndpoints().ok);
         CHECK(toolNames(*cm) == std::set<std::string>{"alpha", "beta"});
     }
 

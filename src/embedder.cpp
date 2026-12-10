@@ -23,6 +23,10 @@ namespace {
 // the connection pool generation) has room for one Embedder.
 std::atomic<bool> g_embedder_live{false};
 
+std::string McpOnlyProblem() {
+    return "this host serves MCP only (Embedder::Options::mcp_only); remove its url-path and method";
+}
+
 // Whether serve() is running. Shared with serve(), which may still be returning
 // while the Embedder is destroyed.
 struct ServeState {
@@ -41,6 +45,7 @@ struct Embedder::Impl {
     std::shared_ptr<APIServer> server;
     std::atomic<bool> serve_called{false};
     std::shared_ptr<ServeState> serve_state = std::make_shared<ServeState>();
+    bool mcp_only = false;
 
     void build(duckdb::DuckDB& db, const Options& options);
 };
@@ -58,15 +63,15 @@ void Embedder::Impl::build(duckdb::DuckDB& db, const Options& options) {
         throw std::runtime_error("Error while loading configuration, Details: " + std::string(e.what()));
     }
     if (options.mcp_only) {
-        for (const auto& endpoint : *config->getEndpoints()) {
+        const auto endpoints = config->getEndpoints();
+        for (const auto& endpoint : *endpoints) {
             if (endpoint.isRESTEndpoint()) {
                 throw std::runtime_error("Error while loading configuration, Details: REST endpoint " + endpoint.urlPath +
-                                         " in " + endpoint.config_file_path +
-                                         ": this host serves MCP only (Embedder::Options::mcp_only); remove its "
-                                         "url-path and method");
+                                         " in " + endpoint.config_file_path + ": " + McpOnlyProblem());
             }
         }
     }
+    mcp_only = options.mcp_only;
     if (options.port > 0) {
         config->setHttpPort(options.port);
     }
@@ -193,9 +198,14 @@ void Embedder::stop() {
 }
 
 EndpointsReloadResult Embedder::reloadEndpoints() {
-    EndpointsReloadResult result;
-    result.errors.push_back({"", "not implemented"});
-    return result;
+    ConfigManager::EndpointAdmissionCheck check;
+    if (impl_->mcp_only) {
+        check = [](const EndpointConfig& endpoint) {
+            return endpoint.isRESTEndpoint() ? "REST endpoint " + endpoint.urlPath + ": " + McpOnlyProblem()
+                                             : std::string();
+        };
+    }
+    return impl_->config_manager->reloadEndpoints(check);
 }
 
 }  // namespace flapi
