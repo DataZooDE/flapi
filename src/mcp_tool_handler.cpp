@@ -184,7 +184,7 @@ MCPToolExecutionResult MCPToolHandler::executeToolImpl(const MCPToolCallRequest&
 
     try {
         // Get the endpoint configuration by tool name
-        const EndpointConfig* endpoint_config = getEndpointConfigByToolName(request.tool_name);
+        const auto endpoint_config = getEndpointConfigByToolName(request.tool_name);
         if (!endpoint_config) {
             emit_audit("error:tool_not_found", -1);
             return createErrorResult("Tool not found: " + request.tool_name,
@@ -457,16 +457,14 @@ bool MCPToolHandler::isKnownTool(const std::string& tool_name) const {
     return getEndpointConfigByToolName(tool_name) != nullptr;
 }
 
-const EndpointConfig* MCPToolHandler::getEndpointConfigByToolName(const std::string& tool_name) const {
-    const auto endpoints = config_manager->getEndpoints();   // pinned snapshot
-
+ConfigManager::EndpointRef MCPToolHandler::getEndpointConfigByToolName(const std::string& tool_name) const {
+    auto endpoints = config_manager->getEndpoints();
     for (const auto& endpoint : *endpoints) {
         if (endpoint.isMCPTool() && endpoint.mcp_tool->name == tool_name) {
-            return &endpoint;
+            return ConfigManager::EndpointRef(endpoints, &endpoint);
         }
     }
-
-    return nullptr;
+    return ConfigManager::EndpointRef(std::move(endpoints), nullptr);
 }
 
 bool MCPToolHandler::validateToolArguments(const std::string& tool_name, const crow::json::wvalue& arguments) const {
@@ -476,7 +474,7 @@ bool MCPToolHandler::validateToolArguments(const std::string& tool_name, const c
 
 bool MCPToolHandler::validateToolArguments(const std::string& tool_name, const crow::json::wvalue& arguments,
                                            std::string& error_out) const {
-    const EndpointConfig* endpoint_config = getEndpointConfigByToolName(tool_name);
+    const auto endpoint_config = getEndpointConfigByToolName(tool_name);
     if (!endpoint_config) {
         error_out = "Tool not found: " + tool_name;
         return false;
@@ -538,7 +536,7 @@ std::vector<std::string> MCPToolHandler::getAvailableTools() const {
 }
 
 crow::json::wvalue MCPToolHandler::getToolDefinition(const std::string& tool_name) const {
-    const EndpointConfig* endpoint_config = getEndpointConfigByToolName(tool_name);
+    const auto endpoint_config = getEndpointConfigByToolName(tool_name);
     if (!endpoint_config) {
         return crow::json::wvalue();
     }

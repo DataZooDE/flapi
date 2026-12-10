@@ -297,8 +297,12 @@ flAPI can be extended through:
    task) through a `ConfigManager::EndpointTablePin`, so the host's authorizer, flAPI's checks and
    the execution judge one set. MCP sessions stay open; the `*/list` methods answer from the new set
    on the next call (flAPI advertises `listChanged: false` and sends no list_changed notification).
-   flapi.yaml is not re-read; SQL templates are read from disk when a request runs, so a host keeps
-   a removed pack's files until the requests still running on the old set have ended.
+   flapi.yaml is not re-read; SQL templates are read from disk when a request runs, so a host
+   installs a new pack version side by side (never over an installed pack's files) and keeps a
+   removed pack's files until the requests still running on the old set have ended. A write by
+   another writer (config service) while the new set is built makes the reload refuse rather than
+   overwrite it. State derived once at startup (CORS's auth switch, AWS Secrets Manager credentials
+   of endpoint auth blocks, the security audit) is not refreshed.
 
 ## Related Documentation
 

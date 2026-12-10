@@ -154,10 +154,22 @@ public:
     /// see the change on their next list call.
     ///
     /// SQL templates are read from disk when a request runs, not at reload: a
-    /// request still running on the old set reads the old set's template
-    /// files, so keep a removed pack's files until those requests have ended.
+    /// request still running on the old set reads the template files as they
+    /// are then. Install a new pack version side by side (new directory or
+    /// file names), never overwrite an installed pack's files in place (an
+    /// old-set request would run the new SQL behind the old validators), and
+    /// keep a removed pack's files until the requests on the old set ended.
     ///
-    /// flapi.yaml itself (connections, auth, mcp settings) is not re-read.
+    /// flapi.yaml itself (connections, auth, mcp settings) is not re-read, nor
+    /// is state flAPI derives from the endpoints once at startup: CORS's
+    /// "some endpoint authenticates" switch, the AWS Secrets Manager
+    /// credentials of endpoint `auth.from-aws-secretmanager` blocks (a new one
+    /// answers 401 until a restart) and the startup security audit. Endpoints
+    /// created or changed through the config service without a file under
+    /// template.path are dropped or reverted. If such a write lands while the
+    /// new set is built, the reload is refused (nothing changes) and can be
+    /// retried. authorize_mcp_call does not cover a pack's REST routes; use
+    /// mcp_only when every query must pass it.
     /// Thread-safe; reloads are serialised. May be called before serve(),
     /// while it runs and after stop().
     EndpointsReloadResult reloadEndpoints();

@@ -136,7 +136,8 @@ private:
     MCPToolExecutionResult executeToolImpl(const MCPToolCallRequest& request);
 
     // Helper methods to work with unified EndpointConfig
-    const EndpointConfig* getEndpointConfigByToolName(const std::string& tool_name) const;
+    // Holds the table the endpoint lives in: valid however long the caller keeps it.
+    ConfigManager::EndpointRef getEndpointConfigByToolName(const std::string& tool_name) const;
 
     // Tool execution helpers
     /// Fill in `default:` values for arguments the caller omitted, before

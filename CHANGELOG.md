@@ -50,7 +50,10 @@ All notable changes to flAPI are documented here. Versions follow `vYY.MM.DD` (t
   the old one in one step: a request already running finishes on the set it started with (an MCP
   call and its `authorize_mcp_call` see one set, and `McpCall::endpoint` stays valid for the call),
   later requests see only the new set, open MCP sessions stay, and `tools/list`, `resources/list`
-  and `prompts/list` answer from the new set. flapi.yaml is not re-read. In code:
+  and `prompts/list` answer from the new set. flapi.yaml is not re-read; endpoints changed only in
+  memory through the config service are reverted, and a reload that races such a write is refused
+  rather than overwrite it. Install a new pack version side by side, never over an installed pack's
+  files: SQL templates are read when a request runs. In code:
   `ConfigManager::reloadEndpoints()`, and `ConfigManager::EndpointTablePin`, which pins the endpoint
   table one thread sees.
 

@@ -27,7 +27,9 @@
 //   --no-service-routes      Options::service_routes = false
 //   --reload-route           serve POST /host/reload, which calls
 //                            Embedder::reloadEndpoints() and answers its result
-//                            as JSON (a host installing a tool pack does this)
+//                            as JSON (a host installing a tool pack does this).
+//                            UNAUTHENTICATED: flAPI does not guard host routes;
+//                            a real host checks the caller first.
 // Each authorizer prints "embed_host: asked about <method> <name>
 // principal=<subject[roles]|-> endpoint=<name@file|-> arguments=<json|->".
 // At exit it prints the host's tables and secrets.

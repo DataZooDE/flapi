@@ -1,4 +1,5 @@
 #include <regex>
+#include <span>
 #include "sql_template_processor.hpp"
 #include "config_manager.hpp"
 #include "route_translator.hpp"
@@ -3780,7 +3781,7 @@ bool skippedFor(const EndpointConfig& ep, const EndpointConfig& candidate, const
 // loaded (or created) before the literal.
 bool answeredByEquivalentRoute(const RouteOverlap& o, const EndpointConfig& candidate,
                                const EndpointConfig* replacing,
-                               const std::vector<EndpointConfig>& known) {
+                               std::span<const EndpointConfig> known) {
     const std::string method = ConfigManager::CanonicalHttpMethod(o.winner->method);
     const auto fits = [&](const EndpointConfig& mid) {
         if (&mid == o.winner || &mid == o.loser || mid.urlPath.empty() ||
@@ -3896,8 +3897,7 @@ void ConfigManager::LogRouteOverlaps(const EndpointConfig& candidate, const Endp
 
 void ConfigManager::LogRouteOverlapsIn(const std::vector<EndpointConfig>& table, std::size_t count,
                                        const EndpointConfig& candidate, const EndpointConfig* replacing) {
-    const std::vector<EndpointConfig> known(table.begin(),
-                                            table.begin() + static_cast<std::ptrdiff_t>(std::min(count, table.size())));
+    const std::span<const EndpointConfig> known(table.data(), std::min(count, table.size()));
     for (const auto& ep : known) {
         if (skippedFor(ep, candidate, replacing)) {
             continue;
@@ -4869,6 +4869,11 @@ bool isMissingTemplate(const std::string& warning) {
 
 EndpointsReloadResult ConfigManager::reloadEndpoints(const EndpointAdmissionCheck& check) {
     std::lock_guard<MovableMutex> reload_guard(reload_mutex);
+    // The table this reload replaces. Another writer (the config service,
+    // reloadEndpointFile, the MCP config tools) does not take reload_mutex; if
+    // it publishes while the new set is built, the swap below is refused
+    // rather than silently overwriting that write.
+    const auto base = liveEndpointsSnapshot();
     EndpointsReloadResult result;
     const auto refuse = [&](const std::string& file, const std::string& message) {
         result.errors.push_back({PathSchemeUtils::RedactUrl(file), RedactUrlsInText(message)});
@@ -4982,9 +4987,17 @@ EndpointsReloadResult ConfigManager::reloadEndpoints(const EndpointAdmissionChec
     std::vector<std::function<void()>> listeners;
     {
         std::lock_guard<MovableMutex> guard(endpoints_mutex);
-        previous = endpoints_snapshot;
-        endpoints_snapshot = published;
-        listeners = endpoints_changed_listeners;
+        if (endpoints_snapshot != base) {
+            refuse("", "the endpoint table changed while it was reloaded (an endpoint was created, updated, "
+                       "deleted or reloaded meanwhile); nothing changed - reload again");
+        } else {
+            previous = endpoints_snapshot;
+            endpoints_snapshot = published;
+            listeners = endpoints_changed_listeners;
+        }
+    }
+    if (!result.errors.empty()) {
+        return refused();
     }
     movePinTo(published);
     SQLTemplateProcessor::clearTemplateCache();

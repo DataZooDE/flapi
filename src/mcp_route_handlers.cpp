@@ -1201,7 +1201,10 @@ void MCPRouteHandlers::discoverMCPEntitiesImpl() const {
     std::vector<crow::json::wvalue> tools;
     std::vector<crow::json::wvalue> resources;
 
-    auto endpoints = config_manager_->getEndpoints();   // pinned snapshot
+    // The live table, not this thread's pinned one: a message pinned before a
+    // reload must not rebuild the shared lists from the table it replaced.
+    // Taken under state_mutex_, so the lists only ever move forward.
+    auto endpoints = config_manager_->liveEndpointsSnapshot();
     CROW_LOG_DEBUG << "Found " << endpoints->size() << " total endpoints in config manager";
 
     for (const auto& endpoint : *endpoints) {
@@ -1256,7 +1259,7 @@ void MCPRouteHandlers::discoverMCPEntitiesImpl() const {
 }
 
 void MCPRouteHandlers::ensureEntitiesFresh() const {
-    const auto current = config_manager_->getEndpoints();
+    const auto current = config_manager_->liveEndpointsSnapshot();
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         if (current == discovered_snapshot_) {

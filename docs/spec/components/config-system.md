@@ -102,7 +102,11 @@ endpoint file under `template.path` into a new table aside, validates it whole
 `DuplicateEndpointProblemIn` across the new set, `mcp.path`, the caller's
 `check`) and either returns every problem with its file, the served table
 untouched, or publishes the new table with one pointer swap (serialised by
-`reload_mutex`). `flapi::Embedder::reloadEndpoints()` calls it.
+`reload_mutex`). The swap is a compare-and-swap against the table the reload
+started from: if another writer published meanwhile, the reload is refused
+instead of overwriting that write. The MCP list cache rebuilds from
+`liveEndpointsSnapshot()` (never a thread's pin), so it only moves forward.
+`flapi::Embedder::reloadEndpoints()` calls it.
 
 **Pinning a thread's view.** `ConfigManager::EndpointTablePin` makes
 `getEndpoints()`, `endpointsSnapshot()` and the `getEndpointFor*` lookups on one

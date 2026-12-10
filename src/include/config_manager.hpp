@@ -825,6 +825,10 @@ public:
     // Mutations copy the vector, modify the copy, and swap the pointer, so a
     // snapshot already handed out is never written to.
     std::shared_ptr<const std::vector<EndpointConfig>> endpointsSnapshot() const;
+    /// The served table, ignoring this thread's EndpointTablePin: for state
+    /// shared across requests that must only ever move forward (the MCP list
+    /// cache), never for judging one request.
+    std::shared_ptr<const std::vector<EndpointConfig>> liveEndpointsSnapshot() const;
     static const EndpointConfig* findEndpoint(const std::vector<EndpointConfig>& endpoints,
                                               const std::string& path);
     static const EndpointConfig* findEndpoint(const std::vector<EndpointConfig>& endpoints,
@@ -1022,9 +1026,11 @@ public:
     /// Otherwise the new table is published with one pointer swap: a request
     /// that already resolved its endpoint finishes on the table it started
     /// with; every lookup after the swap sees only the new one. The main
-    /// configuration (flapi.yaml) is not re-read, and endpoints created at
-    /// runtime through the config service that have no file under
-    /// template.path are dropped. Reloads are serialised; thread-safe.
+    /// configuration (flapi.yaml) is not re-read; endpoints created or changed
+    /// at runtime through the config service without being written to a file
+    /// under template.path are dropped or reverted. If another writer changes
+    /// the table while the new set is built, nothing changes and the result
+    /// says to reload again. Reloads are serialised; thread-safe.
     EndpointsReloadResult reloadEndpoints(const EndpointAdmissionCheck& check = {});
 
     /// Pins the endpoint table THIS thread sees on `cm` for the pin's lifetime:
@@ -1034,8 +1040,10 @@ public:
     /// every `const EndpointConfig*` taken from those lookups stays valid until
     /// the pin ends. A change this thread makes to the table (the config
     /// service, the MCP config tools) moves the pin to the new table, so the
-    /// thread reads its own writes. Pins nest; destroy them on the thread that
-    /// created them, innermost first.
+    /// thread reads its own writes. Pins on one ConfigManager nest; a thread
+    /// holds one pin slot, so a pin on another ConfigManager unpins the outer
+    /// one until it ends. Destroy pins on the thread that created them,
+    /// innermost first.
     class EndpointTablePin {
     public:
         explicit EndpointTablePin(const ConfigManager& cm);
@@ -1121,8 +1129,6 @@ protected:
     // Serialises reloadEndpoints(); never held together with endpoints_mutex
     // except in that order.
     mutable MovableMutex reload_mutex;
-    // The served table, ignoring this thread's EndpointTablePin.
-    std::shared_ptr<const std::vector<EndpointConfig>> liveEndpointsSnapshot() const;
     // After this thread published `published`: an EndpointTablePin this thread
     // holds on this ConfigManager moves to it (read your own writes).
     void movePinTo(const std::shared_ptr<const std::vector<EndpointConfig>>& published) const;

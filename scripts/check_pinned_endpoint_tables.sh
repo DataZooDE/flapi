@@ -17,7 +17,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-offenders=$( (grep -rnE 'for[[:space:]]*\([^;]*:[[:space:]]*\*[^;]*(getEndpoints|endpointsSnapshot)\(\)[[:space:]]*\)' src/ \
+offenders=$( (grep -rnE 'for[[:space:]]*\([^;]*:[[:space:]]*\*[^;]*(getEndpoints|endpointsSnapshot)\(\)[[:space:]]*\)?[[:space:]]*\)' src/ \
+                  --include='*.hpp' --include='*.cpp' || true
+              # `const auto& eps = *cm->getEndpoints();` and `*(cm->getEndpoints())` bound by reference
+              grep -rnE '&[[:space:]]*[A-Za-z_][A-Za-z0-9_]*[[:space:]]*=[[:space:]]*\*[[:space:]]*\(?[^;]*(getEndpoints|endpointsSnapshot)\(\)[[:space:]]*\)?[[:space:]]*;' src/ \
                   --include='*.hpp' --include='*.cpp' || true
               grep -rnE '(getEndpoints|endpointsSnapshot)\(\)->c?(begin|end)\(' src/ \
                   --include='*.hpp' --include='*.cpp' || true) \
