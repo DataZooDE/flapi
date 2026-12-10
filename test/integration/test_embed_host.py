@@ -837,6 +837,11 @@ def _tool_names(base_url):
     return {t["name"] for t in body["result"]["tools"]}
 
 
+def _sdk_is_error(result):
+    """CallToolResult's error flag: `is_error` in mcp 2.x, `isError` in 1.x."""
+    return getattr(result, "is_error", getattr(result, "isError", None))
+
+
 @pytest.mark.asyncio
 async def test_a_reload_adds_and_removes_a_tool_in_an_open_mcp_session(workdir):
     host = EmbedHost(workdir, find_free_port()).start("flapi.yaml", "--reload-route")
@@ -856,8 +861,8 @@ async def test_a_reload_adds_and_removes_a_tool_in_an_open_mcp_session(workdir):
                 # The same session: not dropped, and it sees the new set.
                 assert sorted(t.name for t in (await session.list_tools()).tools) == ["list_orders", "pack_tool"]
                 added = await session.call_tool("pack_tool", {})
-                assert not added.isError, added
-                assert added.structuredContent["rows"] == HOST_ROWS, added
+                assert not _sdk_is_error(added), added
+                assert getattr(added, "structured_content", getattr(added, "structuredContent", None))["rows"] == HOST_ROWS, added
 
                 (workdir / "sqls" / "pack_tool.yaml").unlink()
                 status, body = _reload(host)
@@ -865,11 +870,11 @@ async def test_a_reload_adds_and_removes_a_tool_in_an_open_mcp_session(workdir):
                 assert [t.name for t in (await session.list_tools()).tools] == ["list_orders"]
                 try:
                     gone = await session.call_tool("pack_tool", {})
-                    assert gone.isError, gone
+                    assert _sdk_is_error(gone), gone
                 except Exception as e:  # McpError / MCPError, by SDK version
                     assert "pack_tool" in str(e), e
                 still = await session.call_tool("list_orders", {})
-                assert not still.isError, still
+                assert not _sdk_is_error(still), still
         # REST follows the same set.
         assert requests.get(f"{host.base_url}/orders", timeout=10).status_code == 200
     finally:
