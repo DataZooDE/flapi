@@ -806,3 +806,191 @@ def test_a_body_that_is_not_a_json_object_is_an_invalid_request(workdir, path):
         assert requests.get(f"{host.base_url}/host/ping", timeout=10).text == "pong"
     finally:
         assert host.stop() == 0, host.log()
+
+
+# ---------------------------------------------------------------------------
+# Embedder::reloadEndpoints(): the host changes the endpoint directory (installs
+# or removes a tool pack) and switches the RUNNING server to it. embed_host
+# --reload-route calls it from POST /host/reload and answers its result.
+
+def _tool_yaml(name, url_path=None, template="orders.sql"):
+    head = f"url-path: {url_path}\nmethod: GET\n" if url_path else ""
+    return (f"{head}mcp-tool:\n  name: {name}\n  description: Tool {name} over the host's orders\n"
+            f"template-source: {template}\nconnection:\n  - host\n")
+
+
+def _reload(host):
+    r = requests.post(f"{host.base_url}/host/reload", timeout=60)
+    assert r.status_code in (200, 409), r.text
+    return r.status_code, r.json()
+
+
+def _mcp_only(workdir):
+    orders = workdir / "sqls" / "orders.yaml"
+    orders.write_text("\n".join(l for l in orders.read_text().splitlines()
+                                if not l.startswith(("url-path:", "method:"))) + "\n")
+
+
+def _tool_names(base_url):
+    status, body = _jsonrpc(base_url, "tools/list", {})
+    assert status == 200 and "result" in body, body
+    return {t["name"] for t in body["result"]["tools"]}
+
+
+@pytest.mark.asyncio
+async def test_a_reload_adds_and_removes_a_tool_in_an_open_mcp_session(workdir):
+    host = EmbedHost(workdir, find_free_port()).start("flapi.yaml", "--reload-route")
+    try:
+        host.wait_until_serving()
+        async with _streamable_http_client(f"{host.base_url}/mcp") as streams:
+            async with ClientSession(streams[0], streams[1]) as session:
+                await session.initialize()
+                assert [t.name for t in (await session.list_tools()).tools] == ["list_orders"]
+
+                (workdir / "sqls" / "pack_tool.yaml").write_text(_tool_yaml("pack_tool"))
+                status, body = _reload(host)
+                assert status == 200 and body["ok"], body
+                assert body["added"] == ["pack_tool"] and body["removed"] == [], body
+                assert body["endpoint_count"] == 2, body
+
+                # The same session: not dropped, and it sees the new set.
+                assert sorted(t.name for t in (await session.list_tools()).tools) == ["list_orders", "pack_tool"]
+                added = await session.call_tool("pack_tool", {})
+                assert not added.isError, added
+                assert added.structuredContent["rows"] == HOST_ROWS, added
+
+                (workdir / "sqls" / "pack_tool.yaml").unlink()
+                status, body = _reload(host)
+                assert status == 200 and body["removed"] == ["pack_tool"], body
+                assert [t.name for t in (await session.list_tools()).tools] == ["list_orders"]
+                try:
+                    gone = await session.call_tool("pack_tool", {})
+                    assert gone.isError, gone
+                except Exception as e:  # McpError / MCPError, by SDK version
+                    assert "pack_tool" in str(e), e
+                still = await session.call_tool("list_orders", {})
+                assert not still.isError, still
+        # REST follows the same set.
+        assert requests.get(f"{host.base_url}/orders", timeout=10).status_code == 200
+    finally:
+        assert host.stop() == 0, host.log()
+
+
+def test_an_invalid_set_is_refused_with_every_problem_and_nothing_changes(workdir):
+    host = EmbedHost(workdir, find_free_port()).start("flapi.yaml", "--reload-route")
+    try:
+        host.wait_until_serving()
+        sqls = workdir / "sqls"
+        (sqls / "a_good.yaml").write_text(_tool_yaml("good_tool"))
+        (sqls / "b_broken.yaml").write_text("mcp-tool:\n  name: [unclosed\n")
+        (sqls / "c_no_template.yaml").write_text(_tool_yaml("no_template", template="missing.sql"))
+        status, body = _reload(host)
+        assert status == 409 and body["ok"] is False, body
+        files = sorted(e["file"] for e in body["errors"])
+        assert files == ["b_broken.yaml", "c_no_template.yaml"], body
+        assert any("missing.sql" in e["message"] for e in body["errors"]), body
+        assert body["endpoint_count"] == 1, body
+        # Nothing changed: not even the good file is served.
+        assert _tool_names(host.base_url) == {"list_orders"}
+        assert requests.get(f"{host.base_url}/orders", timeout=10).json()["data"] == HOST_ROWS
+        assert "reload refused" in host.log()
+    finally:
+        assert host.stop() == 0, host.log()
+
+
+def test_two_files_with_one_tool_name_are_refused(workdir):
+    host = EmbedHost(workdir, find_free_port()).start("flapi.yaml", "--reload-route")
+    try:
+        host.wait_until_serving()
+        (workdir / "sqls" / "pack_a.yaml").write_text(_tool_yaml("shared_tool"))
+        (workdir / "sqls" / "pack_b.yaml").write_text(_tool_yaml("shared_tool"))
+        (workdir / "sqls" / "zz_orders_again.yaml").write_text(_tool_yaml("list_orders"))
+        status, body = _reload(host)
+        assert status == 409, body
+        messages = {e["file"]: e["message"] for e in body["errors"]}
+        assert set(messages) == {"pack_b.yaml", "zz_orders_again.yaml"}, body
+        assert "Duplicate MCP tool name 'shared_tool'" in messages["pack_b.yaml"], body
+        assert "pack_a.yaml" in messages["pack_b.yaml"], body
+        assert "Duplicate MCP tool name 'list_orders'" in messages["zz_orders_again.yaml"], body
+        assert _tool_names(host.base_url) == {"list_orders"}
+    finally:
+        assert host.stop() == 0, host.log()
+
+
+def test_calls_during_reloads_all_succeed_on_the_old_or_the_new_set(workdir):
+    import threading
+
+    host = EmbedHost(workdir, find_free_port()).start("flapi.yaml", "--reload-route", "--allow-mcp-calls")
+    try:
+        host.wait_until_serving()
+        failures, calls, lists = [], [0], []
+        done = threading.Event()
+
+        def call_stable():
+            s = requests.Session()
+            while not done.is_set():
+                r = s.post(f"{host.base_url}/mcp/jsonrpc", timeout=30, json={
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": "list_orders", "arguments": {}}})
+                body = r.json()
+                if r.status_code != 200 or "result" not in body or body["result"].get("isError"):
+                    failures.append(r.text)
+                elif body["result"]["structuredContent"]["rows"] != HOST_ROWS:
+                    failures.append(r.text)
+                calls[0] += 1
+
+        def list_tools():
+            while not done.is_set():
+                lists.append(frozenset(_tool_names(host.base_url)))
+
+        threads = [threading.Thread(target=call_stable) for _ in range(4)] + [threading.Thread(target=list_tools)]
+        for t in threads:
+            t.start()
+        try:
+            sqls = workdir / "sqls"
+            for i in range(20):
+                if i % 2 == 0:
+                    (sqls / "pack_x.yaml").write_text(_tool_yaml("pack_x"))
+                    (sqls / "pack_y.yaml").write_text(_tool_yaml("pack_y"))
+                else:
+                    (sqls / "pack_x.yaml").unlink()
+                    (sqls / "pack_y.yaml").unlink()
+                status, body = _reload(host)
+                assert status == 200, body
+                time.sleep(0.02)
+        finally:
+            done.set()
+            for t in threads:
+                t.join()
+        assert failures == [], failures[:3]
+        assert calls[0] > 20
+        old, new = frozenset({"list_orders"}), frozenset({"list_orders", "pack_x", "pack_y"})
+        assert set(lists) <= {old, new}, set(lists) - {old, new}
+        assert host.process.poll() is None
+    finally:
+        assert host.stop() == 0, host.log()
+
+
+def test_a_reload_keeps_mcp_only_without_service_routes_or_task_persistence(workdir):
+    _mcp_only(workdir)
+    host = EmbedHost(workdir, find_free_port()).start(
+        "flapi.yaml", "--reload-route", "--mcp-only", "--no-service-routes", "--no-task-persistence")
+    try:
+        host.wait_until_serving(probe="/host/ping")
+        (workdir / "sqls" / "rest_pack.yaml").write_text(_tool_yaml("rest_pack", url_path="/rest_pack"))
+        status, body = _reload(host)
+        assert status == 409, body
+        assert body["errors"][0]["file"] == "rest_pack.yaml", body
+        assert "MCP only" in body["errors"][0]["message"], body
+        assert requests.get(f"{host.base_url}/rest_pack", timeout=10).status_code == 404
+
+        (workdir / "sqls" / "rest_pack.yaml").write_text(_tool_yaml("mcp_pack"))
+        status, body = _reload(host)
+        assert status == 200 and body["added"] == ["mcp_pack"], body
+        assert _tool_names(host.base_url) == {"list_orders", "mcp_pack"}
+        status, body = _jsonrpc(host.base_url, "tools/call", {"name": "mcp_pack", "arguments": {}})
+        assert body["result"]["structuredContent"]["rows"] == HOST_ROWS, body
+        assert requests.get(f"{host.base_url}/health", timeout=10).status_code == 404
+    finally:
+        assert host.stop() == 0, host.log()
+    assert "flapi_mcp_tasks" not in _host_report(host, "tables")

@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 
+#include "endpoint_reload.hpp"
 #include "flapi_app.hpp"
 #include "mcp_call_authorizer.hpp"
 
@@ -127,6 +128,39 @@ public:
     /// Stops serving: in-flight requests finish, then serve() returns.
     /// Thread-safe and idempotent; may be called before serve().
     void stop();
+
+    /// Switches flAPI to the endpoint files under template.path as they are
+    /// now, without a restart. The host calls it after it changed that
+    /// directory (installed or removed a tool pack, say), ideally atomically:
+    /// flAPI reads each file once, but a file half-written while it reads is
+    /// read half-written.
+    ///
+    /// The new set is checked whole before anything changes: every file must
+    /// load and validate (a missing template is an error), no two endpoints may
+    /// share an MCP tool, resource or prompt name or a REST route (across
+    /// files), and with Options::mcp_only none may have a url-path. On any
+    /// problem the endpoints served before are served still, and the result
+    /// lists every problem with its file (`ok` false). It does not throw for a
+    /// bad set.
+    ///
+    /// On success the new set replaces the old one in one step: requests
+    /// already running finish on the set they started with (an MCP request and
+    /// its authorize_mcp_call see one set, and McpCall::endpoint stays valid for
+    /// the call), and every request after the switch sees only the new set.
+    /// MCP sessions stay open; tools/list, resources/list and prompts/list
+    /// answer from the new set, and an older pagination cursor is refused.
+    /// flAPI cannot push notifications/tools/list_changed (it has no
+    /// server-to-client stream and advertises listChanged: false), so clients
+    /// see the change on their next list call.
+    ///
+    /// SQL templates are read from disk when a request runs, not at reload: a
+    /// request still running on the old set reads the old set's template
+    /// files, so keep a removed pack's files until those requests have ended.
+    ///
+    /// flapi.yaml itself (connections, auth, mcp settings) is not re-read.
+    /// Thread-safe; reloads are serialised. May be called before serve(),
+    /// while it runs and after stop().
+    EndpointsReloadResult reloadEndpoints();
 
 private:
     struct Impl;

@@ -25,6 +25,9 @@
 //   --no-task-persistence    Options::persist_mcp_tasks = false
 //   --no-cloud-credentials   Options::load_cloud_credentials = false
 //   --no-service-routes      Options::service_routes = false
+//   --reload-route           serve POST /host/reload, which calls
+//                            Embedder::reloadEndpoints() and answers its result
+//                            as JSON (a host installing a tool pack does this)
 // Each authorizer prints "embed_host: asked about <method> <name>
 // principal=<subject[roles]|-> endpoint=<name@file|-> arguments=<json|->".
 // At exit it prints the host's tables and secrets.
@@ -39,6 +42,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <filesystem>
 
@@ -49,6 +53,8 @@
 namespace {
 
 std::atomic<bool> g_stop{false};
+// The Embedder /host/reload reloads; set once it is constructed.
+std::atomic<flapi::Embedder*> g_embedder{nullptr};
 
 // The first value of a one-row query, or its error.
 std::string queryScalar(duckdb::DuckDB& db, const std::string& sql) {
@@ -65,11 +71,33 @@ void onSignal(int) {
     g_stop.store(true);
 }
 
+crow::json::wvalue reloadResultJson(const flapi::EndpointsReloadResult& result) {
+    crow::json::wvalue body;
+    body["ok"] = result.ok;
+    body["endpoint_count"] = result.endpoint_count;
+    std::vector<crow::json::wvalue> errors;
+    for (const auto& problem : result.errors) {
+        crow::json::wvalue error;
+        error["file"] = std::filesystem::path(problem.file).filename().string();
+        error["message"] = problem.message;
+        errors.push_back(std::move(error));
+    }
+    body["errors"] = std::move(errors);
+    const auto list = [](const std::vector<std::string>& items) {
+        std::vector<crow::json::wvalue> values(items.begin(), items.end());
+        return crow::json::wvalue(std::move(values));
+    };
+    body["warnings"] = list(result.warnings);
+    body["added"] = list(result.added);
+    body["removed"] = list(result.removed);
+    return body;
+}
+
 int usage() {
     std::cerr << "usage: embed_host --config <flapi.yaml> --port <port> [--try-config <yaml>] "
                  "[--try-throwing-routes] [--extension-key <key>]... [--harden-host-database] [--lifecycle-checks] "
                  "[--destroy-while-serving] [--refuse-mcp-calls|--allow-mcp-calls|--throwing-mcp-authorizer] [--mcp-only] "
-                 "[--no-task-persistence] [--no-cloud-credentials] [--no-service-routes]\n";
+                 "[--no-task-persistence] [--no-cloud-credentials] [--no-service-routes] [--reload-route]\n";
     return 2;
 }
 
@@ -125,6 +153,7 @@ int main(int argc, char* argv[]) {
     bool lifecycle_checks = false;
     bool destroy_while_serving = false;
     std::string mcp_authorizer;
+    bool reload_route = false;
     for (int i = 1; i < argc; ++i) {
         const std::string flag = argv[i];
         const bool has_value = i + 1 < argc;
@@ -154,6 +183,8 @@ int main(int argc, char* argv[]) {
             options.load_cloud_credentials = false;
         } else if (flag == "--no-service-routes") {
             options.service_routes = false;
+        } else if (flag == "--reload-route") {
+            reload_route = true;
         } else {
             return usage();
         }
@@ -177,8 +208,22 @@ int main(int argc, char* argv[]) {
     }
 
     // A route of the host's own, next to flAPI's endpoints.
-    options.register_routes = [](flapi::FlapiApp& app) {
+    options.register_routes = [reload_route](flapi::FlapiApp& app) {
         CROW_ROUTE(app, "/host/ping")([] { return crow::response(200, "text/plain", "pong"); });
+        if (reload_route) {
+            // Host routes are not authenticated by flAPI: a real host guards this.
+            CROW_ROUTE(app, "/host/reload").methods(crow::HTTPMethod::Post)([] {
+                auto* embedder = g_embedder.load();
+                if (embedder == nullptr) {
+                    return crow::response(503, "text/plain", "not ready");
+                }
+                const auto result = embedder->reloadEndpoints();
+                std::cerr << "embed_host: reload " << (result.ok ? "ok" : "refused") << std::endl;
+                crow::response response(result.ok ? 200 : 409, reloadResultJson(result).dump());
+                response.set_header("Content-Type", "application/json");
+                return response;
+            });
+        }
     };
 
     if (!mcp_authorizer.empty()) {
@@ -232,6 +277,7 @@ int main(int argc, char* argv[]) {
         std::cerr << "embed_host: " << e.what() << "\n";
         return 1;
     }
+    g_embedder.store(flapi.get());
     std::cerr << "embed_host: host lock_configuration=" << hostSetting(db, "lock_configuration") << "\n";
 
     if (lifecycle_checks) {
@@ -250,6 +296,7 @@ int main(int argc, char* argv[]) {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
         if (destroy_while_serving) {
+            g_embedder.store(nullptr);
             flapi.reset();   // ~Embedder stops the server and waits for serve() to return
             std::cerr << "embed_host: Embedder destroyed while serving\n";
         } else {
@@ -278,6 +325,7 @@ int main(int argc, char* argv[]) {
             std::cerr << "embed_host: second serve(): " << e.what() << "\n";
         }
     }
+    g_embedder.store(nullptr);
     flapi.reset();
     std::cerr << "embed_host: host databases after flAPI: " << hostDatabases(db) << "\n";
     std::cerr << "embed_host: host tables after flAPI: " << hostTables(db) << "\n";

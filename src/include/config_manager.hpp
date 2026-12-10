@@ -24,6 +24,7 @@
 #include "route_translator.hpp"
 #include "extended_yaml_parser.hpp"
 #include "path_utils.hpp"
+#include "endpoint_reload.hpp"
 
 namespace flapi {
 
@@ -995,6 +996,51 @@ public:
         std::vector<std::string> warnings;
     };
     FileReloadResult reloadEndpointFile(const std::filesystem::path& file);
+
+    /// "" when `endpoint` may be served, or why not. A host's extra rule for
+    /// reloadEndpoints() (flapi::Embedder applies Options::mcp_only with one).
+    using EndpointAdmissionCheck = std::function<std::string(const EndpointConfig&)>;
+
+    /// Re-read every endpoint file under template.path and replace the served
+    /// endpoint table with what is there now, in one step.
+    ///
+    /// The new set is built aside and checked whole first: every file must
+    /// parse and validate (as --validate-config judges it: a missing template
+    /// is an error), no two endpoints may share an MCP tool/resource/prompt
+    /// name or a REST route (DuplicateEndpointProblem, across files), mcp.path
+    /// must stay free, and `check` must accept every endpoint. On any problem
+    /// nothing changes and the result lists them all, each with its file.
+    ///
+    /// Otherwise the new table is published with one pointer swap: a request
+    /// that already resolved its endpoint finishes on the table it started
+    /// with; every lookup after the swap sees only the new one. The main
+    /// configuration (flapi.yaml) is not re-read, and endpoints created at
+    /// runtime through the config service that have no file under
+    /// template.path are dropped. Reloads are serialised; thread-safe.
+    EndpointsReloadResult reloadEndpoints(const EndpointAdmissionCheck& check = {});
+
+    /// Pins the endpoint table THIS thread sees on `cm` for the pin's lifetime:
+    /// getEndpoints(), endpointsSnapshot() and the getEndpointFor* lookups on
+    /// `cm` all answer from the pinned snapshot, so one request judges, checks
+    /// and runs against the same table even if a reload lands mid-request, and
+    /// every `const EndpointConfig*` taken from those lookups stays valid until
+    /// the pin ends. A change this thread makes to the table (the config
+    /// service, the MCP config tools) moves the pin to the new table, so the
+    /// thread reads its own writes. Pins nest; destroy them on the thread that
+    /// created them, innermost first.
+    class EndpointTablePin {
+    public:
+        explicit EndpointTablePin(const ConfigManager& cm);
+        /// Pins `snapshot`, one taken earlier (on another thread, say).
+        EndpointTablePin(const ConfigManager& cm, std::shared_ptr<const std::vector<EndpointConfig>> snapshot);
+        ~EndpointTablePin();
+        EndpointTablePin(const EndpointTablePin&) = delete;
+        EndpointTablePin& operator=(const EndpointTablePin&) = delete;
+
+    private:
+        const ConfigManager* previous_owner_;
+        std::shared_ptr<const std::vector<EndpointConfig>> previous_snapshot_;
+    };
 
     /// Remove exactly this endpoint (url-path AND method, or MCP name), not
     /// every endpoint whose path matches - removeEndpointByPath("/orders")

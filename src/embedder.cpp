@@ -192,4 +192,10 @@ void Embedder::stop() {
     impl_->server->stop();
 }
 
+EndpointsReloadResult Embedder::reloadEndpoints() {
+    EndpointsReloadResult result;
+    result.errors.push_back({"", "not implemented"});
+    return result;
+}
+
 }  // namespace flapi

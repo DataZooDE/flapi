@@ -4803,3 +4803,22 @@ template bool ConfigManager::safeGet<bool>(const YAML::Node& node, const std::st
 template int ConfigManager::safeGet<int>(const YAML::Node& node, const std::string& key, const std::string& path, const int& defaultValue) const;
 
 } // namespace flapi
+
+namespace flapi {
+
+EndpointsReloadResult ConfigManager::reloadEndpoints(const EndpointAdmissionCheck&) {
+    EndpointsReloadResult result;
+    result.errors.push_back({"", "not implemented"});
+    return result;
+}
+
+ConfigManager::EndpointTablePin::EndpointTablePin(const ConfigManager&)
+    : previous_owner_(nullptr) {}
+
+ConfigManager::EndpointTablePin::EndpointTablePin(const ConfigManager&,
+                                                  std::shared_ptr<const std::vector<EndpointConfig>>)
+    : previous_owner_(nullptr) {}
+
+ConfigManager::EndpointTablePin::~EndpointTablePin() = default;
+
+}  // namespace flapi
