@@ -104,8 +104,8 @@ std::vector<SecurityWarning> SecurityAuditor::audit(const ConfigManager& config)
         }
     }
 
-    const auto pinned_endpoints = config.getEndpoints();
-    for (const auto& endpoint : *pinned_endpoints) {
+    const auto endpoint_table = config.getEndpoints();
+    for (const auto& endpoint : *endpoint_table) {
         // Inherited credentials are the global block's, reported above once.
         if (endpoint.auth.inherited) {
             continue;
@@ -195,8 +195,8 @@ std::vector<SecurityWarning> SecurityAuditor::audit(const ConfigManager& config)
         const bool wildcard = origins.empty() ||
             std::find(origins.begin(), origins.end(), "*") != origins.end();
         bool any_auth = config.isAuthEnabled() || mcp.auth.enabled;
-        const auto pinned_endpoints = config.getEndpoints();
-        for (const auto& endpoint : *pinned_endpoints) {
+        const auto endpoint_table = config.getEndpoints();
+        for (const auto& endpoint : *endpoint_table) {
             any_auth = any_auth || endpoint.auth.enabled;
         }
         if (wildcard && any_auth) {

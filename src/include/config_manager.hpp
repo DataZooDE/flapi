@@ -10,6 +10,7 @@
 #include <iostream>
 #include <optional>
 #include <regex>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -825,9 +826,12 @@ public:
     // Mutations copy the vector, modify the copy, and swap the pointer, so a
     // snapshot already handed out is never written to.
     std::shared_ptr<const std::vector<EndpointConfig>> endpointsSnapshot() const;
-    /// The served table, ignoring this thread's EndpointTablePin: for state
-    /// shared across requests that must only ever move forward (the MCP list
-    /// cache), never for judging one request.
+    /// The served table, ignoring this thread's EndpointTablePin.
+    ///
+    /// Readers judging one request use getEndpoints()/endpointsSnapshot() (the
+    /// pin, when there is one). Writers and their pre-checks (duplicates,
+    /// overlaps) and state shared across requests (the MCP list cache) use
+    /// this: a write lands on the live table, so it must be judged against it.
     std::shared_ptr<const std::vector<EndpointConfig>> liveEndpointsSnapshot() const;
     static const EndpointConfig* findEndpoint(const std::vector<EndpointConfig>& endpoints,
                                               const std::string& path);
@@ -929,12 +933,19 @@ public:
     void LogRouteOverlaps(const EndpointConfig& candidate, const EndpointConfig* replacing = nullptr) const;
     /// DuplicateEndpointProblem against `table` instead of the served table
     /// (reloadEndpoints() checks a new set before it is served).
-    static std::string DuplicateEndpointProblemIn(const std::vector<EndpointConfig>& table,
+    static std::string DuplicateEndpointProblemIn(std::span<const EndpointConfig> table,
                                                   const EndpointConfig& candidate,
                                                   const EndpointConfig* replacing = nullptr);
-    /// LogRouteOverlaps against the first `count` endpoints of `table`.
-    static void LogRouteOverlapsIn(const std::vector<EndpointConfig>& table, std::size_t count,
-                                   const EndpointConfig& candidate, const EndpointConfig* replacing = nullptr);
+    /// LogRouteOverlaps against `table`.
+    static void LogRouteOverlapsIn(std::span<const EndpointConfig> table, const EndpointConfig& candidate,
+                                   const EndpointConfig* replacing = nullptr);
+    /// Whether a validateEndpointConfig() warning is a missing template-source:
+    /// --validate-config and reloadEndpoints() count it as an error (every
+    /// request to that endpoint would answer 500).
+    static bool IsMissingTemplateWarning(const std::string& warning);
+    /// Whether an EndpointConfigParser error means "not an endpoint file" (a
+    /// shared config or a template): skipped by the scans, not an error.
+    static bool IsNotAnEndpointFile(const std::string& parse_error);
     /// The HTTP method as flapi stores and compares it: trimmed, upper-case,
     /// empty -> GET. Does not judge it; see HttpMethodProblem.
     static std::string CanonicalHttpMethod(const std::string& method);

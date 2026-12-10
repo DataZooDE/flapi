@@ -112,7 +112,10 @@ instead of overwriting that write. The MCP list cache rebuilds from
 `getEndpoints()`, `endpointsSnapshot()` and the `getEndpointFor*` lookups on one
 ConfigManager answer from one snapshot on the current thread for the pin's
 lifetime, so raw `const EndpointConfig*` taken under it stay valid. A write this
-thread makes moves its pin to the new table (read your own writes).
+thread makes moves its pin to the new table (read your own writes). Pins are for
+readers: writers and their pre-checks (`DuplicateEndpointProblem`,
+`LogRouteOverlaps`) and caches shared across requests read
+`liveEndpointsSnapshot()`, because a write lands on the live table.
 `MCPRouteHandlers::handleMessage` pins for each message and the MCP Tasks path
 pins the authorized table inside the task.
 

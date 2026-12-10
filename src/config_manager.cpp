@@ -161,6 +161,12 @@ ConfigManager::EndpointTablePin::EndpointTablePin(const ConfigManager& cm,
 }
 
 ConfigManager::EndpointTablePin::~EndpointTablePin() {
+    // An outer pin on the same ConfigManager keeps what this thread wrote
+    // meanwhile (the write moved the inner pin); otherwise it gets its own
+    // table back.
+    if (previous_owner_ == t_endpoint_pin.owner) {
+        previous_snapshot_ = std::move(t_endpoint_pin.snapshot);
+    }
     t_endpoint_pin.owner = previous_owner_;
     t_endpoint_pin.snapshot = std::move(previous_snapshot_);
 }
@@ -1433,7 +1439,7 @@ void ConfigManager::loadEndpointConfig(const std::string& config_file) {
         
         if (!parse_result.success) {
             // Check if it's just not an endpoint file (vs a real error)
-            if (parse_result.error_message.find("Not a valid endpoint configuration") != std::string::npos) {
+            if (IsNotAnEndpointFile(parse_result.error_message)) {
             CROW_LOG_DEBUG << "\t\tSkipping non-endpoint configuration file: " << config_file;
             return; // Skip this file - it's likely a shared config or template
         }
@@ -3818,11 +3824,12 @@ bool skippedFor(const EndpointConfig& ep, const EndpointConfig& candidate, const
 
 std::string ConfigManager::DuplicateEndpointProblem(const EndpointConfig& candidate,
                                                     const EndpointConfig* replacing) const {
-    const auto snapshot = endpointsSnapshot();
+    // The live table, not this thread's pin: the write this check guards lands there.
+    const auto snapshot = liveEndpointsSnapshot();
     return DuplicateEndpointProblemIn(*snapshot, candidate, replacing);
 }
 
-std::string ConfigManager::DuplicateEndpointProblemIn(const std::vector<EndpointConfig>& table,
+std::string ConfigManager::DuplicateEndpointProblemIn(std::span<const EndpointConfig> table,
                                                       const EndpointConfig& candidate,
                                                       const EndpointConfig* replacing) {
     const auto where = [](const EndpointConfig& ep) {
@@ -3891,13 +3898,12 @@ std::string ConfigManager::DuplicateEndpointProblemIn(const std::vector<Endpoint
 }
 
 void ConfigManager::LogRouteOverlaps(const EndpointConfig& candidate, const EndpointConfig* replacing) const {
-    const auto snapshot = endpointsSnapshot();
-    LogRouteOverlapsIn(*snapshot, snapshot->size(), candidate, replacing);
+    const auto snapshot = liveEndpointsSnapshot();
+    LogRouteOverlapsIn(*snapshot, candidate, replacing);
 }
 
-void ConfigManager::LogRouteOverlapsIn(const std::vector<EndpointConfig>& table, std::size_t count,
-                                       const EndpointConfig& candidate, const EndpointConfig* replacing) {
-    const std::span<const EndpointConfig> known(table.data(), std::min(count, table.size()));
+void ConfigManager::LogRouteOverlapsIn(std::span<const EndpointConfig> known, const EndpointConfig& candidate,
+                                       const EndpointConfig* replacing) {
     for (const auto& ep : known) {
         if (skippedFor(ep, candidate, replacing)) {
             continue;
@@ -4700,7 +4706,7 @@ ConfigManager::FileReloadResult ConfigManager::reloadEndpointFile(const std::fil
         auto parse_result = parser.parseFromFile(file);
         if (!parse_result.success) {
             result.status = 400;
-            result.error = parse_result.error_message.find("Not a valid endpoint configuration") != std::string::npos
+            result.error = IsNotAnEndpointFile(parse_result.error_message)
                 ? file.string() + " is not an endpoint file (no url-path, mcp-tool, mcp-resource or mcp-prompt)"
                 : file.string() + ": " + parse_result.error_message;
             return result;
@@ -4710,7 +4716,7 @@ ConfigManager::FileReloadResult ConfigManager::reloadEndpointFile(const std::fil
         // The file's identity, so the duplicate check skips the endpoint this
         // file already holds - and only that one.
         {
-            const auto snapshot = endpointsSnapshot();
+            const auto snapshot = liveEndpointsSnapshot();
             for (const auto& ep : *snapshot) {
                 if (!ep.config_file_path.empty() && canonicalOrSelf(ep.config_file_path) == wanted) {
                     fresh.config_file_path = ep.config_file_path;
@@ -4855,17 +4861,14 @@ template int ConfigManager::safeGet<int>(const YAML::Node& node, const std::stri
 
 namespace flapi {
 
-namespace {
-
-// Validator findings --validate-config counts as errors although the validator
-// files them as warnings: an endpoint without its template answers every
-// request with a 500.
-bool isMissingTemplate(const std::string& warning) {
-    return warning.rfind("Template file does not exist:", 0) == 0 ||
-           warning.rfind("Cache template file does not exist:", 0) == 0;
+// The validator's own wording (validateEndpointConfig): change both together.
+bool ConfigManager::IsMissingTemplateWarning(const std::string& warning) {
+    return warning.rfind("Template file does not exist:", 0) == 0;
 }
 
-}  // namespace
+bool ConfigManager::IsNotAnEndpointFile(const std::string& parse_error) {
+    return parse_error.find("Not a valid endpoint configuration") != std::string::npos;
+}
 
 EndpointsReloadResult ConfigManager::reloadEndpoints(const EndpointAdmissionCheck& check) {
     std::lock_guard<MovableMutex> reload_guard(reload_mutex);
@@ -4875,10 +4878,10 @@ EndpointsReloadResult ConfigManager::reloadEndpoints(const EndpointAdmissionChec
     // rather than silently overwriting that write.
     const auto base = liveEndpointsSnapshot();
     EndpointsReloadResult result;
-    const auto refuse = [&](const std::string& file, const std::string& message) {
+    const auto addProblem = [&](const std::string& file, const std::string& message) {
         result.errors.push_back({PathSchemeUtils::RedactUrl(file), RedactUrlsInText(message)});
     };
-    const auto refused = [&]() {
+    const auto refusedResult = [&]() {
         result.endpoint_count = liveEndpointsSnapshot()->size();
         std::string first = result.errors.front().file.empty()
             ? result.errors.front().message
@@ -4893,8 +4896,8 @@ EndpointsReloadResult ConfigManager::reloadEndpoints(const EndpointAdmissionChec
     try {
         files = endpointFilesUnder(template_path);
     } catch (const std::exception& e) {
-        refuse("", e.what());
-        return refused();
+        addProblem("", e.what());
+        return refusedResult();
     }
 
     // Validation reads the templates as they are now, not as a cache remembers them.
@@ -4913,10 +4916,10 @@ EndpointsReloadResult ConfigManager::reloadEndpoints(const EndpointAdmissionChec
             EndpointConfigParser parser(yaml_parser, this);
             auto parsed = parser.parseFromFile(file);
             if (!parsed.success) {
-                if (parsed.error_message.find("Not a valid endpoint configuration") != std::string::npos) {
+                if (IsNotAnEndpointFile(parsed.error_message)) {
                     continue;   // a shared config or template, as at startup
                 }
-                refuse(file, parsed.error_message.empty() ? "Parsing failed (no error message provided)"
+                addProblem(file, parsed.error_message.empty() ? "Parsing failed (no error message provided)"
                                                           : parsed.error_message);
                 continue;
             }
@@ -4925,40 +4928,40 @@ EndpointsReloadResult ConfigManager::reloadEndpoints(const EndpointAdmissionChec
                 result.warnings.push_back(PathSchemeUtils::RedactUrl(file) + ": " + warning);
             }
         } catch (const std::exception& e) {
-            refuse(file, e.what());
+            addProblem(file, e.what());
             continue;
         }
 
         const std::size_t problems_before = result.errors.size();
         const auto validation = validateEndpointConfig(endpoint);
         for (const auto& error : validation.errors) {
-            refuse(file, error);
+            addProblem(file, error);
         }
         for (const auto& warning : validation.warnings) {
-            if (isMissingTemplate(warning)) {
-                refuse(file, warning);
+            if (IsMissingTemplateWarning(warning)) {
+                addProblem(file, warning);
             } else {
                 result.warnings.push_back(PathSchemeUtils::RedactUrl(file) + ": " + warning);
             }
         }
         if (enforce_containment && !endpoint.isMCPPrompt() && !endpoint.templateSource.empty()) {
             if (const auto problem = TemplatePathProblem(endpoint.templateSource); !problem.empty()) {
-                refuse(file, "Template source escapes template.path (" + getTemplatePath() + "): " + problem);
+                addProblem(file, "Template source escapes template.path (" + getTemplatePath() + "): " + problem);
             }
         }
         for (const auto& mcp_path : {mcp_config.path, std::string(mcp::constants::MCP_LEGACY_PATH)}) {
             if (!endpoint.urlPath.empty() && endpoint.urlPath == mcp_path) {
-                refuse(file, "the MCP endpoint '" + mcp_path + "' is also the url-path of " +
-                                 endpoint.getIdentifier() + ", which it would hide; change the endpoint's url-path");
+                addProblem(file, "the MCP endpoint '" + mcp_path + "' is also the url-path of " +
+                                 endpoint.getIdentifier() + ", which it would hide; set mcp.path or change the endpoint's url-path");
             }
         }
         if (check) {
             if (const auto why = check(endpoint); !why.empty()) {
-                refuse(file, why);
+                addProblem(file, why);
             }
         }
         if (const auto duplicate = DuplicateEndpointProblemIn(seen, endpoint); !duplicate.empty()) {
-            refuse(file, duplicate);
+            addProblem(file, duplicate);
         }
         seen.push_back(endpoint);
         if (result.errors.size() == problems_before) {
@@ -4966,10 +4969,10 @@ EndpointsReloadResult ConfigManager::reloadEndpoints(const EndpointAdmissionChec
         }
     }
     if (!result.errors.empty()) {
-        return refused();
+        return refusedResult();
     }
 
-    // What loadConfig() does after the startup scan.
+    // As loadConfig() does after the startup scan (keep the two in step).
     if (global_auth_config.oidc) {
         for (auto& ep : *next) {
             if (ep.auth.type == "oidc" && !ep.auth.oidc) {
@@ -4978,7 +4981,7 @@ EndpointsReloadResult ConfigManager::reloadEndpoints(const EndpointAdmissionChec
         }
     }
     for (std::size_t i = 0; i < next->size(); ++i) {
-        LogRouteOverlapsIn(*next, i, (*next)[i]);
+        LogRouteOverlapsIn(std::span<const EndpointConfig>(next->data(), i), (*next)[i]);
     }
 
     // One swap: a lookup gets the old table or the new one, never a mix.
@@ -4988,7 +4991,7 @@ EndpointsReloadResult ConfigManager::reloadEndpoints(const EndpointAdmissionChec
     {
         std::lock_guard<MovableMutex> guard(endpoints_mutex);
         if (endpoints_snapshot != base) {
-            refuse("", "the endpoint table changed while it was reloaded (an endpoint was created, updated, "
+            addProblem("", "the endpoint table changed while it was reloaded (an endpoint was created, updated, "
                        "deleted or reloaded meanwhile); nothing changed - reload again");
         } else {
             previous = endpoints_snapshot;
@@ -4997,7 +5000,7 @@ EndpointsReloadResult ConfigManager::reloadEndpoints(const EndpointAdmissionChec
         }
     }
     if (!result.errors.empty()) {
-        return refused();
+        return refusedResult();
     }
     movePinTo(published);
     SQLTemplateProcessor::clearTemplateCache();

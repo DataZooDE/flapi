@@ -289,20 +289,10 @@ flAPI can be extended through:
    (the host may also decide every MCP request but listing and negotiation, knowing the caller,
    arguments and endpoint: `Options::authorize_mcp_call`; and keep flAPI's tasks, cloud secrets and
    service routes out of its instance and listener). `Embedder::reloadEndpoints()` switches the
-   running server to the endpoint files under `template.path` as they are now (a host installing or
-   removing a tool pack): the new set is validated whole (load, validator, duplicate MCP names and
-   REST routes across files, `mcp_only`) and either refused with every problem and its file, nothing
-   changed, or published with one swap of the copy-on-write endpoint table. A request in flight
-   keeps the table it started with: REST through its `RequestContext`, an MCP message (and an MCP
-   task) through a `ConfigManager::EndpointTablePin`, so the host's authorizer, flAPI's checks and
-   the execution judge one set. MCP sessions stay open; the `*/list` methods answer from the new set
-   on the next call (flAPI advertises `listChanged: false` and sends no list_changed notification).
-   flapi.yaml is not re-read; SQL templates are read from disk when a request runs, so a host
-   installs a new pack version side by side (never over an installed pack's files) and keeps a
-   removed pack's files until the requests still running on the old set have ended. A write by
-   another writer (config service) while the new set is built makes the reload refuse rather than
-   overwrite it. State derived once at startup (CORS's auth switch, AWS Secrets Manager credentials
-   of endpoint auth blocks, the security audit) is not refreshed.
+   running server to the endpoint files as they are now (a host installing a tool pack): validated
+   whole, then one swap of the copy-on-write endpoint table, each request finishing on the table it
+   started with. Contract: `src/include/embedder.hpp`; mechanics:
+   [components/config-system.md](./components/config-system.md).
 
 ## Related Documentation
 

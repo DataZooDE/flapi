@@ -41,8 +41,8 @@ YAML::Node OpenAPIDocGenerator::generateDoc(flapi::FlapiApp& app)
     // Paths
     // Group endpoints by URL path to merge multiple HTTP methods for the same path
     std::map<std::string, std::vector<EndpointConfig>> endpointsByPath;
-    const auto pinned_endpoints = configManager->getEndpoints();
-    for (const auto& endpoint : *pinned_endpoints) {
+    const auto endpoint_table = configManager->getEndpoints();
+    for (const auto& endpoint : *endpoint_table) {
         if (!endpoint.isRESTEndpoint()) {
             continue;   // an MCP-only tool/resource/prompt has no URL to document
         }

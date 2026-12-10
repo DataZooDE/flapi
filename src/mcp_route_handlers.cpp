@@ -803,6 +803,11 @@ void MCPRouteHandlers::registerRoutes(flapi::FlapiApp& app, int port, bool servi
 
 void MCPRouteHandlers::cacheOutputSchemaFromRows(const std::string& tool_name,
                                                 const std::string& rows_json, bool capped) const {
+    // A call still running on a table a reload replaced must not teach the
+    // new tool of that name its old row shape.
+    if (config_manager_->getEndpoints() != config_manager_->liveEndpointsSnapshot()) {
+        return;
+    }
     {
         std::lock_guard<std::mutex> lock(output_schema_mu_);
         if (output_schema_cache_.count(tool_name)) {
@@ -1395,8 +1400,8 @@ std::optional<MCPResponse> MCPRouteHandlers::askHostAboutCall(const MCPRequest& 
         if (!name.empty()) {
             const std::string resource_name =
                 name.rfind("flapi://", 0) == 0 ? name.substr(std::string("flapi://").size()) : std::string();
-            const auto pinned_endpoints = config_manager_->getEndpoints();
-            for (const auto& e : *pinned_endpoints) {
+            const auto endpoint_table = config_manager_->getEndpoints();
+            for (const auto& e : *endpoint_table) {
                 if ((m == "tools/call" && e.isMCPTool() && e.mcp_tool->name == name)
                     || (m == "prompts/get" && e.isMCPPrompt() && e.mcp_prompt->name == name)
                     || (m == "resources/read" && e.isMCPResource() && e.mcp_resource->name == resource_name)) {
@@ -1899,8 +1904,8 @@ MCPResponse MCPRouteHandlers::handleToolsCallRequest(const MCPRequest& request, 
                 // tasks capability. A client that cannot poll never sees a task —
                 // it falls through to the synchronous path below.
                 const EndpointConfig* ep = nullptr;
-                const auto pinned_endpoints = config_manager_->getEndpoints();
-                for (const auto& e : *pinned_endpoints) {
+                const auto endpoint_table = config_manager_->getEndpoints();
+                for (const auto& e : *endpoint_table) {
                     if (e.isMCPTool() && e.mcp_tool->name == tool_name) {
                         ep = &e;
                         break;
@@ -2122,8 +2127,8 @@ MCPResponse MCPRouteHandlers::handleResourcesTemplatesListRequest(const MCPReque
     try {
         // Collect resources that declare a uri-template.
         std::vector<crow::json::wvalue> templates;
-        const auto pinned_endpoints = config_manager_->getEndpoints();
-        for (const auto& endpoint : *pinned_endpoints) {
+        const auto endpoint_table = config_manager_->getEndpoints();
+        for (const auto& endpoint : *endpoint_table) {
             if (endpoint.isMCPResource() && !endpoint.mcp_resource->uri_template.empty()) {
                 crow::json::wvalue t;
                 t["uriTemplate"] = endpoint.mcp_resource->uri_template;
