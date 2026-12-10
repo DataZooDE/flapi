@@ -204,6 +204,45 @@ TEST_CASE("a reload refuses a set the host's admission check rejects", "[endpoin
     CHECK(cm->endpointsSnapshot() == before);
 }
 
+TEST_CASE("a write that lands during a reload is not lost", "[endpoints][reload]") {
+    // The admission check runs while the reload builds its new table aside;
+    // a config-service write landing in that window (here: from another
+    // thread, inside the check) must not be overwritten by the stale table.
+    TempTestConfig config("flapi_reload_race");
+    writeTool(config, "alpha", "alpha");
+    auto cm = config.createConfigManager();
+    writeTool(config, "beta", "beta");
+
+    bool wrote = false;
+    const auto result = cm->reloadEndpoints([&](const EndpointConfig&) {
+        if (!wrote) {
+            wrote = true;
+            std::thread([&] {
+                EndpointConfig created;
+                created.urlPath = "/created-at-runtime";
+                created.method = "GET";
+                created.templateSource = "alpha.sql";
+                cm->addEndpoint(created);
+            }).join();
+        }
+        return std::string();
+    });
+    INFO(describe(result));
+    REQUIRE(wrote);
+    REQUIRE_FALSE(result.ok);
+    REQUIRE(result.errors.size() == 1);
+    CHECK_THAT(result.errors[0].message, ContainsSubstring("changed while"));
+    // The write survived, and the reload published nothing.
+    CHECK(cm->getEndpointForPathAndMethod("/created-at-runtime", "GET"));
+    CHECK(toolNames(*cm).count("beta") == 0);
+
+    // Retried with nothing racing it, the reload goes through.
+    const auto retried = cm->reloadEndpoints();
+    INFO(describe(retried));
+    CHECK(retried.ok);
+    CHECK(toolNames(*cm).count("beta") == 1);
+}
+
 TEST_CASE("a reload refuses an endpoint on the MCP path", "[endpoints][reload]") {
     TempTestConfig config("flapi_reload_mcp_path");
     writeTool(config, "alpha", "alpha");
@@ -607,4 +646,77 @@ TEST_CASE("MCP calls running across reloads see one set and a live endpoint", "[
     CHECK(calls.load() > 0);
     CHECK(asked.load() > 0);
     CHECK(bad_endpoint.load() == 0);
+}
+
+TEST_CASE("tools/list never goes back to the old set once a reload returned", "[embedder][reload][concurrency]") {
+    // A tools/list pinned to the old table must not rebuild the shared tool
+    // list from it after the swap: a list that starts after reloadEndpoints()
+    // returned, with no reload running, shows exactly the new set.
+    EmbedFixture fx;
+    ServedEmbedder served(fx.config.configPath(), {});
+
+    // Bumped (to odd) before and (to even) after each reload: an even value
+    // read before and after a call means no reload overlapped it, and
+    // generation / 2 reloads had returned.
+    std::atomic<int> generation{0};
+    std::atomic<bool> done{false};
+    std::atomic<int> strict_checks{0};
+    std::mutex failures_mutex;
+    std::vector<std::string> failures;
+    std::vector<std::thread> clients;
+    for (int t = 0; t < 6; ++t) {
+        clients.emplace_back([&] {
+            while (!done.load()) {
+                const int before = generation.load();
+                const auto r = HTTPClient::post_json(served.base + "/mcp/jsonrpc",
+                                                     R"({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}})");
+                const int after = generation.load();
+                auto body = r ? crow::json::load(r->body) : crow::json::rvalue();
+                if (!r || r->status_code != 200 || !body || !body.has("result")) {
+                    std::lock_guard<std::mutex> lock(failures_mutex);
+                    failures.push_back("tools/list: " + (r ? r->body : std::string("no response")));
+                    continue;
+                }
+                if (before != after || before % 2 != 0) {
+                    continue;   // a reload overlapped this call: either set is right
+                }
+                std::set<std::string> names;
+                for (const auto& tool : body["result"]["tools"]) {
+                    names.insert(std::string(tool["name"].s()));
+                }
+                // Reload k (1-based) adds the extra tool when k is odd.
+                const int reloads = before / 2;
+                const bool extra_expected = reloads % 2 == 1;
+                strict_checks.fetch_add(1);
+                if ((names.count("extra") == 1) != extra_expected) {
+                    std::lock_guard<std::mutex> lock(failures_mutex);
+                    failures.push_back("after " + std::to_string(reloads) + " reload(s) tools/list showed " +
+                                       (extra_expected ? "the old set" : "the new set") + ": " + r->body);
+                }
+            }
+        });
+    }
+
+    for (int i = 0; i < 100; ++i) {
+        if (i % 2 == 0) {
+            fx.config.writeEndpoint("extra.yaml", embedTool("extra"));
+        } else {
+            std::filesystem::remove(fx.sqls() / "extra.yaml");
+        }
+        generation.fetch_add(1);
+        const auto result = served.embedder->reloadEndpoints();
+        generation.fetch_add(1);
+        CHECK(result.ok);   // not REQUIRE: the clients must be joined first
+        if (!result.ok) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    }
+    done.store(true);
+    for (auto& c : clients) {
+        c.join();
+    }
+    INFO((failures.empty() ? std::string() : failures.front()));
+    CHECK(failures.size() == 0);
+    CHECK(strict_checks.load() > 0);
 }

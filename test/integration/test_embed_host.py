@@ -994,3 +994,54 @@ def test_a_reload_keeps_mcp_only_without_service_routes_or_task_persistence(work
     finally:
         assert host.stop() == 0, host.log()
     assert "flapi_mcp_tasks" not in _host_report(host, "tables")
+
+
+def test_a_route_that_gains_auth_in_a_reload_is_never_served_unauthenticated(workdir):
+    """Crew finding on #298 (F1): the auth middleware, the rate limiter and the handler must judge one
+    endpoint per request, so a reload that puts auth on a route can never let a request through the
+    open check and into the protected endpoint's handler."""
+    import threading
+
+    sqls = workdir / "sqls"
+    open_yaml = "url-path: /flip\nmethod: GET\ntemplate-source: orders.sql\nconnection:\n  - host\n"
+    protected_yaml = (open_yaml + "auth:\n  enabled: true\n  type: basic\n  users:\n"
+                      "    - username: admin\n      password: secret\n")
+    secret_rows = "SELECT 'protected' AS marker\n"
+    (sqls / "flip_open.sql").write_text("SELECT 'open' AS marker\n")
+    (sqls / "flip_protected.sql").write_text(secret_rows)
+    host = EmbedHost(workdir, find_free_port()).start("flapi.yaml", "--reload-route")
+    try:
+        host.wait_until_serving()
+        leaks, seen, done = [], {"open": 0, "401": 0}, threading.Event()
+
+        def hammer():
+            s = requests.Session()
+            while not done.is_set():
+                r = s.get(f"{host.base_url}/flip", timeout=30)
+                if r.status_code == 200:
+                    marker = r.json()["data"][0]["marker"]
+                    if marker != "open":
+                        leaks.append(r.text)
+                    seen["open"] += 1
+                elif r.status_code == 401:
+                    seen["401"] += 1
+
+        threads = [threading.Thread(target=hammer) for _ in range(4)]
+        for t in threads:
+            t.start()
+        try:
+            for i in range(30):
+                (sqls / "flip.yaml").write_text(
+                    open_yaml.replace("orders.sql", "flip_open.sql") if i % 2 == 0
+                    else protected_yaml.replace("orders.sql", "flip_protected.sql"))
+                status, body = _reload(host)
+                assert status == 200, body
+                time.sleep(0.02)
+        finally:
+            done.set()
+            for t in threads:
+                t.join()
+        assert leaks == [], leaks[:3]
+        assert seen["open"] > 0 and seen["401"] > 0, seen
+    finally:
+        assert host.stop() == 0, host.log()
