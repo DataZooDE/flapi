@@ -445,6 +445,7 @@ curl -s -H "Authorization: Bearer $FLAPI_CONFIG_SERVICE_TOKEN" http://localhost:
 ```yaml
 cors:
   allow-origins: [https://app.example.com]   # [] or absent = "*"; any "*" entry = "*"
+  reject-disallowed-origins: true            # other Origins get 403 before auth runs; [] then = none
   allow-headers: [Authorization, Content-Type]
   allow-methods: [GET, POST]
 enforce-https:

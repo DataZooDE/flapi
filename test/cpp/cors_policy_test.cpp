@@ -83,5 +83,30 @@ TEST_CASE("CorsPolicy: wildcard mixed with explicit entries collapses to wildcar
     REQUIRE(*result == "*");
 }
 
+TEST_CASE("CorsPolicy: in reject mode an empty allowlist admits no origin",
+          "[security][cors]") {
+    // reject-disallowed-origins: an empty list means deny-by-default, not "*".
+    CorsPolicy policy;
+    REQUIRE_FALSE(policy.isOriginAdmitted("https://app.example.com", {}));
+    REQUIRE_FALSE(policy.isOriginAdmitted("null", {}));
+}
+
+TEST_CASE("CorsPolicy: in reject mode only listed origins (or *) are admitted",
+          "[security][cors]") {
+    CorsPolicy policy;
+    REQUIRE(policy.isOriginAdmitted("https://app.example.com", {"https://app.example.com"}));
+    REQUIRE_FALSE(policy.isOriginAdmitted("https://evil.example.net", {"https://app.example.com"}));
+    REQUIRE_FALSE(policy.isOriginAdmitted("https://app.example.com.evil.net", {"https://app.example.com"}));
+    REQUIRE(policy.isOriginAdmitted("https://anything.example", {"*"}));
+}
+
+TEST_CASE("CorsPolicy: a request without Origin is always admitted",
+          "[security][cors]") {
+    // CLI and native MCP clients send no Origin; the browser is what CORS is about.
+    CorsPolicy policy;
+    REQUIRE(policy.isOriginAdmitted("", {}));
+    REQUIRE(policy.isOriginAdmitted("", {"https://app.example.com"}));
+}
+
 } // namespace test
 } // namespace flapi

@@ -60,6 +60,14 @@ std::string CorsPolicy::resolveAllowMethods(const std::vector<std::string>& conf
     return joinList(configured);
 }
 
+bool CorsPolicy::isOriginAdmitted(const std::string& request_origin,
+                                  const std::vector<std::string>& allow_origins) const {
+    if (request_origin.empty()) {
+        return true;
+    }
+    return containsWildcard(allow_origins) || containsExact(allow_origins, request_origin);
+}
+
 std::optional<std::string> CorsPolicy::resolveAllowedOrigin(
     const std::string& request_origin,
     const std::vector<std::string>& allow_origins) const {

@@ -567,6 +567,12 @@ struct MCPConfig {
     int tasks_queue_depth = 32;    // max queued tasks before backpressure
     int tasks_default_ttl_ms = 3600000;   // terminal-task retention (1h)
     int tasks_poll_interval_ms = 1000;     // suggested client poll interval
+
+    // Legacy MCP sessions (mcp.sessions): minted on initialize only, at most
+    // this many (the least recently active goes first), removed by a timer
+    // after this long idle.
+    int sessions_max_count = 1000;
+    int sessions_idle_timeout_s = 1800;
 };
 
 struct DuckDBConfig {
@@ -624,6 +630,10 @@ struct CorsConfig {
     std::vector<std::string> allow_origins;   // empty → "*"; "*" → "*"; else allowlist
     std::vector<std::string> allow_headers;   // empty → "*"
     std::vector<std::string> allow_methods;   // empty → default GET/POST/PUT/PATCH/DELETE
+    // cors.reject-disallowed-origins: answer 403 to a request whose Origin is
+    // not allowed, before any middleware or route runs; an empty allow-origins
+    // then allows no origin. Requests without Origin are unaffected.
+    bool reject_disallowed_origins = false;
 };
 
 struct GlobalHeartbeatConfig {
@@ -859,6 +869,10 @@ public:
     const CapturePolicy& getCapturePolicy() const;
     const std::string& getLogLevel() const { return log_level; }
     int getStallTimeoutSeconds() const { return stall_timeout_s; }
+    /// `max-request-body-bytes`: a request with a larger body is refused with 413
+    /// while it is read, before any middleware or route. 0: no limit.
+    static constexpr int64_t kDefaultMaxRequestBodyBytes = 16 * 1024 * 1024;
+    int64_t getMaxRequestBodyBytes() const { return max_request_body_bytes; }
     const std::string& getLogFormat() const { return log_format; }
     // `log-http-requests`, after FLAPI_LOG_HTTP_REQUESTS (which wins when set).
     bool getLogHttpRequests() const { return log_http_requests; }
@@ -1112,6 +1126,7 @@ protected:
     // genuinely long query is the MCP Tasks extension, so a SYNCHRONOUS request
     // still running after this long is pathological rather than merely slow.
     int stall_timeout_s = 60;
+    int64_t max_request_body_bytes = kDefaultMaxRequestBodyBytes;
     std::string log_format = "text";
     bool log_http_requests = false;
     std::string project_description;

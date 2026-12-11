@@ -200,6 +200,7 @@ The list of known keys is `ConfigManager::KnownTopLevelKeys()` in `src/config_ma
 | `log-http-requests` | bool | `false` | **Debugging only.** Log one `info` line per HTTP request DuckDB makes (S3, GCS, HTTP(S); Azure unverified): `duckdb http <METHOD> <url> -> <status\|ERR> <N>ms`, with the `request_id` of the request that caused it, or `-`. The URL keeps scheme, host and path; userinfo is dropped and the whole query becomes `?redacted`, whatever `redact_http_logs` says. Secrets in URL *paths* (Slack webhooks, bot tokens) are not redacted, and request parameters that reach a path land in the log. Every request is a synchronous write under DuckDB's logging lock, so volume grows with glob width. Takes over DuckDB's logging config (`duckdb_logs` stays empty). `FLAPI_LOG_HTTP_REQUESTS` wins when set. Off, DuckDB logging is never enabled. See [OBSERVABILITY.md §8](OBSERVABILITY.md#which-object-store-requests-did-a-request-cause). |
 | `stall-timeout-s` | int | `60` | Readiness (`GET /health`) returns `503` when a request has been in flight longer than this. `0` disables it. Guards against a backend that stops answering without failing — a wedged connection leaves the process, DuckDB and every other connection healthy, so a `SELECT 1` probe passes while the endpoint is dead. Raise it if you serve deliberately long synchronous queries; the usual answer to those is the MCP Tasks extension. |
 | `http-host` | string | `"0.0.0.0"` | Bind address (overridable via `--host` / `FLAPI_HOST`); use `127.0.0.1` to restrict to loopback |
+| `max-request-body-bytes` | int | `16777216` (16 MiB) | Largest request body, on every route. A larger one is answered `413 Payload Too Large` with `Connection: close` while it is read: a declared `Content-Length` over the limit once the headers arrive (no `100 Continue`), a chunked body as soon as it grows past it. No middleware, authentication or route runs for it, and it is never buffered whole. `0` disables the limit (the behaviour before this key existed). In a host program, `Embedder::Options::max_request_body_bytes` replaces it |
 
 
 > **There is no `server:` block.** The HTTP server is configured by the
@@ -705,6 +706,10 @@ Configures the Model Context Protocol (MCP) server.
 | `mcp.instructions` | string | - | Inline instructions for LLM clients |
 | `mcp.instructions-file` | string | - | Path to instructions markdown file |
 | `mcp.strict-descriptions` | boolean | `false` | Reject tool descriptions containing control characters, JSON-breakout patterns, or role-override phrases ("ignore previous instructions") at config-load time |
+| `mcp.sessions.max-count` | int | `1000` | Most legacy MCP sessions (`Mcp-Session-Id`) held at once. Creating one more drops the least recently active. At least `1` |
+| `mcp.sessions.idle-timeout-s` | int | `1800` | A session unused this long is removed by a timer (every half this, at most every 60 s), whether or not requests arrive. At least `1` |
+
+**Sessions.** Only a legacy-era `initialize` (no `_meta.protocolVersion`) opens a session and returns `Mcp-Session-Id`; later requests echo the header they send. A request without the header - `tools/list`, a refused `tools/call` - opens none (before, every such request opened one that was never removed). Sessions never carry authorization: authentication runs on every request. `GET /health` reports the count as `mcp.sessions`. A client that skipped `initialize` and relied on getting a header back from another method gets none now.
 
 > **MCP has no port or host of its own.** It is served by the same server as the
 > REST API, on the HTTP port and host (`http-port`, `-p/--port`/`FLAPI_PORT`,
@@ -878,6 +883,7 @@ Cross-Origin Resource Sharing. With no `cors` block, or an empty `allow-origins`
 | `cors.allow-origins` | array | `[]` (= `*`) | List of allowed `Origin:` values. Empty or absent sends `Access-Control-Allow-Origin: *` |
 | `cors.allow-headers` | array | `[]` | `Access-Control-Allow-Headers` on preflights. Empty (or `*`) echoes the headers the browser asked for in `Access-Control-Request-Headers` |
 | `cors.allow-methods` | array | `[]` (= GET, POST, PUT, PATCH, DELETE) | `Access-Control-Allow-Methods` on preflights |
+| `cors.reject-disallowed-origins` | boolean | `false` | Refuse a request whose `Origin` is not allowed with `403`, preflights included, before rate limiting, authentication or any route runs. With it, an empty (or absent) `allow-origins` allows **no** origin rather than `*`. Requests without `Origin` (CLI, native MCP clients) are unaffected. Off: a disallowed origin only loses the CORS response headers, and the request still runs |
 
 A response whose `Access-Control-Allow-Origin` echoes an allow-listed origin also carries `Vary: Origin`.
 
@@ -894,7 +900,17 @@ cors:
 
 `flapii project init` does not generate a `cors` block, so a new project answers every origin with `*`. Set an explicit allow-list before exposing an authenticated API to browsers.
 
-> **Implementation:** `src/cors_middleware.cpp`, `src/cors_policy.cpp` | **Tests:** `test/cpp/cors_policy_test.cpp`, `test/cpp/auth_cors_ergonomics_test.cpp`, `test/integration/test_cors_allowlist.py`, `test/integration/test_cors_preflight_and_auth_challenge.py`
+**Refusing other origins.** Without `reject-disallowed-origins`, CORS only decides what a browser may *read*: a disallowed page can still make the server run a request (a `POST` with `Content-Type: text/plain` needs no preflight). With it, such a request gets `403` and nothing runs. Same-origin pages are not exempt - a browser sends `Origin` on their `POST`s too, and a DNS-rebinding page claims the server's own host - so list the server's own origin if it serves pages that call it.
+
+```yaml
+cors:
+  allow-origins: [https://app.example.com]
+  reject-disallowed-origins: true
+```
+
+In a host program, `Embedder::Options::cors_allow_origins` replaces `allow-origins` and turns this on; an empty list refuses every `Origin`.
+
+> **Implementation:** `src/cors_middleware.cpp`, `src/cors_policy.cpp` | **Tests:** `test/cpp/cors_policy_test.cpp`, `test/cpp/auth_cors_ergonomics_test.cpp`, `test/integration/test_cors_allowlist.py`, `test/integration/test_cors_preflight_and_auth_challenge.py`, `test/integration/test_pre_auth_hardening.py`
 
 ### 2.9.2 Audit Log
 

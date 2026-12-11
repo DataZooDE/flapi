@@ -201,6 +201,9 @@ mcp:
     queue-depth: 32
     default-ttl-ms: 3600000
     poll-interval-ms: 1000
+  sessions:                          # legacy Mcp-Session-Id; only initialize opens one
+    max-count: 1000                  # one more drops the least recently active
+    idle-timeout-s: 1800             # removed by a timer when idle
 ```
 
 ```markdown

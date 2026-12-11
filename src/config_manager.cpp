@@ -385,7 +385,8 @@ const std::vector<std::string>& ConfigManager::KnownTopLevelKeys() {
         "log-level", "stall-timeout-s", "log-format", "log-http-requests", "cache-schema", "telemetry",
         "template", "duckdb", "ducklake", "audit", "tracing", "storage", "mcp",
         "heartbeat", "connections", "rate_limit", "cors", "enforce-https", "auth",
-        "version", "environment-whitelist", "server", "duckdb-hardening"};
+        "version", "environment-whitelist", "server", "duckdb-hardening",
+        "max-request-body-bytes"};
     return keys;
 }
 
@@ -520,6 +521,13 @@ void ConfigManager::parseMainConfig() {
         if (stall_timeout_s < 0) {
             throw std::runtime_error("stall-timeout-s must be 0 (disabled) or positive; got "
                                      + std::to_string(stall_timeout_s));
+        }
+        max_request_body_bytes = safeGet<int64_t>(config, "max-request-body-bytes", "max-request-body-bytes",
+                                                   kDefaultMaxRequestBodyBytes);
+        if (max_request_body_bytes < 0) {
+            throw ConfigurationError("max-request-body-bytes must be 0 (no limit) or positive; got " +
+                                         std::to_string(max_request_body_bytes),
+                                     "max-request-body-bytes");
         }
         log_format = safeGet<std::string>(config, "log-format", "log-format", "text");
         // Read before the endpoint files: a remote template.path is fetched
@@ -1141,6 +1149,17 @@ void ConfigManager::parseMCPConfig() {
             mcp_config.tasks_default_ttl_ms = 3600000;
         }
         mcp_config.tasks_poll_interval_ms = safeGet<int>(tasks, "poll-interval-ms", "mcp.tasks.poll-interval-ms", 1000);
+    }
+    if (mcp["sessions"]) {
+        auto sessions = mcp["sessions"];
+        mcp_config.sessions_max_count = safeGet<int>(sessions, "max-count", "mcp.sessions.max-count", 1000);
+        mcp_config.sessions_idle_timeout_s = safeGet<int>(sessions, "idle-timeout-s", "mcp.sessions.idle-timeout-s", 1800);
+        if (mcp_config.sessions_max_count < 1) {
+            throw ConfigurationError("mcp.sessions.max-count must be at least 1", "mcp.sessions.max-count");
+        }
+        if (mcp_config.sessions_idle_timeout_s < 1) {
+            throw ConfigurationError("mcp.sessions.idle-timeout-s must be at least 1", "mcp.sessions.idle-timeout-s");
+        }
     }
 
     CROW_LOG_DEBUG << "MCP Enabled: " << (mcp_config.enabled ? "true" : "false");
@@ -2392,6 +2411,8 @@ void ConfigManager::parseCorsConfig() {
             cors_config.allow_methods.push_back(entry.as<std::string>());
         }
     }
+    cors_config.reject_disallowed_origins =
+        safeGet<bool>(cors_node, "reject-disallowed-origins", "cors.reject-disallowed-origins", false);
     CROW_LOG_DEBUG << "CORS allow-origins count: " << cors_config.allow_origins.size();
 }
 

@@ -4,11 +4,77 @@
 #include <sstream>
 #include <iomanip>
 #include <algorithm>
+#include <stdexcept>
 
 namespace flapi {
 
 MCPSessionManager::MCPSessionManager()
-    : session_timeout_(flapi::mcp::constants::DEFAULT_SESSION_TIMEOUT_MINUTES) {
+    : session_timeout_(std::chrono::minutes(flapi::mcp::constants::DEFAULT_SESSION_TIMEOUT_MINUTES)) {
+}
+
+MCPSessionManager::~MCPSessionManager() {
+    {
+        std::lock_guard<std::mutex> lock(timer_mutex_);
+        timer_stop_ = true;
+    }
+    timer_cv_.notify_all();
+    if (expiry_thread_.joinable()) {
+        expiry_thread_.join();
+    }
+}
+
+void MCPSessionManager::startExpiryTimer(std::chrono::milliseconds interval) {
+    if (interval <= std::chrono::milliseconds::zero()) {
+        throw std::invalid_argument("the MCP session expiry interval must be positive");
+    }
+    {
+        std::lock_guard<std::mutex> lock(timer_mutex_);
+        timer_interval_ = interval;
+        if (expiry_thread_.joinable()) {
+            timer_cv_.notify_all();
+            return;
+        }
+    }
+    expiry_thread_ = std::thread([this] {
+        std::unique_lock<std::mutex> lock(timer_mutex_);
+        while (!timer_stop_) {
+            const auto interval_now = timer_interval_;
+            if (timer_cv_.wait_for(lock, interval_now, [&] { return timer_stop_ || timer_interval_ != interval_now; })) {
+                continue;   // stopping, or a new interval
+            }
+            lock.unlock();
+            cleanupExpiredSessions();
+            lock.lock();
+        }
+    });
+}
+
+void MCPSessionManager::setMaxSessions(std::size_t max) {
+    if (max == 0) {
+        throw std::invalid_argument("the MCP session cap must be at least 1");
+    }
+    std::lock_guard<std::mutex> lock(sessions_mutex_);
+    max_sessions_ = max;
+}
+
+std::size_t MCPSessionManager::getMaxSessions() const {
+    std::lock_guard<std::mutex> lock(sessions_mutex_);
+    return max_sessions_;
+}
+
+void MCPSessionManager::makeRoomLocked() {
+    if (sessions_.size() < max_sessions_) {
+        return;
+    }
+    for (auto it = sessions_.begin(); it != sessions_.end();) {
+        it = isSessionExpired(it->second) ? sessions_.erase(it) : std::next(it);
+    }
+    while (sessions_.size() >= max_sessions_) {
+        auto idlest = std::min_element(sessions_.begin(), sessions_.end(), [](const auto& a, const auto& b) {
+            return a.second.last_activity < b.second.last_activity;
+        });
+        sessions_.erase(idlest);
+    }
 }
 
 std::string MCPSessionManager::createSession(
@@ -17,6 +83,7 @@ std::string MCPSessionManager::createSession(
     std::lock_guard<std::mutex> lock(sessions_mutex_);
 
     std::string session_id = generateSessionId();
+    makeRoomLocked();
 
     MCPSession session;
     session.session_id = session_id;
@@ -60,25 +127,17 @@ void MCPSessionManager::removeSession(const std::string& session_id) {
 void MCPSessionManager::cleanupExpiredSessions() {
     std::lock_guard<std::mutex> lock(sessions_mutex_);
 
-    auto now = std::chrono::steady_clock::now();
-    auto timeout_duration = std::chrono::minutes(session_timeout_);
-
     for (auto it = sessions_.begin(); it != sessions_.end();) {
-        auto session_duration = now - it->second.last_activity;
-        if (session_duration > timeout_duration) {
-            it = sessions_.erase(it);
-        } else {
-            ++it;
-        }
+        it = isSessionExpired(it->second) ? sessions_.erase(it) : std::next(it);
     }
 }
 
-void MCPSessionManager::setSessionTimeout(std::chrono::minutes timeout) {
+void MCPSessionManager::setSessionTimeout(std::chrono::milliseconds timeout) {
     std::lock_guard<std::mutex> lock(sessions_mutex_);
     session_timeout_ = timeout;
 }
 
-std::chrono::minutes MCPSessionManager::getSessionTimeout() const {
+std::chrono::milliseconds MCPSessionManager::getSessionTimeout() const {
     std::lock_guard<std::mutex> lock(sessions_mutex_);
     return session_timeout_;
 }
@@ -122,9 +181,7 @@ std::string MCPSessionManager::generateSessionId() const {
 }
 
 bool MCPSessionManager::isSessionExpired(const MCPSession& session) const {
-    auto now = std::chrono::steady_clock::now();
-    auto timeout_duration = std::chrono::minutes(session_timeout_);
-    return (now - session.last_activity) > timeout_duration;
+    return (std::chrono::steady_clock::now() - session.last_activity) > session_timeout_;
 }
 
 bool MCPSessionManager::isSessionAuthenticated(const std::string& session_id) const {

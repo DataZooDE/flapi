@@ -39,8 +39,20 @@ APIServer::APIServer(std::shared_ptr<ConfigManager> cm,
                      HostOptions host)
     : configManager(cm), dbManager(db_manager), openAPIDocGenerator(std::make_shared<OpenAPIDocGenerator>(cm, db_manager)), requestHandler(dbManager, cm), startedAt(std::chrono::steady_clock::now())
 {
-    // Initialize MCP session manager
+    // MCP sessions are minted before any host authorizer runs: bounded in
+    // number, and idle ones expire on a timer rather than only when touched.
     mcpSessionManager = std::make_shared<MCPSessionManager>();
+    {
+        const auto& mcp_cfg = cm->getMCPConfig();
+        const auto idle = std::chrono::milliseconds(std::chrono::seconds(mcp_cfg.sessions_idle_timeout_s));
+        mcpSessionManager->setMaxSessions(static_cast<std::size_t>(mcp_cfg.sessions_max_count));
+        mcpSessionManager->setSessionTimeout(idle);
+        mcpSessionManager->startExpiryTimer(
+            std::clamp<std::chrono::milliseconds>(idle / 2, std::chrono::milliseconds(100), std::chrono::seconds(60)));
+    }
+    maxRequestBodyBytes = host.max_request_body_bytes
+                              ? *host.max_request_body_bytes
+                              : static_cast<std::size_t>(cm->getMaxRequestBodyBytes());
 
     // Handlers run off the io threads by default (#120). Sized from the
     // hardware, with a floor so a small instance still has somewhere to put
@@ -111,7 +123,7 @@ APIServer::APIServer(std::shared_ptr<ConfigManager> cm,
     
     createApp();
     setupRoutes(host.routes, host.service_routes);
-    setupCORS();
+    setupCORS(host.cors_allow_origins);
     setupHeartbeat();
 
     CROW_LOG_INFO << "APIServer initialized with MCP support";
@@ -436,7 +448,7 @@ void APIServer::setupRoutes(const std::function<void(FlapiApp&)>& host_routes, b
     CROW_LOG_INFO << "Routes set up completed";
 }
 
-void APIServer::setupCORS() {
+void APIServer::setupCORS(const std::optional<std::vector<std::string>>& host_allow_origins) {
     const auto& cors_cfg = configManager->getCorsConfig();
 
     auto& cors = app.get_middleware<crow::CORSHandler>();
@@ -481,6 +493,9 @@ void APIServer::setupCORS() {
     // the per-request `Access-Control-Allow-Origin` value.
     auto& flapi_cors = app.get_middleware<FlapiCorsMiddleware>();
     flapi_cors.initialize(configManager);
+    if (host_allow_origins) {
+        flapi_cors.rejectOriginsExcept(*host_allow_origins);
+    }
 }
 
 void APIServer::setupHeartbeat() {
@@ -729,6 +744,7 @@ crow::response APIServer::getHealth() {
     // and catches any stall, whatever caused it.
     const int stall_timeout_s = configManager ? configManager->getStallTimeoutSeconds() : 0;
     const auto oldest = InFlightRegistry::oldestAge(std::chrono::steady_clock::now());
+    health["mcp"]["sessions"] = static_cast<int64_t>(mcpSessionManager ? mcpSessionManager->getActiveSessionCount() : 0);
     health["requests"]["in_flight"] = static_cast<int64_t>(InFlightRegistry::inFlight());
     health["requests"]["oldest_ms"] = static_cast<int64_t>(oldest.count());
 
@@ -964,6 +980,9 @@ void APIServer::run(int port) {
            // thread in 16 KiB pieces and then never reads the connection again: the next
            // keep-alive request on it is reset. Every body takes the async write instead.
            .stream_threshold(std::numeric_limits<std::size_t>::max())
+           // Refused with 413 while it is read: nothing buffers a body over the limit (Crow
+           // overlay, ports/crow/request-body-limit.patch).
+           .max_request_body_size(maxRequestBodyBytes)
            .ssl_file(https.ssl_cert_file, https.ssl_key_file)
            .run_async();
     } else {
@@ -980,6 +999,9 @@ void APIServer::run(int port) {
            // thread in 16 KiB pieces and then never reads the connection again: the next
            // keep-alive request on it is reset. Every body takes the async write instead.
            .stream_threshold(std::numeric_limits<std::size_t>::max())
+           // Refused with 413 while it is read: nothing buffers a body over the limit (Crow
+           // overlay, ports/crow/request-body-limit.patch).
+           .max_request_body_size(maxRequestBodyBytes)
            .run_async();
     }
 
