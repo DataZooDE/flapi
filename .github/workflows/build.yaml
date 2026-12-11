@@ -47,6 +47,10 @@ jobs:
         cd vcpkg
         .\bootstrap-vcpkg.bat -disableMetrics
 
+    - name: Install unzip (ccache-action unzips the Windows ccache release)
+      shell: pwsh
+      run: if (-not (Get-Command unzip -ErrorAction SilentlyContinue)) { choco install unzip --no-progress -y }
+
     - name: Setup Ccache
       uses: hendrikmuhs/ccache-action@main
       with:
