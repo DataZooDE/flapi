@@ -1050,8 +1050,10 @@ public:
     /// and runs against the same table even if a reload lands mid-request, and
     /// every `const EndpointConfig*` taken from those lookups stays valid until
     /// the pin ends. A change this thread makes to the table (the config
-    /// service, the MCP config tools) moves the pin to the new table, so the
-    /// thread reads its own writes. Pins on one ConfigManager nest; a thread
+    /// service, the MCP config tools, a reload) moves the pin to the new table,
+    /// so the thread reads its own writes; the table the pin moved away from is
+    /// kept until the outermost pin on this thread ends, so pointers taken
+    /// before the write stay valid too. Pins on one ConfigManager nest; a thread
     /// holds one pin slot, so a pin on another ConfigManager unpins the outer
     /// one until it ends. Destroy pins on the thread that created them,
     /// innermost first.

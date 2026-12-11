@@ -1470,8 +1470,16 @@ MCPResponse MCPRouteHandlers::handleMessage(const MCPRequest& request, const cro
     ConfigManager::EndpointTablePin endpoint_pin(*config_manager_);
     // The embedding host decides first whether a call that runs something may go
     // ahead (flapi::Embedder::Options::authorize_mcp_call).
+    const auto authorized_table = config_manager_->getEndpoints();
     if (auto refused = askHostAboutCall(request, http_req)) {
         return *refused;
+    }
+    // The authorizer may reload (or otherwise change) the endpoint table on
+    // this thread, which moves the pin to the new table. The call it allowed
+    // still runs on the endpoint it was shown: pin the authorized table again.
+    std::optional<ConfigManager::EndpointTablePin> authorized_pin;
+    if (config_manager_->getEndpoints() != authorized_table) {
+        authorized_pin.emplace(*config_manager_, authorized_table);
     }
 
     MCPResponse response;

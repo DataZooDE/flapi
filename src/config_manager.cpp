@@ -145,6 +145,20 @@ namespace {
 struct ThreadEndpointPin {
     const ConfigManager* owner = nullptr;
     std::shared_ptr<const std::vector<EndpointConfig>> snapshot;
+    // Pins alive on this thread, on any ConfigManager.
+    int depth = 0;
+    // Every table this thread's pins let go of while a pin was alive: a
+    // `const EndpointConfig*` taken under a pin is promised to live until the
+    // pin ends, and moving the pin (a write on this thread) or handing an
+    // inner pin's table to the outer one must not free the table it points
+    // into. Released when the outermost pin ends.
+    std::vector<std::shared_ptr<const std::vector<EndpointConfig>>> retained;
+
+    void retain(std::shared_ptr<const std::vector<EndpointConfig>> table) {
+        if (table && std::find(retained.begin(), retained.end(), table) == retained.end()) {
+            retained.push_back(std::move(table));
+        }
+    }
 };
 thread_local ThreadEndpointPin t_endpoint_pin;
 
@@ -156,6 +170,7 @@ ConfigManager::EndpointTablePin::EndpointTablePin(const ConfigManager& cm)
 ConfigManager::EndpointTablePin::EndpointTablePin(const ConfigManager& cm,
                                                   std::shared_ptr<const std::vector<EndpointConfig>> snapshot)
     : previous_owner_(t_endpoint_pin.owner), previous_snapshot_(std::move(t_endpoint_pin.snapshot)) {
+    ++t_endpoint_pin.depth;
     t_endpoint_pin.owner = &cm;
     t_endpoint_pin.snapshot = snapshot ? std::move(snapshot) : cm.liveEndpointsSnapshot();
 }
@@ -163,16 +178,25 @@ ConfigManager::EndpointTablePin::EndpointTablePin(const ConfigManager& cm,
 ConfigManager::EndpointTablePin::~EndpointTablePin() {
     // An outer pin on the same ConfigManager keeps what this thread wrote
     // meanwhile (the write moved the inner pin); otherwise it gets its own
-    // table back.
+    // table back. The table it gives up stays retained: pointers taken under
+    // the outer pin may point into it.
     if (previous_owner_ == t_endpoint_pin.owner) {
+        t_endpoint_pin.retain(std::move(previous_snapshot_));
         previous_snapshot_ = std::move(t_endpoint_pin.snapshot);
     }
     t_endpoint_pin.owner = previous_owner_;
     t_endpoint_pin.snapshot = std::move(previous_snapshot_);
+    if (--t_endpoint_pin.depth == 0) {
+        // Moved out first: freeing a table must not run while the vector is
+        // being cleared.
+        auto released = std::move(t_endpoint_pin.retained);
+        t_endpoint_pin.retained.clear();
+    }
 }
 
 void ConfigManager::movePinTo(const std::shared_ptr<const std::vector<EndpointConfig>>& published) const {
     if (t_endpoint_pin.owner == this) {
+        t_endpoint_pin.retain(std::move(t_endpoint_pin.snapshot));
         t_endpoint_pin.snapshot = published;
     }
 }
