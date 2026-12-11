@@ -48,7 +48,7 @@ jobs:
         .\bootstrap-vcpkg.bat -disableMetrics
 
     - name: Setup Ccache
-      uses: hendrikmuhs/ccache-action@main
+      uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168 # v1.2.26: v1.2.27 needs unzip, missing on windows runners
       with:
         key: ${{ github.job }}-windows
 
@@ -96,7 +96,7 @@ jobs:
         fetch-depth: 0
 
     - name: Setup Ccache
-      uses: hendrikmuhs/ccache-action@main
+      uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168 # v1.2.26: v1.2.27 needs unzip, missing on windows runners
       with:
         key: ${{ github.job }}-${{ matrix.arch }}
 
@@ -309,7 +309,7 @@ jobs:
         submodules: recursive
 
     - name: Setup Ccache
-      uses: hendrikmuhs/ccache-action@main
+      uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168 # v1.2.26: v1.2.27 needs unzip, missing on windows runners
       with:
         key: ${{ github.job }}
 
