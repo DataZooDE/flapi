@@ -804,14 +804,15 @@ void MCPRouteHandlers::registerRoutes(flapi::FlapiApp& app, int port, bool servi
 void MCPRouteHandlers::cacheOutputSchemaFromRows(const std::string& tool_name,
                                                 const std::string& rows_json, bool capped) const {
     // A call still running on a table a reload replaced must not teach the
-    // new tool of that name its old row shape.
-    if (config_manager_->getEndpoints() != config_manager_->liveEndpointsSnapshot()) {
-        return;
-    }
+    // new tool of that name its old row shape: the cache belongs to the table
+    // tools/list was last built from, and only a call on that table may fill
+    // it. Checked again under the lock at the insert - a reload and the
+    // rediscovery that clears the cache may land while the schema is built.
+    const auto call_table = config_manager_->getEndpoints();
     {
         std::lock_guard<std::mutex> lock(output_schema_mu_);
-        if (output_schema_cache_.count(tool_name)) {
-            return;  // already learned
+        if (call_table != output_schema_snapshot_ || output_schema_cache_.count(tool_name)) {
+            return;  // another table's call, or already learned
         }
     }
     auto rows = crow::json::load(rows_json);
@@ -860,7 +861,9 @@ void MCPRouteHandlers::cacheOutputSchemaFromRows(const std::string& tool_name,
         before_output_schema_insert_for_test_();
     }
     std::lock_guard<std::mutex> lock(output_schema_mu_);
-    output_schema_cache_.emplace(tool_name, schema.dump());
+    if (call_table == output_schema_snapshot_) {
+        output_schema_cache_.emplace(tool_name, schema.dump());
+    }
 }
 
 std::string MCPRouteHandlers::getCachedOutputSchema(const std::string& tool_name) const {
@@ -1253,11 +1256,12 @@ void MCPRouteHandlers::discoverMCPEntitiesImpl() const {
 
     tool_definitions_ = std::move(tools);
     resource_definitions_ = std::move(resources);
-    discovered_snapshot_ = std::move(endpoints);
     {
         std::lock_guard<std::mutex> schema_lock(output_schema_mu_);
         output_schema_cache_.clear();  // a tool's result shape may have changed
+        output_schema_snapshot_ = endpoints;
     }
+    discovered_snapshot_ = std::move(endpoints);
     // Invalidate outstanding pagination cursors: a cursor minted against the
     // previous list must not silently page over a changed one.
     entity_generation_.fetch_add(1, std::memory_order_relaxed);
