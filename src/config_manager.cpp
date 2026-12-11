@@ -4894,6 +4894,35 @@ bool ConfigManager::IsNotAnEndpointFile(const std::string& parse_error) {
     return parse_error.find("Not a valid endpoint configuration") != std::string::npos;
 }
 
+namespace {
+
+// `file` relative to `root` ("pack_a/tools.yaml"): packs in subdirectories
+// often share file names, so the bare name does not say which one is meant.
+std::string relativeToTemplatePath(const std::string& file, const std::filesystem::path& root) {
+    if (file.empty()) {
+        return {};
+    }
+    const std::string root_text = root.string();
+    if (PathSchemeUtils::IsRemotePath(file) || PathSchemeUtils::IsRemotePath(root_text)) {
+        std::string prefix = root_text;
+        if (!prefix.empty() && prefix.back() != '/') {
+            prefix += '/';
+        }
+        return file.rfind(prefix, 0) == 0 ? file.substr(prefix.size()) : file;
+    }
+    std::error_code ec;
+    const auto canonical_root = std::filesystem::weakly_canonical(root, ec);
+    if (!ec) {
+        const auto relative = std::filesystem::weakly_canonical(file, ec).lexically_relative(canonical_root);
+        if (!ec && !relative.empty() && *relative.begin() != "..") {
+            return relative.generic_string();
+        }
+    }
+    return std::filesystem::path(file).filename().string();
+}
+
+}  // namespace
+
 EndpointsReloadResult ConfigManager::reloadEndpoints(const EndpointAdmissionCheck& check) {
     std::lock_guard<MovableMutex> reload_guard(reload_mutex);
     // The table this reload replaces. Another writer (the config service,
@@ -4902,26 +4931,27 @@ EndpointsReloadResult ConfigManager::reloadEndpoints(const EndpointAdmissionChec
     // rather than silently overwriting that write.
     const auto base = liveEndpointsSnapshot();
     EndpointsReloadResult result;
+    const std::filesystem::path template_path = getTemplateConfig().path;
     const auto addProblem = [&](const std::string& file, const std::string& message) {
-        result.errors.push_back({PathSchemeUtils::RedactUrl(file), RedactUrlsInText(message)});
+        result.errors.push_back({PathSchemeUtils::RedactUrl(file), RedactUrlsInText(message),
+                                 PathSchemeUtils::RedactUrl(relativeToTemplatePath(file, template_path))});
     };
-    const auto refusedResult = [&]() {
+    const auto refusedResult = [&](EndpointsReloadResult::Outcome outcome) {
+        result.outcome = outcome;
         result.endpoint_count = liveEndpointsSnapshot()->size();
-        std::string first = result.errors.front().file.empty()
-            ? result.errors.front().message
-            : result.errors.front().file + ": " + result.errors.front().message;
-        CROW_LOG_ERROR << "Endpoint reload refused, nothing changed (" << result.errors.size()
-                       << " problem(s)); first: " << first;
+        CROW_LOG_ERROR << "Endpoint reload refused, nothing changed (" << result.errors.size() << " problem(s)):";
+        for (const auto& problem : result.errors) {
+            CROW_LOG_ERROR << "  - " << (problem.file.empty() ? problem.message : problem.file + ": " + problem.message);
+        }
         return result;
     };
 
-    const std::filesystem::path template_path = getTemplateConfig().path;
     std::vector<std::string> files;
     try {
         files = endpointFilesUnder(template_path);
     } catch (const std::exception& e) {
         addProblem("", e.what());
-        return refusedResult();
+        return refusedResult(EndpointsReloadResult::Outcome::Invalid);
     }
 
     // Validation reads the templates as they are now, not as a cache remembers them.
@@ -4993,7 +5023,7 @@ EndpointsReloadResult ConfigManager::reloadEndpoints(const EndpointAdmissionChec
         }
     }
     if (!result.errors.empty()) {
-        return refusedResult();
+        return refusedResult(EndpointsReloadResult::Outcome::Invalid);
     }
 
     // As loadConfig() does after the startup scan (keep the two in step).
@@ -5016,7 +5046,8 @@ EndpointsReloadResult ConfigManager::reloadEndpoints(const EndpointAdmissionChec
         std::lock_guard<MovableMutex> guard(endpoints_mutex);
         if (endpoints_snapshot != base) {
             addProblem("", "the endpoint table changed while it was reloaded (an endpoint was created, updated, "
-                       "deleted or reloaded meanwhile); nothing changed - reload again");
+                       "deleted or reloaded meanwhile); nothing changed. Reloading again serves the files under "
+                       "template.path, so a retry replaces that change unless it was written to a file there");
         } else {
             previous = endpoints_snapshot;
             endpoints_snapshot = published;
@@ -5024,7 +5055,7 @@ EndpointsReloadResult ConfigManager::reloadEndpoints(const EndpointAdmissionChec
         }
     }
     if (!result.errors.empty()) {
-        return refusedResult();
+        return refusedResult(EndpointsReloadResult::Outcome::Conflict);
     }
     movePinTo(published);
     SQLTemplateProcessor::clearTemplateCache();
@@ -5048,12 +5079,18 @@ EndpointsReloadResult ConfigManager::reloadEndpoints(const EndpointAdmissionChec
     std::set_difference(old_keys.begin(), old_keys.end(), new_keys.begin(), new_keys.end(),
                         std::back_inserter(result.removed));
     result.ok = true;
+    result.outcome = EndpointsReloadResult::Outcome::Published;
     result.endpoint_count = published->size();
     CROW_LOG_INFO << "Reloaded endpoints from " << PathSchemeUtils::RedactUrl(template_path.string()) << ": "
                   << published->size() << " endpoint(s), " << result.added.size() << " added, "
                   << result.removed.size() << " removed";
     for (const auto& warning : result.warnings) {
         CROW_LOG_WARNING << "  - " << warning;
+    }
+    if (published->empty() && !previous->empty()) {
+        CROW_LOG_WARNING << "The reload found no endpoint files under "
+                         << PathSchemeUtils::RedactUrl(template_path.string()) << ": all " << previous->size()
+                         << " endpoint(s) were removed and nothing is served";
     }
     notifyEndpointsChanged(listeners);
     return result;

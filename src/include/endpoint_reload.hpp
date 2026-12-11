@@ -19,7 +19,10 @@ struct EndpointLoadProblem {
 ///
 /// `ok` false: the new set was refused and NOTHING changed - the endpoints that
 /// were served before are served still. `errors` names every problem found, not
-/// just the first.
+/// just the first. `outcome` says why: Invalid (the files are wrong; reloading
+/// again changes nothing until they are fixed) or Conflict (another writer
+/// changed the table meanwhile; the files may be fine - but a retry replaces
+/// that writer's in-memory change with the files).
 ///
 /// `ok` true: the new set is published. `added` and `removed` list the
 /// EndpointKey() ("GET /orders", or the MCP name) of every endpoint that came or
@@ -30,7 +33,9 @@ struct EndpointsReloadResult {
         Published,
         /// The set under template.path is not valid; fix the files, then reload.
         Invalid,
-        /// Another writer changed the endpoint table while the new set was built.
+        /// Another writer (the config service, the MCP config tools) changed the
+        /// endpoint table while the new set was built. A retry may succeed, and
+        /// then reverts that change unless it was written to a file.
         Conflict,
     };
     Outcome outcome = Outcome::Invalid;

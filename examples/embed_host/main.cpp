@@ -76,11 +76,15 @@ void onSignal(int) {
 crow::json::wvalue reloadResultJson(const flapi::EndpointsReloadResult& result) {
     crow::json::wvalue body;
     body["ok"] = result.ok;
+    body["outcome"] = result.outcome == flapi::EndpointsReloadResult::Outcome::Published  ? "published"
+                      : result.outcome == flapi::EndpointsReloadResult::Outcome::Conflict ? "conflict"
+                                                                                           : "invalid";
     body["endpoint_count"] = result.endpoint_count;
     std::vector<crow::json::wvalue> errors;
     for (const auto& problem : result.errors) {
         crow::json::wvalue error;
-        error["file"] = std::filesystem::path(problem.file).filename().string();
+        // Relative to template.path: two packs may both ship a tools.yaml.
+        error["file"] = problem.relative_file;
         error["message"] = problem.message;
         errors.push_back(std::move(error));
     }
@@ -221,7 +225,12 @@ int main(int argc, char* argv[]) {
                 }
                 const auto result = embedder->reloadEndpoints();
                 std::cerr << "embed_host: reload " << (result.ok ? "ok" : "refused") << std::endl;
-                crow::response response(result.ok ? 200 : 409, reloadResultJson(result).dump());
+                // 422: the files are wrong, a retry changes nothing; 409: another
+                // writer raced the reload, a retry may succeed.
+                const int status = result.ok ? 200
+                                   : result.outcome == flapi::EndpointsReloadResult::Outcome::Conflict ? 409
+                                                                                                        : 422;
+                crow::response response(status, reloadResultJson(result).dump());
                 response.set_header("Content-Type", "application/json");
                 return response;
             });

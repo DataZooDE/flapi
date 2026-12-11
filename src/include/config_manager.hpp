@@ -1040,8 +1040,9 @@ public:
     /// configuration (flapi.yaml) is not re-read; endpoints created or changed
     /// at runtime through the config service without being written to a file
     /// under template.path are dropped or reverted. If another writer changes
-    /// the table while the new set is built, nothing changes and the result
-    /// says to reload again. Reloads are serialised; thread-safe.
+    /// the table while the new set is built, nothing changes and the outcome is
+    /// Conflict; a retry then reverts that writer's change unless it was
+    /// written to a file. Reloads are serialised; thread-safe.
     EndpointsReloadResult reloadEndpoints(const EndpointAdmissionCheck& check = {});
 
     /// Pins the endpoint table THIS thread sees on `cm` for the pin's lifetime:
