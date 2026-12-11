@@ -26,6 +26,7 @@ add_executable(flapi_tests
     config_service_test.cpp
     config_service_filesystem_test.cpp
     cors_policy_test.cpp
+    crow_static_dir_test.cpp
     duckdb_embed_fs_test.cpp
     config_service_parameters_test.cpp
     config_service_slug_test.cpp
@@ -55,6 +56,7 @@ add_executable(flapi_tests
     mcp_prompt_handler_test.cpp
     mcp_response_shaper_test.cpp
     mcp_schema_builder_test.cpp
+    mcp_session_manager_test.cpp
     mcp_tool_handler_test.cpp
     mcp_tool_rate_limiter_test.cpp
     pack_test.cpp
