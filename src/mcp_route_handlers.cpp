@@ -856,6 +856,9 @@ void MCPRouteHandlers::cacheOutputSchemaFromRows(const std::string& tool_name,
         schema["properties"]["truncated"]["type"] = "boolean";   // B3: response.max-rows cut the rows
     }
 
+    if (before_output_schema_insert_for_test_) {
+        before_output_schema_insert_for_test_();
+    }
     std::lock_guard<std::mutex> lock(output_schema_mu_);
     output_schema_cache_.emplace(tool_name, schema.dump());
 }

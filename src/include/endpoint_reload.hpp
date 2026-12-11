@@ -11,6 +11,8 @@ namespace flapi {
 struct EndpointLoadProblem {
     std::string file;
     std::string message;
+    /// `file` relative to template.path ("pack_a/tools.yaml"); empty with `file`.
+    std::string relative_file;
 };
 
 /// What ConfigManager::reloadEndpoints() / flapi::Embedder::reloadEndpoints() did.
@@ -23,6 +25,15 @@ struct EndpointLoadProblem {
 /// EndpointKey() ("GET /orders", or the MCP name) of every endpoint that came or
 /// went; an endpoint in both sets (it may have changed) is in neither.
 struct EndpointsReloadResult {
+    enum class Outcome {
+        /// The new set is served (`ok` true).
+        Published,
+        /// The set under template.path is not valid; fix the files, then reload.
+        Invalid,
+        /// Another writer changed the endpoint table while the new set was built.
+        Conflict,
+    };
+    Outcome outcome = Outcome::Invalid;
     bool ok = false;
     std::vector<EndpointLoadProblem> errors;
     /// Non-fatal findings, each prefixed with its file.

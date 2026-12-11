@@ -821,7 +821,7 @@ def _tool_yaml(name, url_path=None, template="orders.sql"):
 
 def _reload(host):
     r = requests.post(f"{host.base_url}/host/reload", timeout=60)
-    assert r.status_code in (200, 409), r.text
+    assert r.status_code in (200, 409, 422), r.text
     return r.status_code, r.json()
 
 
@@ -890,7 +890,8 @@ def test_an_invalid_set_is_refused_with_every_problem_and_nothing_changes(workdi
         (sqls / "b_broken.yaml").write_text("mcp-tool:\n  name: [unclosed\n")
         (sqls / "c_no_template.yaml").write_text(_tool_yaml("no_template", template="missing.sql"))
         status, body = _reload(host)
-        assert status == 409 and body["ok"] is False, body
+        # 422, not 409: the files are wrong, and reloading again changes nothing.
+        assert status == 422 and body["ok"] is False and body["outcome"] == "invalid", body
         files = sorted(e["file"] for e in body["errors"])
         assert files == ["b_broken.yaml", "c_no_template.yaml"], body
         assert any("missing.sql" in e["message"] for e in body["errors"]), body
@@ -898,7 +899,10 @@ def test_an_invalid_set_is_refused_with_every_problem_and_nothing_changes(workdi
         # Nothing changed: not even the good file is served.
         assert _tool_names(host.base_url) == {"list_orders"}
         assert requests.get(f"{host.base_url}/orders", timeout=10).json()["data"] == HOST_ROWS
-        assert "reload refused" in host.log()
+        # Every problem is in the log, not just the first one.
+        log = host.log()
+        assert "reload refused" in log
+        assert "b_broken.yaml" in log and "c_no_template.yaml: " in log, log
     finally:
         assert host.stop() == 0, host.log()
 
@@ -911,13 +915,43 @@ def test_two_files_with_one_tool_name_are_refused(workdir):
         (workdir / "sqls" / "pack_b.yaml").write_text(_tool_yaml("shared_tool"))
         (workdir / "sqls" / "zz_orders_again.yaml").write_text(_tool_yaml("list_orders"))
         status, body = _reload(host)
-        assert status == 409, body
+        assert status == 422, body
         messages = {e["file"]: e["message"] for e in body["errors"]}
         assert set(messages) == {"pack_b.yaml", "zz_orders_again.yaml"}, body
         assert "Duplicate MCP tool name 'shared_tool'" in messages["pack_b.yaml"], body
         assert "pack_a.yaml" in messages["pack_b.yaml"], body
         assert "Duplicate MCP tool name 'list_orders'" in messages["zz_orders_again.yaml"], body
         assert _tool_names(host.base_url) == {"list_orders"}
+    finally:
+        assert host.stop() == 0, host.log()
+
+
+def test_a_refused_pack_file_is_named_by_its_path_under_the_template_directory(workdir):
+    """Two packs both ship a tools.yaml: the bare file name does not say which one is wrong."""
+    host = EmbedHost(workdir, find_free_port()).start("flapi.yaml", "--reload-route")
+    try:
+        host.wait_until_serving()
+        for pack in ("pack_a", "pack_b"):
+            (workdir / "sqls" / pack).mkdir()
+            shutil.copy(workdir / "sqls" / "orders.sql", workdir / "sqls" / pack / "orders.sql")
+            (workdir / "sqls" / pack / "tools.yaml").write_text(_tool_yaml("shared_tool"))
+        status, body = _reload(host)
+        assert status == 422, body
+        assert [e["file"] for e in body["errors"]] == ["pack_b/tools.yaml"], body
+    finally:
+        assert host.stop() == 0, host.log()
+
+
+def test_a_reload_to_an_empty_directory_warns_that_nothing_is_served(workdir):
+    host = EmbedHost(workdir, find_free_port()).start("flapi.yaml", "--reload-route")
+    try:
+        host.wait_until_serving()
+        for endpoint_file in (workdir / "sqls").rglob("*.yaml"):
+            endpoint_file.unlink()
+        status, body = _reload(host)
+        assert status == 200 and body["outcome"] == "published", body
+        assert body["endpoint_count"] == 0 and body["removed"], body
+        assert "nothing is served" in host.log(), host.log()
     finally:
         assert host.stop() == 0, host.log()
 
@@ -984,7 +1018,7 @@ def test_a_reload_keeps_mcp_only_without_service_routes_or_task_persistence(work
         host.wait_until_serving(probe="/host/ping")
         (workdir / "sqls" / "rest_pack.yaml").write_text(_tool_yaml("rest_pack", url_path="/rest_pack"))
         status, body = _reload(host)
-        assert status == 409, body
+        assert status == 422, body
         assert body["errors"][0]["file"] == "rest_pack.yaml", body
         assert "MCP only" in body["errors"][0]["message"], body
         assert requests.get(f"{host.base_url}/rest_pack", timeout=10).status_code == 404

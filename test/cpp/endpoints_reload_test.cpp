@@ -97,6 +97,7 @@ TEST_CASE("a reload adds and removes endpoint files", "[endpoints][reload]") {
     const auto result = cm->reloadEndpoints();
     INFO(describe(result));
     REQUIRE(result.ok);
+    CHECK(result.outcome == EndpointsReloadResult::Outcome::Published);
     CHECK(result.errors.empty());
     CHECK(result.added == std::vector<std::string>{"beta"});
     CHECK(result.removed == std::vector<std::string>{"GET /alpha"});
@@ -135,6 +136,7 @@ TEST_CASE("an invalid endpoint set changes nothing and names every problem", "[e
     const auto result = cm->reloadEndpoints();
     INFO(describe(result));
     REQUIRE_FALSE(result.ok);
+    CHECK(result.outcome == EndpointsReloadResult::Outcome::Invalid);
     CHECK(hasProblem(result, "broken.yaml", ""));
     CHECK(hasProblem(result, "no_template.yaml", "does_not_exist.sql"));
     CHECK(hasProblem(result, "bad_connection.yaml", "no_such_connection"));
@@ -165,7 +167,31 @@ TEST_CASE("a reload refuses two files with one MCP tool name", "[endpoints][relo
     CHECK_THAT(result.errors[0].message, ContainsSubstring("pack_a.yaml"));
     CHECK_THAT(result.errors[0].message, ContainsSubstring("pack_b.yaml"));
     CHECK_THAT(result.errors[0].file, EndsWith("pack_b.yaml"));
+    CHECK(result.errors[0].relative_file == "pack_b.yaml");
     CHECK(cm->endpointsSnapshot() == before);
+}
+
+TEST_CASE("a refused file is named relative to template.path", "[endpoints][reload]") {
+    // Review F8: packs in subdirectories often share file names; the bare
+    // file name "tools.yaml" does not say which pack is wrong.
+    TempTestConfig config("flapi_reload_relative");
+    writeTool(config, "alpha", "alpha");
+    auto cm = config.createConfigManager();
+
+    const auto sqls = std::filesystem::path(config.sqlsPath());
+    std::filesystem::create_directories(sqls / "pack_a");
+    std::filesystem::create_directories(sqls / "pack_b");
+    for (const auto* pack : {"pack_a", "pack_b"}) {
+        config.writeSqlTemplate(std::string(pack) + "/shared.sql", "SELECT 1 AS one");
+        config.writeEndpoint(std::string(pack) + "/tools.yaml", toolFile("shared_name", "", "shared.sql"));
+    }
+
+    const auto result = cm->reloadEndpoints();
+    INFO(describe(result));
+    REQUIRE(result.outcome == EndpointsReloadResult::Outcome::Invalid);
+    REQUIRE(result.errors.size() == 1);
+    CHECK(result.errors[0].relative_file == "pack_b/tools.yaml");
+    CHECK_THAT(result.errors[0].file, EndsWith("pack_b/tools.yaml"));
 }
 
 TEST_CASE("a reload refuses two files with one REST route", "[endpoints][reload]") {
@@ -230,17 +256,23 @@ TEST_CASE("a write that lands during a reload is not lost", "[endpoints][reload]
     INFO(describe(result));
     REQUIRE(wrote);
     REQUIRE_FALSE(result.ok);
+    CHECK(result.outcome == EndpointsReloadResult::Outcome::Conflict);
     REQUIRE(result.errors.size() == 1);
     CHECK_THAT(result.errors[0].message, ContainsSubstring("changed while"));
+    // Review F4: the retry the message suggests reverts that write; say so.
+    CHECK_THAT(result.errors[0].message, ContainsSubstring("a retry replaces that change"));
+    CHECK(result.errors[0].relative_file.empty());
     // The write survived, and the reload published nothing.
     CHECK(cm->getEndpointForPathAndMethod("/created-at-runtime", "GET"));
     CHECK(toolNames(*cm).count("beta") == 0);
 
-    // Retried with nothing racing it, the reload goes through.
+    // Retried with nothing racing it, the reload goes through - and reverts
+    // the in-memory write, as the message said.
     const auto retried = cm->reloadEndpoints();
     INFO(describe(retried));
     CHECK(retried.ok);
     CHECK(toolNames(*cm).count("beta") == 1);
+    CHECK_FALSE(cm->getEndpointForPathAndMethod("/created-at-runtime", "GET"));
 }
 
 TEST_CASE("a reload refuses an endpoint on the MCP path", "[endpoints][reload]") {
@@ -267,6 +299,7 @@ TEST_CASE("a reload of a missing template directory changes nothing", "[endpoint
     const auto result = cm->reloadEndpoints();
     INFO(describe(result));
     REQUIRE_FALSE(result.ok);
+    CHECK(result.outcome == EndpointsReloadResult::Outcome::Invalid);
     REQUIRE(result.errors.size() == 1);
     CHECK_THAT(result.errors[0].message, ContainsSubstring("does not exist"));
     CHECK(cm->endpointsSnapshot() == before);
@@ -371,6 +404,162 @@ TEST_CASE("an endpoint table pin keeps one thread's view across a reload", "[end
         REQUIRE(other->reloadEndpoints().ok);
         CHECK(toolNames(*other) == std::set<std::string>{"delta", "gamma"});
     }
+}
+
+TEST_CASE("a pointer taken under a pin outlives this thread's own writes", "[endpoints][reload][pin]") {
+    // Review F1: a write on the pinned thread moves the pin to the new table
+    // (read your own writes). The table the pin held before must not be freed
+    // then: a `const EndpointConfig*` taken from it (McpCall::endpoint, say)
+    // is promised to live until the pin ends. Run under ASan (Debug build).
+    TempTestConfig config("flapi_reload_pin_retain");
+    writeTool(config, "alpha", "alpha");
+    auto cm = config.createConfigManager();
+    EndpointConfig added;
+    added.urlPath = "/added";
+    added.method = "GET";
+    added.templateSource = "alpha.sql";
+
+    // Only the pin owns the table the pointer points into: the shared_ptr
+    // getEndpoints() returned is gone at the end of the statement.
+    const auto alphaUnderPin = [&] { return &cm->getEndpoints()->front(); };
+
+    SECTION("a write under the pin") {
+        ConfigManager::EndpointTablePin pin(*cm);
+        const EndpointConfig* alpha = alphaUnderPin();
+        cm->addEndpoint(added);
+        REQUIRE(cm->getEndpointForPathAndMethod("/added", "GET"));
+        CHECK(alpha->mcp_tool->name == "alpha");
+    }
+
+    SECTION("a reload under the pin") {
+        ConfigManager::EndpointTablePin pin(*cm);
+        const EndpointConfig* alpha = alphaUnderPin();
+        writeTool(config, "beta", "beta");
+        REQUIRE(cm->reloadEndpoints().ok);
+        CHECK(alpha->mcp_tool->name == "alpha");
+    }
+
+    SECTION("two writes under the pin") {
+        ConfigManager::EndpointTablePin pin(*cm);
+        const EndpointConfig* alpha = alphaUnderPin();
+        cm->addEndpoint(added);
+        // A raw pointer that only the pin keeps alive (an EndpointRef would
+        // hold its own snapshot).
+        const EndpointConfig* in_second = nullptr;
+        {
+            const auto endpoints = cm->getEndpoints();
+            for (const auto& ep : *endpoints) {
+                if (ep.urlPath == "/added") {
+                    in_second = &ep;
+                }
+            }
+        }
+        REQUIRE(in_second);
+        writeTool(config, "beta", "beta");
+        REQUIRE(cm->reloadEndpoints().ok);
+        CHECK(alpha->mcp_tool->name == "alpha");
+        CHECK(in_second->urlPath == "/added");
+    }
+
+    SECTION("a write under an inner pin, read after the inner pin ended") {
+        ConfigManager::EndpointTablePin outer(*cm);
+        const EndpointConfig* alpha = alphaUnderPin();
+        {
+            ConfigManager::EndpointTablePin inner(*cm);
+            cm->addEndpoint(added);
+        }
+        REQUIRE(cm->getEndpointForPathAndMethod("/added", "GET"));
+        CHECK(alpha->mcp_tool->name == "alpha");
+    }
+
+    SECTION("a pointer taken under an inner pin lives on in the outer pin") {
+        ConfigManager::EndpointTablePin outer(*cm);
+        const EndpointConfig* alpha = nullptr;
+        {
+            ConfigManager::EndpointTablePin inner(*cm);
+            alpha = alphaUnderPin();
+            cm->addEndpoint(added);
+        }
+        cm->removeEndpoint(*cm->getEndpointForPathAndMethod("/added", "GET"));
+        CHECK(alpha->mcp_tool->name == "alpha");
+    }
+
+    SECTION("the retained tables go when the outermost pin ends") {
+        std::weak_ptr<const std::vector<EndpointConfig>> first;
+        {
+            ConfigManager::EndpointTablePin pin(*cm);
+            first = cm->endpointsSnapshot();
+            cm->addEndpoint(added);
+            CHECK_FALSE(first.expired());
+        }
+        CHECK(first.expired());
+    }
+}
+
+TEST_CASE("a whole-set reload may parse beside single-file reloads and validations", "[endpoints][reload][concurrency]") {
+    // Review F2: every parse used to go through the one ExtendedYamlParser
+    // the ConfigManager owns, whose {{env.X}} substitution clears and fills a
+    // map. A whole-set reload on a host thread and a config-service reload or
+    // validation of one file then wrote that map at once. Run under TSan.
+    ::setenv("FLAPI_RELOAD_PARSE_DESC", "described by the environment", 1);
+    TempTestConfig config(R"(
+project-name: reload-parse-race
+template:
+  path: ./sqls
+  environment-whitelist:
+    - "FLAPI_RELOAD_PARSE_.*"
+connections:
+  test:
+    properties:
+      path: ./data.parquet
+)",
+                          "flapi_reload_parse_race");
+    const auto envTool = [&](const std::string& name) {
+        config.writeEndpoint(name + ".yaml", "mcp-tool:\n  name: " + name +
+                                                 "\n  description: \"{{env.FLAPI_RELOAD_PARSE_DESC}}\"\n"
+                                                 "template-source: " + name + ".sql\nconnection:\n  - test\n");
+        config.writeSqlTemplate(name + ".sql", "SELECT 1 AS one");
+    };
+    for (const auto* name : {"env_a", "env_b", "env_c", "env_d"}) {
+        envTool(name);
+    }
+    auto cm = config.createConfigManager();
+    const auto single = std::filesystem::path(config.sqlsPath()) / "env_a.yaml";
+
+    std::atomic<bool> done{false};
+    std::atomic<int> bad{0};
+    std::atomic<int> single_runs{0};
+    std::thread single_file([&] {
+        while (!done.load()) {
+            const auto validation = cm->validateEndpointConfigFile(single);
+            const auto reloaded = cm->reloadEndpointFile(single);
+            if (!validation.valid || !reloaded.ok) {
+                bad.fetch_add(1);
+            }
+            single_runs.fetch_add(1);
+        }
+    });
+    int published = 0;
+    for (int i = 0; i < 60; ++i) {
+        const auto result = cm->reloadEndpoints();
+        // A single-file reload landing meanwhile refuses the swap (Conflict);
+        // anything else is a parse that went wrong.
+        if (result.ok) {
+            ++published;
+        } else if (result.outcome != EndpointsReloadResult::Outcome::Conflict) {
+            bad.fetch_add(1);
+        }
+    }
+    done.store(true);
+    single_file.join();
+    CHECK(bad.load() == 0);
+    CHECK(single_runs.load() > 0);
+    CHECK(published + single_runs.load() > 0);
+    const auto endpoints = cm->getEndpoints();
+    for (const auto& ep : *endpoints) {
+        CHECK(ep.mcp_tool->description == "described by the environment");
+    }
+    ::unsetenv("FLAPI_RELOAD_PARSE_DESC");
 }
 
 TEST_CASE("concurrent lookups survive a stream of reloads", "[endpoints][reload][concurrency]") {
@@ -677,6 +866,56 @@ TEST_CASE("MCP calls running across reloads see one set and a live endpoint", "[
     CHECK(calls.load() > 0);
     CHECK(asked.load() > 0);
     CHECK(bad_endpoint.load() == 0);
+}
+
+TEST_CASE("an authorizer that reloads keeps its endpoint and the call runs on the set it authorized",
+          "[embedder][reload][pin]") {
+    // Review F1: a host may reload from inside authorize_mcp_call (a pack
+    // installed on first use, say). McpCall::endpoint must stay valid after
+    // that reload, and the call it authorized must run on the endpoint it
+    // was shown - not on whatever the reload put under that name.
+    EmbedFixture fx;
+    fx.config.writeSqlTemplate("rows_v2.sql", "SELECT 7 AS answer");
+    std::atomic<Embedder*> embedder{nullptr};
+    std::atomic<bool> reloaded{false};
+    std::string base;
+    bool reload_ok = false;
+    std::string template_after_reload;
+    Embedder::Options options;
+    options.authorize_mcp_call = [&](const McpCall& call) -> std::optional<McpCallRefusal> {
+        if (call.method == "tools/call" && !reloaded.exchange(true)) {
+            // The same tool name now runs another template.
+            fx.config.writeEndpoint("stable.yaml", toolFile("stable", "", "rows_v2.sql", "host"));
+            reload_ok = embedder.load()->reloadEndpoints().ok;
+            // A list on another server thread rebuilds the tool list from the
+            // new table: the old one loses its last owner but this call's pin.
+            HTTPClient::post_json(base + "/mcp/jsonrpc", R"({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})");
+            template_after_reload = call.endpoint ? call.endpoint->templateSource : std::string("(null)");
+        }
+        return std::nullopt;
+    };
+    ServedEmbedder served(fx.config.configPath(), options);
+    base = served.base;
+    embedder.store(served.embedder.get());
+
+    // The rows as text, quotes and escapes dropped: "answer:42".
+    const auto answerOf = [](const crow::json::rvalue& body) {
+        std::string text = crow::json::wvalue(body).dump();
+        text.erase(std::remove_if(text.begin(), text.end(), [](char c) { return c == '"' || c == '\\'; }),
+                   text.end());
+        return text;
+    };
+    const auto first = answerOf(served.rpc("tools/call", R"({"name":"stable","arguments":{}})"));
+    REQUIRE(reloaded.load());
+    CHECK(reload_ok);
+    CHECK_THAT(template_after_reload, EndsWith("rows.sql"));
+    INFO(first);
+    CHECK_THAT(first, ContainsSubstring("answer:42"));
+
+    // The next call runs on the reloaded set.
+    const auto second = answerOf(served.rpc("tools/call", R"({"name":"stable","arguments":{}})"));
+    INFO(second);
+    CHECK_THAT(second, ContainsSubstring("answer:7"));
 }
 
 TEST_CASE("tools/list never goes back to the old set once a reload returned", "[embedder][reload][concurrency]") {

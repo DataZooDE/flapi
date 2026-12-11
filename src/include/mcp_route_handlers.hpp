@@ -256,6 +256,8 @@ private:
     void cacheOutputSchemaFromRows(const std::string& tool_name, const std::string& rows_json,
                                    bool capped = false) const;
     std::string getCachedOutputSchema(const std::string& tool_name) const;
+    // Tests only: runs in cacheOutputSchemaFromRows just before the insert.
+    std::function<void()> before_output_schema_insert_for_test_;
 
     // Dependencies
     std::shared_ptr<ConfigManager> config_manager_;
