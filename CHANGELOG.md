@@ -42,20 +42,15 @@ All notable changes to flAPI are documented here. Versions follow `vYY.MM.DD` (t
   AWS/GCS/Azure environment variables, and **`service_routes = false`** leaves out `/`, `/health`,
   `/config`, `/doc` and `/mcp/health`.
 - **`Embedder::reloadEndpoints()`** switches a running embedded flAPI to the endpoint files under
-  `template.path` as they are now, without a restart: a host that installs or removes a tool pack
-  calls it after changing the directory. The new set is checked whole first - every file must load
-  and validate (a missing template is an error), no two files may declare one MCP tool, resource or
-  prompt name or one REST route, and with `mcp_only` none may have a `url-path`. On any problem
-  nothing changes and the result lists every problem with its file. Otherwise the new set replaces
-  the old one in one step: a request already running finishes on the set it started with (an MCP
-  call and its `authorize_mcp_call` see one set, and `McpCall::endpoint` stays valid for the call),
-  later requests see only the new set, open MCP sessions stay, and `tools/list`, `resources/list`
-  and `prompts/list` answer from the new set. flapi.yaml is not re-read; endpoints changed only in
-  memory through the config service are reverted, and a reload that races such a write is refused
-  rather than overwrite it. Install a new pack version side by side, never over an installed pack's
-  files: SQL templates are read when a request runs. In code:
-  `ConfigManager::reloadEndpoints()`, and `ConfigManager::EndpointTablePin`, which pins the endpoint
-  table one thread sees.
+  `template.path` as they are now, without a restart - for a host that installs or removes tool
+  packs. The new set is checked whole first; on any problem nothing changes and the result lists
+  every problem with its file (`outcome` `Invalid`). Otherwise the new set replaces the old one in
+  one step: running requests finish on the set they started with, later ones see only the new set,
+  and open MCP sessions stay. Host rules: install a new pack version side by side, never over an
+  installed pack's files (SQL templates are read when a request runs); flapi.yaml is not re-read;
+  endpoints changed only in memory through the config service are reverted. A reload that races
+  such a write is refused (`outcome` `Conflict`), and retrying it reverts that write unless it was
+  saved to a file under `template.path`.
 
 ### Changes
 
