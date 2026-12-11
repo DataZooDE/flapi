@@ -128,7 +128,8 @@ ConfigManager::EndpointRef resolveToolEndpoint(const ConfigManager& cm, const cr
     }
     std::string methods;
     int shared = 0;
-    for (const auto& ep : *cm.getEndpoints()) {
+    const auto endpoint_table = cm.getEndpoints();
+    for (const auto& ep : *endpoint_table) {
         if (!ep.urlPath.empty() && ep.urlPath == path) {
             ++shared;
             methods += (methods.empty() ? "" : "|") + ConfigManager::EndpointKey(ep).substr(

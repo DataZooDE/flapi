@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 
+#include "endpoint_reload.hpp"
 #include "flapi_app.hpp"
 #include "mcp_call_authorizer.hpp"
 
@@ -127,6 +128,55 @@ public:
     /// Stops serving: in-flight requests finish, then serve() returns.
     /// Thread-safe and idempotent; may be called before serve().
     void stop();
+
+    /// Switches flAPI to the endpoint files under template.path as they are
+    /// now, without a restart. The host calls it after it changed that
+    /// directory (installed or removed a tool pack, say), ideally atomically:
+    /// flAPI reads each file once, but a file half-written while it reads is
+    /// read half-written.
+    ///
+    /// Guarantees:
+    /// - The new set is checked whole before anything changes: every file must
+    ///   load and validate (a missing template is an error), no two endpoints
+    ///   may share an MCP tool, resource or prompt name or a REST route (across
+    ///   files), and with Options::mcp_only none may have a url-path. On any
+    ///   problem the endpoints served before are served still, and the result
+    ///   lists every problem with its file (`ok` false, outcome Invalid). It
+    ///   does not throw for a bad set.
+    /// - On success (outcome Published) the new set replaces the old one in
+    ///   one step: requests already running finish on the set they started
+    ///   with (an MCP request and its authorize_mcp_call see one set, and
+    ///   McpCall::endpoint stays valid for the call - also when the authorizer
+    ///   itself reloads), and every request after the switch sees only the new
+    ///   set.
+    /// - MCP sessions stay open; tools/list, resources/list and prompts/list
+    ///   answer from the new set, and an older pagination cursor is refused.
+    ///   flAPI cannot push notifications/tools/list_changed (it has no
+    ///   server-to-client stream and advertises listChanged: false), so
+    ///   clients see the change on their next list call.
+    /// - Thread-safe; reloads are serialised. May be called before serve(),
+    ///   while it runs, after stop() and from authorize_mcp_call.
+    ///
+    /// The host must:
+    /// - Install a new pack version side by side (new directory or file
+    ///   names), never overwrite an installed pack's files in place, and keep a
+    ///   removed pack's files until the requests on the old set ended: SQL
+    ///   templates are read from disk when a request runs, so an old-set
+    ///   request would run the new SQL behind the old validators.
+    /// - Write endpoints it wants to keep to files under template.path:
+    ///   endpoints created or changed through the config service only in
+    ///   memory are dropped or reverted by a reload. If such a write lands
+    ///   while the new set is built, the reload is refused (nothing changes,
+    ///   outcome Conflict); retrying then reverts that write.
+    /// - Use mcp_only when every query must pass authorize_mcp_call: it does
+    ///   not cover a pack's REST routes.
+    ///
+    /// Not reloaded: flapi.yaml itself (connections, auth, mcp settings), and
+    /// state flAPI derives from the endpoints once at startup - CORS's "some
+    /// endpoint authenticates" switch, the AWS Secrets Manager credentials of
+    /// endpoint `auth.from-aws-secretmanager` blocks (a new one answers 401
+    /// until a restart) and the startup security audit.
+    EndpointsReloadResult reloadEndpoints();
 
 private:
     struct Impl;

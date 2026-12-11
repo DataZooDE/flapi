@@ -251,11 +251,16 @@ private:
     // tools/list). Cleared on refreshMCPEntities().
     mutable std::mutex output_schema_mu_;
     mutable std::unordered_map<std::string, std::string> output_schema_cache_;
+    // The endpoint table the cached schemas belong to (the one the tool list
+    // was last built from); guarded by output_schema_mu_.
+    mutable std::shared_ptr<const std::vector<EndpointConfig>> output_schema_snapshot_;
     // Infer and cache an outputSchema (JSON Schema string) for `tool_name` from
     // the serialized row array `rows_json`, if not already cached.
     void cacheOutputSchemaFromRows(const std::string& tool_name, const std::string& rows_json,
                                    bool capped = false) const;
     std::string getCachedOutputSchema(const std::string& tool_name) const;
+    // Tests only: runs in cacheOutputSchemaFromRows just before the insert.
+    std::function<void()> before_output_schema_insert_for_test_;
 
     // Dependencies
     std::shared_ptr<ConfigManager> config_manager_;

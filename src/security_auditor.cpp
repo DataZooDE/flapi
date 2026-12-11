@@ -104,7 +104,8 @@ std::vector<SecurityWarning> SecurityAuditor::audit(const ConfigManager& config)
         }
     }
 
-    for (const auto& endpoint : *config.getEndpoints()) {
+    const auto endpoint_table = config.getEndpoints();
+    for (const auto& endpoint : *endpoint_table) {
         // Inherited credentials are the global block's, reported above once.
         if (endpoint.auth.inherited) {
             continue;
@@ -169,8 +170,10 @@ std::vector<SecurityWarning> SecurityAuditor::audit(const ConfigManager& config)
     }
 
     if (mcp.enabled && !mcp.auth.enabled) {
+        // begin() and end() of ONE table: two calls may return two tables.
+        const auto endpoints = config.getEndpoints();
         const bool any_mcp_tool = std::any_of(
-            config.getEndpoints()->begin(), config.getEndpoints()->end(),
+            endpoints->begin(), endpoints->end(),
             [](const EndpointConfig& e) { return e.isMCPTool(); });
         if (any_mcp_tool) {
             warnings.push_back({
@@ -192,7 +195,8 @@ std::vector<SecurityWarning> SecurityAuditor::audit(const ConfigManager& config)
         const bool wildcard = origins.empty() ||
             std::find(origins.begin(), origins.end(), "*") != origins.end();
         bool any_auth = config.isAuthEnabled() || mcp.auth.enabled;
-        for (const auto& endpoint : *config.getEndpoints()) {
+        const auto endpoint_table = config.getEndpoints();
+        for (const auto& endpoint : *endpoint_table) {
             any_auth = any_auth || endpoint.auth.enabled;
         }
         if (wildcard && any_auth) {

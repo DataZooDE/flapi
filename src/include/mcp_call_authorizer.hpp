@@ -70,6 +70,11 @@ struct McpCallRefusal {
 /// flAPI's request threads, concurrently: it must be thread-safe. An exception
 /// refuses the call with -32603 "Internal error: the host could not authorize
 /// <method>"; the exception's text is logged, not sent.
+///
+/// It may call flapi::Embedder::reloadEndpoints() (to install a pack on first
+/// use, say). McpCall::endpoint stays valid after that reload, and a call the
+/// authorizer lets through runs on the endpoint set it was authorized against;
+/// the reloaded set serves the next request.
 using McpCallAuthorizer = std::function<std::optional<McpCallRefusal>(const McpCall&)>;
 
 }  // namespace flapi

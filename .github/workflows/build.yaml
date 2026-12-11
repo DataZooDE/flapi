@@ -488,6 +488,7 @@ jobs:
         ./scripts/check_no_synthetic_router_entry.sh
         ./scripts/check_known_config_keys.sh
         ./scripts/check_auth_prefix_single_source.sh
+        ./scripts/check_pinned_endpoint_tables.sh
         # The repo copy must stay a template, and the stamp is exercised on
         # every run - not only on release day, when a broken script costs most.
         python3 scripts/stamp_server_json.py check --in server.json

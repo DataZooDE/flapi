@@ -117,6 +117,7 @@ add_executable(flapi_tests
     test_flapi_log_handler.cpp
     g2_auth_metrics_logging_test.cpp
     test_endpoint_snapshot.cpp
+    endpoints_reload_test.cpp
     test_route_translator_perf.cpp
 )
 
