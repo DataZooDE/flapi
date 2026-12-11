@@ -91,6 +91,43 @@ It is also the precondition that makes `RequestContext`'s `string_view` fields
 safe to hold for the life of a request. See
 [observability.md](./observability.md).
 
+> **A range-for over `*cm->getEndpoints()` owns nothing.** Under C++20 the
+> `shared_ptr` temporary is destroyed before the loop body runs; a concurrent swap
+> then frees the table being walked. Bind the snapshot to a variable first.
+> `scripts/check_pinned_endpoint_tables.sh` (CI) refuses the pattern.
+
+**Whole-set reload.** `ConfigManager::reloadEndpoints(check)` re-reads every
+endpoint file under `template.path` into a new table aside, validates it whole
+(parser, `validateEndpointConfig` with a missing template as an error,
+`DuplicateEndpointProblemIn` across the new set, `mcp.path`, the caller's
+`check`) and either returns every problem with its file, the served table
+untouched, or publishes the new table with one pointer swap (serialised by
+`reload_mutex`). The swap is a compare-and-swap against the table the reload
+started from: if another writer published meanwhile, the reload is refused
+(`Outcome::Conflict`; a bad set is `Outcome::Invalid`) instead of overwriting
+that write - a retry then reverts it. Every parse uses its own copy of the
+loader's `ExtendedYamlParser` (`endpointYamlParser()`): the parser keeps
+per-parse `{{env.X}}` state, so a reload and a config-service reload or
+validation must not share one. The MCP list cache rebuilds from
+`liveEndpointsSnapshot()` (never a thread's pin), so it only moves forward.
+`flapi::Embedder::reloadEndpoints()` calls it.
+
+**Pinning a thread's view.** `ConfigManager::EndpointTablePin` makes
+`getEndpoints()`, `endpointsSnapshot()` and the `getEndpointFor*` lookups on one
+ConfigManager answer from one snapshot on the current thread for the pin's
+lifetime, so raw `const EndpointConfig*` taken under it stay valid. A write this
+thread makes moves its pin to the new table (read your own writes); the table it
+moved away from is retained until the outermost pin on the thread ends, so
+pointers taken before the write stay valid. Pins are for
+readers: writers and their pre-checks (`DuplicateEndpointProblem`,
+`LogRouteOverlaps`) and caches shared across requests read
+`liveEndpointsSnapshot()`, because a write lands on the live table.
+`MCPRouteHandlers::handleMessage` pins for each message and the MCP Tasks path
+pins the authorized table inside the task. When the host's `authorize_mcp_call`
+reloads, `handleMessage` pins the table it authorized again, so the call runs on
+the endpoint the host was shown. The learned `outputSchema` cache belongs to the
+table the tool list was built from; a call on any other table does not fill it.
+
 
 ## Delegated Classes
 

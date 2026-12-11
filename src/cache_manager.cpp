@@ -229,7 +229,8 @@ void CacheManager::initializeReadiness(std::shared_ptr<ConfigManager> config_man
         return it->second.count({key.schema, key.table}) != 0;
     };
     std::map<CacheKey, ReadinessState> settled;
-    for (const auto& endpoint : *config_manager->getEndpoints()) {
+    const auto endpoint_table = config_manager->getEndpoints();
+    for (const auto& endpoint : *endpoint_table) {
         if (!endpoint.cache.enabled || endpoint.cache.table.empty()) {
             continue;
         }
@@ -249,7 +250,7 @@ void CacheManager::initializeReadiness(std::shared_ptr<ConfigManager> config_man
     }
     std::lock_guard<std::mutex> lock(readiness_mutex_);
     readiness_.clear();
-    for (const auto& endpoint : *config_manager->getEndpoints()) {
+    for (const auto& endpoint : *endpoint_table) {
         if (!endpoint.cache.enabled || endpoint.cache.table.empty()) {
             continue;
         }
@@ -264,7 +265,8 @@ void CacheManager::initializeReadiness(std::shared_ptr<ConfigManager> config_man
 
 void CacheManager::syncReadinessWithEndpoints(std::shared_ptr<ConfigManager> config_manager) {
     std::set<CacheKey> named;
-    for (const auto& endpoint : *config_manager->getEndpoints()) {
+    const auto endpoint_table = config_manager->getEndpoints();
+    for (const auto& endpoint : *endpoint_table) {
         if (endpoint.cache.enabled && !endpoint.cache.table.empty()) {
             named.insert(cacheKeyForEndpoint(config_manager, endpoint));
         }
@@ -1703,7 +1705,8 @@ void CacheManager::scanPinnedFiles(std::shared_ptr<ConfigManager> config_manager
         }
         std::set<std::pair<std::string, std::string>> seen{{schema, table}};
         std::set<std::size_t> pinned_files;
-        for (const auto& endpoint : *config_manager->getEndpoints()) {
+        const auto endpoint_table = config_manager->getEndpoints();
+        for (const auto& endpoint : *endpoint_table) {
             if (!endpoint.cache.enabled || endpoint.cache.table.empty()) {
                 continue;
             }
@@ -1832,7 +1835,8 @@ CacheManager::GarbageCollectionResult CacheManager::dropObsoleteCacheTable(
             // at that table's next refresh, so the dropped table's files go as
             // soon as the policy allows; whatever the policy still keeps is named.
             std::set<std::pair<std::string, std::string>> seen;
-            for (const auto& endpoint : *config_manager->getEndpoints()) {
+            const auto endpoint_table = config_manager->getEndpoints();
+            for (const auto& endpoint : *endpoint_table) {
                 if (!endpoint.cache.enabled || endpoint.cache.table.empty()) {
                     continue;
                 }

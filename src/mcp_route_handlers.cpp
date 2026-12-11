@@ -807,10 +807,16 @@ void MCPRouteHandlers::registerRoutes(flapi::FlapiApp& app, int port, bool servi
 
 void MCPRouteHandlers::cacheOutputSchemaFromRows(const std::string& tool_name,
                                                 const std::string& rows_json, bool capped) const {
+    // A call still running on a table a reload replaced must not teach the
+    // new tool of that name its old row shape: the cache belongs to the table
+    // tools/list was last built from, and only a call on that table may fill
+    // it. Checked again under the lock at the insert - a reload and the
+    // rediscovery that clears the cache may land while the schema is built.
+    const auto call_table = config_manager_->getEndpoints();
     {
         std::lock_guard<std::mutex> lock(output_schema_mu_);
-        if (output_schema_cache_.count(tool_name)) {
-            return;  // already learned
+        if (call_table != output_schema_snapshot_ || output_schema_cache_.count(tool_name)) {
+            return;  // another table's call, or already learned
         }
     }
     auto rows = crow::json::load(rows_json);
@@ -855,8 +861,13 @@ void MCPRouteHandlers::cacheOutputSchemaFromRows(const std::string& tool_name,
         schema["properties"]["truncated"]["type"] = "boolean";   // B3: response.max-rows cut the rows
     }
 
+    if (before_output_schema_insert_for_test_) {
+        before_output_schema_insert_for_test_();
+    }
     std::lock_guard<std::mutex> lock(output_schema_mu_);
-    output_schema_cache_.emplace(tool_name, schema.dump());
+    if (call_table == output_schema_snapshot_) {
+        output_schema_cache_.emplace(tool_name, schema.dump());
+    }
 }
 
 std::string MCPRouteHandlers::getCachedOutputSchema(const std::string& tool_name) const {
@@ -1206,7 +1217,10 @@ void MCPRouteHandlers::discoverMCPEntitiesImpl() const {
     std::vector<crow::json::wvalue> tools;
     std::vector<crow::json::wvalue> resources;
 
-    auto endpoints = config_manager_->getEndpoints();   // pinned snapshot
+    // The live table, not this thread's pinned one: a message pinned before a
+    // reload must not rebuild the shared lists from the table it replaced.
+    // Taken under state_mutex_, so the lists only ever move forward.
+    auto endpoints = config_manager_->liveEndpointsSnapshot();
     CROW_LOG_DEBUG << "Found " << endpoints->size() << " total endpoints in config manager";
 
     for (const auto& endpoint : *endpoints) {
@@ -1247,11 +1261,12 @@ void MCPRouteHandlers::discoverMCPEntitiesImpl() const {
 
     tool_definitions_ = std::move(tools);
     resource_definitions_ = std::move(resources);
-    discovered_snapshot_ = std::move(endpoints);
     {
         std::lock_guard<std::mutex> schema_lock(output_schema_mu_);
         output_schema_cache_.clear();  // a tool's result shape may have changed
+        output_schema_snapshot_ = endpoints;
     }
+    discovered_snapshot_ = std::move(endpoints);
     // Invalidate outstanding pagination cursors: a cursor minted against the
     // previous list must not silently page over a changed one.
     entity_generation_.fetch_add(1, std::memory_order_relaxed);
@@ -1261,7 +1276,7 @@ void MCPRouteHandlers::discoverMCPEntitiesImpl() const {
 }
 
 void MCPRouteHandlers::ensureEntitiesFresh() const {
-    const auto current = config_manager_->getEndpoints();
+    const auto current = config_manager_->liveEndpointsSnapshot();
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         if (current == discovered_snapshot_) {
@@ -1397,7 +1412,8 @@ std::optional<MCPResponse> MCPRouteHandlers::askHostAboutCall(const MCPRequest& 
         if (!name.empty()) {
             const std::string resource_name =
                 name.rfind("flapi://", 0) == 0 ? name.substr(std::string("flapi://").size()) : std::string();
-            for (const auto& e : *config_manager_->getEndpoints()) {
+            const auto endpoint_table = config_manager_->getEndpoints();
+            for (const auto& e : *endpoint_table) {
                 if ((m == "tools/call" && e.isMCPTool() && e.mcp_tool->name == name)
                     || (m == "prompts/get" && e.isMCPPrompt() && e.mcp_prompt->name == name)
                     || (m == "resources/read" && e.isMCPResource() && e.mcp_resource->name == resource_name)) {
@@ -1456,10 +1472,23 @@ std::optional<MCPResponse> MCPRouteHandlers::askHostAboutCall(const MCPRequest& 
 
 // JSON-RPC message handling methods
 MCPResponse MCPRouteHandlers::handleMessage(const MCPRequest& request, const crow::request& http_req) const {
+    // One endpoint table for the whole message: the host's authorizer, flAPI's
+    // policy checks and the execution judge the same endpoints even when
+    // Embedder::reloadEndpoints() lands mid-call, and every EndpointConfig*
+    // taken here (McpCall::endpoint included) stays valid until it returns.
+    ConfigManager::EndpointTablePin endpoint_pin(*config_manager_);
     // The embedding host decides first whether a call that runs something may go
     // ahead (flapi::Embedder::Options::authorize_mcp_call).
+    const auto authorized_table = config_manager_->getEndpoints();
     if (auto refused = askHostAboutCall(request, http_req)) {
         return *refused;
+    }
+    // The authorizer may reload (or otherwise change) the endpoint table on
+    // this thread, which moves the pin to the new table. The call it allowed
+    // still runs on the endpoint it was shown: pin the authorized table again.
+    std::optional<ConfigManager::EndpointTablePin> authorized_pin;
+    if (config_manager_->getEndpoints() != authorized_table) {
+        authorized_pin.emplace(*config_manager_, authorized_table);
     }
 
     MCPResponse response;
@@ -1895,7 +1924,8 @@ MCPResponse MCPRouteHandlers::handleToolsCallRequest(const MCPRequest& request, 
                 // tasks capability. A client that cannot poll never sees a task —
                 // it falls through to the synchronous path below.
                 const EndpointConfig* ep = nullptr;
-                for (const auto& e : *config_manager_->getEndpoints()) {
+                const auto endpoint_table = config_manager_->getEndpoints();
+                for (const auto& e : *endpoint_table) {
                     if (e.isMCPTool() && e.mcp_tool->name == tool_name) {
                         ep = &e;
                         break;
@@ -1932,9 +1962,14 @@ MCPResponse MCPRouteHandlers::handleToolsCallRequest(const MCPRequest& request, 
                     // synchronous call would (content + structuredContent, or an
                     // isError text block on failure).
                     MCPToolHandler* handler = tool_handler_.get();
-                    auto work = [handler, tool_request](
+                    // The task runs on another thread, later: on the table this
+                    // call was authorized against, not on whatever a reload has
+                    // published since.
+                    auto work = [handler, tool_request, cm = config_manager_,
+                                 table = config_manager_->endpointsSnapshot()](
                                     const std::atomic<bool>&,
                                     const MCPTaskManager::SetInterrupt& set_interrupt) -> std::string {
+                        ConfigManager::EndpointTablePin endpoint_pin(*cm, table);
                         // Publish a preemptive-cancel hook: tasks/cancel and
                         // shutdown interrupt the DuckDB query running on THIS
                         // worker thread (the executor self-registers under this
@@ -2112,7 +2147,8 @@ MCPResponse MCPRouteHandlers::handleResourcesTemplatesListRequest(const MCPReque
     try {
         // Collect resources that declare a uri-template.
         std::vector<crow::json::wvalue> templates;
-        for (const auto& endpoint : *config_manager_->getEndpoints()) {
+        const auto endpoint_table = config_manager_->getEndpoints();
+        for (const auto& endpoint : *endpoint_table) {
             if (endpoint.isMCPResource() && !endpoint.mcp_resource->uri_template.empty()) {
                 crow::json::wvalue t;
                 t["uriTemplate"] = endpoint.mcp_resource->uri_template;

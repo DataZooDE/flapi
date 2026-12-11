@@ -21,7 +21,8 @@ void FlapiCorsMiddleware::initialize(std::shared_ptr<ConfigManager> config_manag
     reject_disallowed_ = cors.reject_disallowed_origins;
 
     bool any_auth = config_manager->isAuthEnabled() || config_manager->getMCPConfig().auth.enabled;
-    for (const auto& endpoint : *config_manager->getEndpoints()) {
+    const auto endpoint_table = config_manager->getEndpoints();
+    for (const auto& endpoint : *endpoint_table) {
         any_auth = any_auth || endpoint.auth.enabled;
     }
     auth_enabled_ = any_auth;

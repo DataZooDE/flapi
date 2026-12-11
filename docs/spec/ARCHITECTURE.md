@@ -288,7 +288,11 @@ flAPI can be extended through:
    `flapi::Embedder` (`src/include/embedder.hpp`); `examples/embed_host` is a working host
    (the host may also decide every MCP request but listing and negotiation, knowing the caller,
    arguments and endpoint: `Options::authorize_mcp_call`; and keep flAPI's tasks, cloud secrets and
-   service routes out of its instance and listener)
+   service routes out of its instance and listener). `Embedder::reloadEndpoints()` switches the
+   running server to the endpoint files as they are now (a host installing a tool pack): validated
+   whole, then one swap of the copy-on-write endpoint table, each request finishing on the table it
+   started with. Contract: `src/include/embedder.hpp`; mechanics:
+   [components/config-system.md](./components/config-system.md).
 
 ## Related Documentation
 

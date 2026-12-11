@@ -66,7 +66,8 @@ crow::json::wvalue buildCacheMetricsJson(const std::shared_ptr<ConfigManager>& c
     std::map<std::string, std::vector<std::string>> config_endpoints;
     if (config_manager) {
         const std::string alias = config_manager->getDuckLakeConfig().alias;
-        for (const auto& endpoint : *config_manager->getEndpoints()) {
+        const auto endpoint_table = config_manager->getEndpoints();
+        for (const auto& endpoint : *endpoint_table) {
             if (!endpoint.cache.enabled || endpoint.cache.table.empty()) {
                 continue;
             }
@@ -1716,7 +1717,8 @@ YAML::Node deepMerge(const YAML::Node& base, const YAML::Node& patch) {
 // Parse the file with the loader's parser and validate it exactly as a reload
 // would. On success `outcome.config` is what to publish.
 bool parseAndValidate(ConfigManager& cm, const std::filesystem::path& file, Outcome& outcome) {
-    EndpointConfigParser parser(cm.getYamlParser(), &cm);
+    auto yaml = cm.endpointYamlParser();
+    EndpointConfigParser parser(yaml, &cm);
     auto parsed = parser.parseFromFile(file);
     if (!parsed.success) {
         outcome.status = 400;
@@ -1799,7 +1801,8 @@ std::string FileDeclaring(const ConfigManager& cm, const std::string& url_path, 
     // both endpoints; this is about files nobody loaded.
     std::error_code canon_ec;   // not `ec`: that one ends the directory walk
     std::vector<std::filesystem::path> loaded;
-    for (const auto& ep : *cm.getEndpoints()) {
+    const auto endpoint_table = cm.getEndpoints();
+    for (const auto& ep : *endpoint_table) {
         if (!ep.config_file_path.empty()) {
             loaded.push_back(std::filesystem::weakly_canonical(ep.config_file_path, canon_ec));
         }
@@ -2143,7 +2146,8 @@ std::string ReloadFailureReason(const ConfigManager& cm, const EndpointConfig& e
     }
     try {
         auto& mutable_cm = const_cast<ConfigManager&>(cm);   // the parser API is non-const; nothing is changed
-        EndpointConfigParser parser(mutable_cm.getYamlParser(), &mutable_cm);
+        auto yaml = cm.endpointYamlParser();
+        EndpointConfigParser parser(yaml, &mutable_cm);
         const auto parsed = parser.parseFromFile(endpoint.config_file_path);
         if (parsed.success) {
             if (const auto duplicate = cm.DuplicateEndpointProblem(parsed.config); !duplicate.empty()) {
@@ -3816,7 +3820,8 @@ crow::response CacheConfigHandler::dropCacheTable(const crow::request& req) {
     }
     // Only an OBSOLETE table: one no configured endpoint caches into. Dropping a
     // live cache would turn its endpoint into a 503 until the next refresh.
-    for (const auto& endpoint : *config_manager_->getEndpoints()) {
+    const auto endpoint_table = config_manager_->getEndpoints();
+    for (const auto& endpoint : *endpoint_table) {
         if (!endpoint.cache.enabled || endpoint.cache.table.empty()) {
             continue;
         }

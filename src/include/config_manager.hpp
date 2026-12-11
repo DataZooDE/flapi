@@ -10,6 +10,7 @@
 #include <iostream>
 #include <optional>
 #include <regex>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -24,6 +25,7 @@
 #include "route_translator.hpp"
 #include "extended_yaml_parser.hpp"
 #include "path_utils.hpp"
+#include "endpoint_reload.hpp"
 
 namespace flapi {
 
@@ -834,6 +836,13 @@ public:
     // Mutations copy the vector, modify the copy, and swap the pointer, so a
     // snapshot already handed out is never written to.
     std::shared_ptr<const std::vector<EndpointConfig>> endpointsSnapshot() const;
+    /// The served table, ignoring this thread's EndpointTablePin.
+    ///
+    /// Readers judging one request use getEndpoints()/endpointsSnapshot() (the
+    /// pin, when there is one). Writers and their pre-checks (duplicates,
+    /// overlaps) and state shared across requests (the MCP list cache) use
+    /// this: a write lands on the live table, so it must be judged against it.
+    std::shared_ptr<const std::vector<EndpointConfig>> liveEndpointsSnapshot() const;
     static const EndpointConfig* findEndpoint(const std::vector<EndpointConfig>& endpoints,
                                               const std::string& path);
     static const EndpointConfig* findEndpoint(const std::vector<EndpointConfig>& endpoints,
@@ -869,7 +878,13 @@ public:
     bool getLogHttpRequests() const { return log_http_requests; }
     std::string getBasePath() const;
     std::string getDuckDBPath() const;
+    // The loader's own parser. It keeps per-parse state ({{env.X}} values), so
+    // it must not parse on two threads at once: once the configuration is
+    // loaded, parse with a copy from endpointYamlParser() instead.
     ExtendedYamlParser& getYamlParser() { return yaml_parser; }
+    // A copy of the loader's parser (include and environment-whitelist
+    // policy) for one parse operation; safe to call from any thread.
+    ExtendedYamlParser endpointYamlParser() const;
     std::filesystem::path getFullTemplatePath() const;
 
     // Get the file provider for VFS operations (local or remote file access)
@@ -936,6 +951,21 @@ public:
     /// WARNING when their auth differs (naming both and which one answers the
     /// overlapping requests), INFO when it is the same.
     void LogRouteOverlaps(const EndpointConfig& candidate, const EndpointConfig* replacing = nullptr) const;
+    /// DuplicateEndpointProblem against `table` instead of the served table
+    /// (reloadEndpoints() checks a new set before it is served).
+    static std::string DuplicateEndpointProblemIn(std::span<const EndpointConfig> table,
+                                                  const EndpointConfig& candidate,
+                                                  const EndpointConfig* replacing = nullptr);
+    /// LogRouteOverlaps against `table`.
+    static void LogRouteOverlapsIn(std::span<const EndpointConfig> table, const EndpointConfig& candidate,
+                                   const EndpointConfig* replacing = nullptr);
+    /// Whether a validateEndpointConfig() warning is a missing template-source:
+    /// --validate-config and reloadEndpoints() count it as an error (every
+    /// request to that endpoint would answer 500).
+    static bool IsMissingTemplateWarning(const std::string& warning);
+    /// Whether an EndpointConfigParser error means "not an endpoint file" (a
+    /// shared config or a template): skipped by the scans, not an error.
+    static bool IsNotAnEndpointFile(const std::string& parse_error);
     /// The HTTP method as flapi stores and compares it: trimmed, upper-case,
     /// empty -> GET. Does not judge it; see HttpMethodProblem.
     static std::string CanonicalHttpMethod(const std::string& method);
@@ -1010,6 +1040,58 @@ public:
     };
     FileReloadResult reloadEndpointFile(const std::filesystem::path& file);
 
+    /// "" when `endpoint` may be served, or why not. A host's extra rule for
+    /// reloadEndpoints() (flapi::Embedder applies Options::mcp_only with one).
+    using EndpointAdmissionCheck = std::function<std::string(const EndpointConfig&)>;
+
+    /// Re-read every endpoint file under template.path and replace the served
+    /// endpoint table with what is there now, in one step.
+    ///
+    /// The new set is built aside and checked whole first: every file must
+    /// parse and validate (as --validate-config judges it: a missing template
+    /// is an error), no two endpoints may share an MCP tool/resource/prompt
+    /// name or a REST route (DuplicateEndpointProblem, across files), mcp.path
+    /// must stay free, and `check` must accept every endpoint. On any problem
+    /// nothing changes and the result lists them all, each with its file.
+    ///
+    /// Otherwise the new table is published with one pointer swap: a request
+    /// that already resolved its endpoint finishes on the table it started
+    /// with; every lookup after the swap sees only the new one. The main
+    /// configuration (flapi.yaml) is not re-read; endpoints created or changed
+    /// at runtime through the config service without being written to a file
+    /// under template.path are dropped or reverted. If another writer changes
+    /// the table while the new set is built, nothing changes and the outcome is
+    /// Conflict; a retry then reverts that writer's change unless it was
+    /// written to a file. Reloads are serialised; thread-safe.
+    EndpointsReloadResult reloadEndpoints(const EndpointAdmissionCheck& check = {});
+
+    /// Pins the endpoint table THIS thread sees on `cm` for the pin's lifetime:
+    /// getEndpoints(), endpointsSnapshot() and the getEndpointFor* lookups on
+    /// `cm` all answer from the pinned snapshot, so one request judges, checks
+    /// and runs against the same table even if a reload lands mid-request, and
+    /// every `const EndpointConfig*` taken from those lookups stays valid until
+    /// the pin ends. A change this thread makes to the table (the config
+    /// service, the MCP config tools, a reload) moves the pin to the new table,
+    /// so the thread reads its own writes; the table the pin moved away from is
+    /// kept until the outermost pin on this thread ends, so pointers taken
+    /// before the write stay valid too. Pins on one ConfigManager nest; a thread
+    /// holds one pin slot, so a pin on another ConfigManager unpins the outer
+    /// one until it ends. Destroy pins on the thread that created them,
+    /// innermost first.
+    class EndpointTablePin {
+    public:
+        explicit EndpointTablePin(const ConfigManager& cm);
+        /// Pins `snapshot`, one taken earlier (on another thread, say).
+        EndpointTablePin(const ConfigManager& cm, std::shared_ptr<const std::vector<EndpointConfig>> snapshot);
+        ~EndpointTablePin();
+        EndpointTablePin(const EndpointTablePin&) = delete;
+        EndpointTablePin& operator=(const EndpointTablePin&) = delete;
+
+    private:
+        const ConfigManager* previous_owner_;
+        std::shared_ptr<const std::vector<EndpointConfig>> previous_snapshot_;
+    };
+
     /// Remove exactly this endpoint (url-path AND method, or MCP name), not
     /// every endpoint whose path matches - removeEndpointByPath("/orders")
     /// removed GET and POST alike.
@@ -1079,6 +1161,15 @@ protected:
         std::mutex m;
     };
     mutable MovableMutex endpoints_mutex;
+    // Serialises reloadEndpoints(); never held together with endpoints_mutex
+    // except in that order.
+    mutable MovableMutex reload_mutex;
+    // After this thread published `published`: an EndpointTablePin this thread
+    // holds on this ConfigManager moves to it (read your own writes).
+    void movePinTo(const std::shared_ptr<const std::vector<EndpointConfig>>& published) const;
+    // Every endpoint YAML under `template_path` (local directory, bundle or
+    // remote), sorted. Throws when the directory does not exist.
+    std::vector<std::string> endpointFilesUnder(const std::filesystem::path& template_path) const;
     // The remote-template file cache must outlive one call, or its TTL saves nothing.
     mutable MovableMutex remote_provider_mutex;
     mutable std::shared_ptr<IFileProvider> remote_caching_provider_;
@@ -1088,14 +1179,17 @@ protected:
     template <typename Fn>
     auto mutateEndpoints(Fn&& mutate) -> decltype(mutate(std::declval<std::vector<EndpointConfig>&>())) {
         std::vector<std::function<void()>> listeners;
+        std::shared_ptr<const std::vector<EndpointConfig>> published;
         auto result = [&]() {
             std::lock_guard<MovableMutex> guard(endpoints_mutex);
             auto next = std::make_shared<std::vector<EndpointConfig>>(*endpoints_snapshot);
             auto r = mutate(*next);
             endpoints_snapshot = std::shared_ptr<const std::vector<EndpointConfig>>(std::move(next));
+            published = endpoints_snapshot;
             listeners = endpoints_changed_listeners;
             return r;
         }();
+        movePinTo(published);
         notifyEndpointsChanged(listeners);
         return result;
     }
@@ -1103,13 +1197,16 @@ protected:
     template <typename Fn>
     void mutateEndpointsVoid(Fn&& mutate) {
         std::vector<std::function<void()>> listeners;
+        std::shared_ptr<const std::vector<EndpointConfig>> published;
         {
             std::lock_guard<MovableMutex> guard(endpoints_mutex);
             auto next = std::make_shared<std::vector<EndpointConfig>>(*endpoints_snapshot);
             mutate(*next);
             endpoints_snapshot = std::shared_ptr<const std::vector<EndpointConfig>>(std::move(next));
+            published = endpoints_snapshot;
             listeners = endpoints_changed_listeners;
         }
+        movePinTo(published);
         notifyEndpointsChanged(listeners);
     }
 
@@ -1136,6 +1233,8 @@ protected:
     bool telemetry_enabled = true;
     double telemetry_sample_rate = 1.0;
     ExtendedYamlParser yaml_parser;
+    // Guards yaml_parser while it is configured or copied (endpointYamlParser()).
+    mutable MovableMutex yaml_parser_mutex;
 
     // Extracted classes for delegation (Facade pattern)
     std::unique_ptr<ConfigLoader> config_loader;

@@ -446,3 +446,53 @@ mcp-tool:
     REQUIRE(response.http_status == 503);
     REQUIRE(response.error.find("cache_warming") != std::string::npos);
 }
+
+TEST_CASE("an output schema learned on a replaced table is not cached for its successor",
+          "[mcp_tool_handler][reload][output_schema]") {
+    // Review F3: the schema is inferred after the call checked that its table
+    // is the live one. A reload, and the rediscovery that clears the cache,
+    // can land between that check and the insert: the old call then taught
+    // the new tool of that name its old row shape, and every later call
+    // skipped it as "already learned".
+    TempTestConfig temp("mcp_schema_reload_race");
+    const auto writeTool = [&](const std::string& sql) {
+        temp.writeEndpoint("shaped.yaml", "mcp-tool:\n  name: shaped\n  description: Shaped\n"
+                                          "template-source: shaped.sql\nconnection: [test]\n");
+        temp.writeSqlTemplate("shaped.sql", sql);
+    };
+    writeTool("SELECT 1 AS old_column");
+    auto config_manager = temp.createConfigManager();
+    auto db_manager = std::make_shared<DatabaseManager>();
+    auto session_manager = std::make_shared<MCPSessionManager>();
+    auto capabilities = std::make_shared<MCPClientCapabilitiesDetector>();
+    MCPRouteHandlers route_handlers(config_manager, db_manager, session_manager, capabilities);
+    route_handlers.refreshMCPEntities();
+
+    SECTION("a reload between the check and the insert") {
+        route_handlers.before_output_schema_insert_for_test_ = [&] {
+            writeTool("SELECT 'x' AS new_column");
+            bool reloaded = false;
+            std::thread([&] { reloaded = config_manager->reloadEndpoints().ok; }).join();
+            REQUIRE(reloaded);
+            route_handlers.refreshMCPEntities();
+        };
+        {
+            // The call runs on the table it started with.
+            ConfigManager::EndpointTablePin pin(*config_manager);
+            route_handlers.cacheOutputSchemaFromRows("shaped", R"([{"old_column":1}])");
+        }
+        CHECK(route_handlers.getCachedOutputSchema("shaped").empty());
+
+        // The new table's own call teaches it its own shape.
+        route_handlers.before_output_schema_insert_for_test_ = nullptr;
+        route_handlers.cacheOutputSchemaFromRows("shaped", R"([{"new_column":"x"}])");
+        const auto schema = route_handlers.getCachedOutputSchema("shaped");
+        CHECK(schema.find("new_column") != std::string::npos);
+        CHECK(schema.find("old_column") == std::string::npos);
+    }
+
+    SECTION("a call on the live, discovered table is learned") {
+        route_handlers.cacheOutputSchemaFromRows("shaped", R"([{"old_column":1}])");
+        CHECK(route_handlers.getCachedOutputSchema("shaped").find("old_column") != std::string::npos);
+    }
+}

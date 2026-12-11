@@ -89,7 +89,8 @@ static std::string deriveAuthKind(const ConfigManager& cfg) {
             return t;
         }
     }
-    for (const auto& endpoint : *cfg.getEndpoints()) {
+    const auto endpoint_table = cfg.getEndpoints();
+    for (const auto& endpoint : *endpoint_table) {
         if (endpoint.auth.enabled) {
             std::string t = normalize(endpoint.auth.type);
             if (!t.empty()) {
@@ -274,7 +275,8 @@ int validateConfiguration(std::shared_ptr<ConfigManager> config_manager, const s
     }
 
     flapi::VFSReadMemoScope read_memo;  // validation re-reads every template: fetch each remote file once
-    for (const auto& endpoint : *config_manager->getEndpoints()) {
+    const auto endpoint_table = config_manager->getEndpoints();
+    for (const auto& endpoint : *endpoint_table) {
         auto result = config_manager->validateEndpointConfig(endpoint);
         std::string endpoint_name = getEndpointName(endpoint);
         
@@ -290,7 +292,7 @@ int validateConfiguration(std::shared_ptr<ConfigManager> config_manager, const s
         std::vector<std::string> missing_templates;
         std::vector<std::string> other_warnings;
         for (const auto& warning : result.warnings) {
-            (warning.rfind("Template file does not exist:", 0) == 0 ? missing_templates : other_warnings)
+            (flapi::ConfigManager::IsMissingTemplateWarning(warning) ? missing_templates : other_warnings)
                 .push_back(warning);
         }
         if (!missing_templates.empty()) {

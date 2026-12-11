@@ -23,6 +23,10 @@ namespace {
 // the connection pool generation) has room for one Embedder.
 std::atomic<bool> g_embedder_live{false};
 
+std::string McpOnlyProblem() {
+    return "this host serves MCP only (Embedder::Options::mcp_only); remove its url-path and method";
+}
+
 // Whether serve() is running. Shared with serve(), which may still be returning
 // while the Embedder is destroyed.
 struct ServeState {
@@ -41,6 +45,8 @@ struct Embedder::Impl {
     std::shared_ptr<APIServer> server;
     std::atomic<bool> serve_called{false};
     std::shared_ptr<ServeState> serve_state = std::make_shared<ServeState>();
+    /// Options::mcp_only as an admission check: applied at build and on every reload.
+    ConfigManager::EndpointAdmissionCheck admission;
 
     void build(duckdb::DuckDB& db, const Options& options);
 };
@@ -58,12 +64,15 @@ void Embedder::Impl::build(duckdb::DuckDB& db, const Options& options) {
         throw std::runtime_error("Error while loading configuration, Details: " + std::string(e.what()));
     }
     if (options.mcp_only) {
-        for (const auto& endpoint : *config->getEndpoints()) {
-            if (endpoint.isRESTEndpoint()) {
-                throw std::runtime_error("Error while loading configuration, Details: REST endpoint " + endpoint.urlPath +
-                                         " in " + endpoint.config_file_path +
-                                         ": this host serves MCP only (Embedder::Options::mcp_only); remove its "
-                                         "url-path and method");
+        admission = [](const EndpointConfig& endpoint) {
+            return endpoint.isRESTEndpoint() ? "REST endpoint " + endpoint.urlPath + ": " + McpOnlyProblem()
+                                             : std::string();
+        };
+        const auto endpoints = config->getEndpoints();
+        for (const auto& endpoint : *endpoints) {
+            if (const auto problem = admission(endpoint); !problem.empty()) {
+                throw std::runtime_error("Error while loading configuration, Details: " + problem + " (in " +
+                                         endpoint.config_file_path + ")");
             }
         }
     }
@@ -192,6 +201,10 @@ void Embedder::serve() {
 
 void Embedder::stop() {
     impl_->server->stop();
+}
+
+EndpointsReloadResult Embedder::reloadEndpoints() {
+    return impl_->config_manager->reloadEndpoints(impl_->admission);
 }
 
 }  // namespace flapi
