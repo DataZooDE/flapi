@@ -1717,7 +1717,8 @@ YAML::Node deepMerge(const YAML::Node& base, const YAML::Node& patch) {
 // Parse the file with the loader's parser and validate it exactly as a reload
 // would. On success `outcome.config` is what to publish.
 bool parseAndValidate(ConfigManager& cm, const std::filesystem::path& file, Outcome& outcome) {
-    EndpointConfigParser parser(cm.getYamlParser(), &cm);
+    auto yaml = cm.endpointYamlParser();
+    EndpointConfigParser parser(yaml, &cm);
     auto parsed = parser.parseFromFile(file);
     if (!parsed.success) {
         outcome.status = 400;
@@ -2145,7 +2146,8 @@ std::string ReloadFailureReason(const ConfigManager& cm, const EndpointConfig& e
     }
     try {
         auto& mutable_cm = const_cast<ConfigManager&>(cm);   // the parser API is non-const; nothing is changed
-        EndpointConfigParser parser(mutable_cm.getYamlParser(), &mutable_cm);
+        auto yaml = cm.endpointYamlParser();
+        EndpointConfigParser parser(yaml, &mutable_cm);
         const auto parsed = parser.parseFromFile(endpoint.config_file_path);
         if (parsed.success) {
             if (const auto duplicate = cm.DuplicateEndpointProblem(parsed.config); !duplicate.empty()) {

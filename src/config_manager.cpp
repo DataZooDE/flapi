@@ -219,7 +219,10 @@ void ConfigManager::loadConfig() {
         applyEnvironmentPolicy();
 
         // Use ExtendedYamlParser to load the main config file
-        auto result = yaml_parser.parseFile(config_file);
+        auto result = [&] {
+            std::lock_guard<MovableMutex> parser_guard(yaml_parser_mutex);
+            return yaml_parser.parseFile(config_file);
+        }();
         if (!result.success) {
             throw std::runtime_error("Failed to parse config file: " + result.error_message);
         }
@@ -363,7 +366,13 @@ void ConfigManager::applyEnvironmentPolicy() {
         }
     }
 
+    std::lock_guard<MovableMutex> parser_guard(yaml_parser_mutex);
     yaml_parser.setEnvironmentPolicy(std::move(whitelist), /*error_on_unlisted=*/true);
+}
+
+ExtendedYamlParser ConfigManager::endpointYamlParser() const {
+    std::lock_guard<MovableMutex> parser_guard(yaml_parser_mutex);
+    return yaml_parser;
 }
 
 const std::vector<std::string>& ConfigManager::KnownTopLevelKeys() {
@@ -1458,7 +1467,8 @@ void ConfigManager::loadEndpointConfig(const std::string& config_file) {
         CROW_LOG_DEBUG << "\tLoading endpoint config from file: " << PathSchemeUtils::RedactUrl(config_file);
 
         // Use EndpointConfigParser for consistent path resolution
-        EndpointConfigParser parser(yaml_parser, this);
+        auto yaml = endpointYamlParser();
+        EndpointConfigParser parser(yaml, this);
         auto parse_result = parser.parseFromFile(config_file);
         
         if (!parse_result.success) {
@@ -4543,7 +4553,8 @@ ConfigManager::ValidationResult ConfigManager::validateEndpointConfigFromYaml(co
         // The same key check the loader runs (the config service lands here in
         // a packed bundle, where there is no directory for a scratch file).
         auto* mutable_this = const_cast<ConfigManager*>(this);
-        EndpointConfigParser parser(mutable_this->yaml_parser, mutable_this);
+        auto yaml = endpointYamlParser();
+        EndpointConfigParser parser(yaml, mutable_this);
         const auto keys = parser.findUnknownKeys(YAML::Load(yaml_content), "");
         if (!keys.error.empty()) {
             ValidationResult result;
@@ -4576,7 +4587,8 @@ ConfigManager::ValidationResult ConfigManager::validateEndpointConfigFile(const 
         // Use EndpointConfigParser for consistent path resolution
         // Note: We const_cast here because parsing doesn't logically modify ConfigManager state
         auto* mutable_this = const_cast<ConfigManager*>(this);
-        EndpointConfigParser parser(mutable_this->yaml_parser, mutable_this);
+        auto yaml = endpointYamlParser();
+        EndpointConfigParser parser(yaml, mutable_this);
         auto parse_result = parser.parseFromFile(file_path);
         
         if (!parse_result.success) {
@@ -4726,7 +4738,8 @@ ConfigManager::FileReloadResult ConfigManager::reloadEndpointFile(const std::fil
     }
 
     try {
-        EndpointConfigParser parser(yaml_parser, this);
+        auto yaml = endpointYamlParser();
+        EndpointConfigParser parser(yaml, this);
         auto parse_result = parser.parseFromFile(file);
         if (!parse_result.success) {
             result.status = 400;
@@ -4967,7 +4980,8 @@ EndpointsReloadResult ConfigManager::reloadEndpoints(const EndpointAdmissionChec
     for (const auto& file : files) {
         EndpointConfig endpoint;
         try {
-            EndpointConfigParser parser(yaml_parser, this);
+            auto yaml = endpointYamlParser();
+            EndpointConfigParser parser(yaml, this);
             auto parsed = parser.parseFromFile(file);
             if (!parsed.success) {
                 if (IsNotAnEndpointFile(parsed.error_message)) {

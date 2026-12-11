@@ -864,7 +864,13 @@ public:
     bool getLogHttpRequests() const { return log_http_requests; }
     std::string getBasePath() const;
     std::string getDuckDBPath() const;
+    // The loader's own parser. It keeps per-parse state ({{env.X}} values), so
+    // it must not parse on two threads at once: once the configuration is
+    // loaded, parse with a copy from endpointYamlParser() instead.
     ExtendedYamlParser& getYamlParser() { return yaml_parser; }
+    // A copy of the loader's parser (include and environment-whitelist
+    // policy) for one parse operation; safe to call from any thread.
+    ExtendedYamlParser endpointYamlParser() const;
     std::filesystem::path getFullTemplatePath() const;
 
     // Get the file provider for VFS operations (local or remote file access)
@@ -1212,6 +1218,8 @@ protected:
     bool telemetry_enabled = true;
     double telemetry_sample_rate = 1.0;
     ExtendedYamlParser yaml_parser;
+    // Guards yaml_parser while it is configured or copied (endpointYamlParser()).
+    mutable MovableMutex yaml_parser_mutex;
 
     // Extracted classes for delegation (Facade pattern)
     std::unique_ptr<ConfigLoader> config_loader;
