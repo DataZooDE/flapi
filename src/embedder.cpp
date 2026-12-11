@@ -106,6 +106,7 @@ void Embedder::Impl::build(duckdb::DuckDB& db, const Options& options) {
             APIServer::HostOptions host;
             host.routes = options.register_routes;
             host.authorize_mcp_call = options.authorize_mcp_call;
+            host.host_authorizes_mcp_calls = options.host_authorizes_mcp_calls;
             host.service_routes = options.service_routes;
             host.persist_mcp_tasks = options.persist_mcp_tasks;
             host.max_request_body_bytes = options.max_request_body_bytes;
@@ -126,6 +127,13 @@ void Embedder::Impl::build(duckdb::DuckDB& db, const Options& options) {
 }
 
 Embedder::Embedder(duckdb::DuckDB& db, Options options) {
+    if (options.host_authorizes_mcp_calls && !options.authorize_mcp_call) {
+        // Skipping flAPI's role checks with no host to ask would leave MCP calls
+        // with no authorization at all.
+        throw std::invalid_argument(
+            "flapi::Embedder::Options::host_authorizes_mcp_calls is set but authorize_mcp_call is empty: "
+            "set an authorizer, or leave host_authorizes_mcp_calls false to keep flAPI's role checks");
+    }
     bool expected = false;
     if (!g_embedder_live.compare_exchange_strong(expected, true)) {
         throw std::logic_error(

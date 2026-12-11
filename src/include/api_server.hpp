@@ -32,6 +32,9 @@ struct APIServerHostOptions {
     std::function<void(FlapiApp&)> routes;
     /// Asked about MCP calls (see McpCall).
     McpCallAuthorizer authorize_mcp_call;
+    /// true: authorize_mcp_call is the only authorization of MCP calls; flAPI's
+    /// per-endpoint allowed-roles checks are skipped. Requires authorize_mcp_call.
+    bool host_authorizes_mcp_calls = false;
     /// false: leave out flAPI's own service routes (/, /health, /health/live,
     /// /config, /doc, /doc.yaml, /doc/assets/..., /mcp/health, the config
     /// service's /api/v1/_config/...).

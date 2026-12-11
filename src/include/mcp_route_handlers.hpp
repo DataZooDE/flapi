@@ -77,9 +77,11 @@ public:
     /**
      * The embedding host's authorizer (flapi::Embedder::Options::authorize_mcp_call),
      * asked before every tools/call, resources/read and prompts/get. Set once,
-     * before the server starts serving.
+     * before the server starts serving. `only_authorization` (with a non-empty
+     * authorizer; flapi::Embedder::Options::host_authorizes_mcp_calls): skip
+     * flAPI's per-endpoint allowed-roles checks, the authorizer decides alone.
      */
-    void setCallAuthorizer(McpCallAuthorizer authorizer) { call_authorizer_ = std::move(authorizer); }
+    void setCallAuthorizer(McpCallAuthorizer authorizer, bool only_authorization = false);
 
 private:
     // HTTP route handlers
@@ -271,6 +273,8 @@ private:
     std::unique_ptr<MCPAuthHandler> auth_handler_;
     std::unique_ptr<ConfigToolAdapter> config_tool_adapter_;
     McpCallAuthorizer call_authorizer_;
+    // The host's authorizer replaces flAPI's per-endpoint role checks.
+    bool host_authorizes_calls_ = false;
     std::unique_ptr<MCPTaskManager> task_manager_;
     int port_ = 8080;
 
