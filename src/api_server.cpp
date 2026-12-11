@@ -109,8 +109,12 @@ APIServer::APIServer(std::shared_ptr<ConfigManager> cm,
         mcpRouteHandlers = nullptr;
     }
 
+    if (host.host_authorizes_mcp_calls && !host.authorize_mcp_call) {
+        // Never skip flAPI's role checks without a host authorizer to replace them.
+        throw std::invalid_argument("host_authorizes_mcp_calls requires an MCP call authorizer");
+    }
     if (mcpRouteHandlers) {
-        mcpRouteHandlers->setCallAuthorizer(std::move(host.authorize_mcp_call));
+        mcpRouteHandlers->setCallAuthorizer(std::move(host.authorize_mcp_call), host.host_authorizes_mcp_calls);
     } else if (host.authorize_mcp_call) {
         // The host asked to decide every MCP call; without the handlers there are none to decide.
         throw std::runtime_error("the MCP route handlers did not initialize, so the host's MCP call authorizer cannot be installed");
@@ -904,7 +908,17 @@ void APIServer::run(int port) {
             if (announced->exchange(true)) {
                 return;
             }
-            const std::string base = scheme + "://" + bind_host + ":" + std::to_string(app.port());
+            // A stop() within the first tick closes the acceptor before this
+            // runs, and app.port() then throws on Crow's io thread, which
+            // terminated the process (an Embedder stopped right after it
+            // started took its host down). Nothing to announce then.
+            unsigned short port = 0;
+            try {
+                port = app.port();
+            } catch (const std::exception&) {
+                return;
+            }
+            const std::string base = scheme + "://" + bind_host + ":" + std::to_string(port);
             CROW_LOG_INFO << "flAPI server listening on " << base
                           << " (REST API; MCP at " << base << mcp_path
                           << (mcp_path == mcp::constants::MCP_LEGACY_PATH ? std::string()

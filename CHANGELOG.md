@@ -51,6 +51,13 @@ All notable changes to flAPI are documented here. Versions follow `vYY.MM.DD` (t
   endpoints changed only in memory through the config service are reverted. A reload that races
   such a write is refused (`outcome` `Conflict`), and retrying it reverts that write unless it was
   saved to a file under `template.path`.
+- **`Embedder::Options::host_authorizes_mcp_calls`** makes `authorize_mcp_call` the only
+  authorization of MCP calls: flAPI skips its per-endpoint `allowed-roles` checks (and the refusal
+  of an endpoint without them while `mcp.auth` is on) for tools/call, tasks included, resources/read
+  and prompts/get. A host that admits callers by its own rules (issuer#subject, say) no longer has
+  to put roles into endpoint files, and a caller it admits is no longer refused with flAPI's text.
+  `mcp.auth` authentication is unchanged; REST endpoints keep flAPI's checks. Setting it without
+  `authorize_mcp_call` makes the construction throw `std::invalid_argument`. Off by default.
 
 ### Changes
 
@@ -140,6 +147,10 @@ All notable changes to flAPI are documented here. Versions follow `vYY.MM.DD` (t
 
 ### Fixed
 
+- **Stopping a server within 50 ms of its start no longer terminates the process.** The "listening
+  on" announcement ran on Crow's first tick and read the port from the acceptor; a stop() before
+  that tick had closed it, and the exception on Crow's io thread called std::terminate - an
+  embedded flAPI stopped right after it came up took its host down.
 - **A loop over the endpoint table no longer reads a freed table.** `for (... : *cm->getEndpoints())`
   dropped the table's last owner before the loop body ran (C++20), so an endpoint created, updated,
   deleted or reloaded at that moment freed the table under the loop - in the MCP call authorizer

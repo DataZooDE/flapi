@@ -120,6 +120,7 @@ add_executable(flapi_tests
     g2_auth_metrics_logging_test.cpp
     test_endpoint_snapshot.cpp
     endpoints_reload_test.cpp
+    embedder_host_authz_test.cpp
     test_route_translator_perf.cpp
 )
 

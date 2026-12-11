@@ -193,8 +193,9 @@ MCPToolExecutionResult MCPToolHandler::executeToolImpl(const MCPToolCallRequest&
 
         // Per-tool RBAC check (W2.1). Runs before argument validation so a
         // denied caller never learns the parameter shape of a tool they
-        // cannot invoke.
-        {
+        // cannot invoke. Skipped when the embedding host's authorizer is the
+        // only authorization; it allowed this call already.
+        if (role_checks_) {
             const bool mcp_auth_enabled = config_manager->getMCPConfig().auth.enabled;
             const std::vector<std::string> user_roles = parseRolesFromContext(request.context);
             const auto decision = authorization_policy.authorize(*endpoint_config, user_roles, mcp_auth_enabled);

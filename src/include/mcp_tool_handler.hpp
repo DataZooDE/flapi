@@ -108,6 +108,12 @@ public:
     // only); the real work lives in executeToolImpl.
     MCPToolExecutionResult executeTool(const MCPToolCallRequest& request);
 
+    // false: skip the per-tool allowed-roles check, because the embedding
+    // host's authorizer decided the call alone
+    // (flapi::Embedder::Options::host_authorizes_mcp_calls). Set once, before
+    // the server serves.
+    void setRoleChecks(bool enabled) { role_checks_ = enabled; }
+
     // Tool validation. The overload with `error_out` joins the per-field
     // validator messages (field: reason; ...) so the caller can surface them to
     // the model in an isError result instead of a generic "invalid arguments".
@@ -177,6 +183,7 @@ QueryResult executeQueryWithEndpoint(const EndpointConfig& endpoint_config,
     std::unique_ptr<SQLTemplateProcessor> sql_processor;
     std::shared_ptr<AuditLogger> audit_logger;
     MCPAuthorizationPolicy authorization_policy;
+    bool role_checks_ = true;
     MCPToolRateLimiter rate_limiter;
 };
 

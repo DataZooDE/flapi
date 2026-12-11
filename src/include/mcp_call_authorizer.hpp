@@ -66,7 +66,8 @@ struct McpCallRefusal {
     std::string data_json;
 };
 
-/// nullopt lets the call go on to flAPI's own checks; a refusal ends it. Runs on
+/// nullopt lets the call go on to flAPI's own checks (none with
+/// Embedder::Options::host_authorizes_mcp_calls); a refusal ends it. Runs on
 /// flAPI's request threads, concurrently: it must be thread-safe. An exception
 /// refuses the call with -32603 "Internal error: the host could not authorize
 /// <method>"; the exception's text is logged, not sent.

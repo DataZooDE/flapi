@@ -76,11 +76,25 @@ bool MCPRouteHandlers::extractRequiredStringParam(const crow::json::wvalue& para
     return true;
 }
 
+void MCPRouteHandlers::setCallAuthorizer(McpCallAuthorizer authorizer, bool only_authorization) {
+    call_authorizer_ = std::move(authorizer);
+    // Without an authorizer there is no one to hand the decision to.
+    host_authorizes_calls_ = only_authorization && static_cast<bool>(call_authorizer_);
+    if (tool_handler_) {
+        tool_handler_->setRoleChecks(!host_authorizes_calls_);
+    }
+}
+
 std::optional<std::string> MCPRouteHandlers::authorizeMCPEntity(
     const crow::request& http_req,
     const std::optional<std::vector<std::string>>& allowed_roles,
     const std::string& entity_label) const
 {
+    // The embedding host authorized this call already and decides alone
+    // (flapi::Embedder::Options::host_authorizes_mcp_calls).
+    if (host_authorizes_calls_) {
+        return std::nullopt;
+    }
     const bool mcp_auth_enabled = config_manager_ && config_manager_->getMCPConfig().auth.enabled;
 
     // Demo mode (auth disabled): the startup auditor already warns; keep the
@@ -1940,8 +1954,9 @@ MCPResponse MCPRouteHandlers::handleToolsCallRequest(const MCPRequest& request, 
                     // caller would still get a taskId and consume a queue slot, and
                     // the error surface would differ from the synchronous 403. Run
                     // the same per-tool policy the sync path applies inside
-                    // executeTool, up front.
-                    {
+                    // executeTool, up front - unless the host's authorizer is
+                    // the only authorization (it was asked already).
+                    if (!host_authorizes_calls_) {
                         const bool mcp_auth_enabled = mcp_cfg.auth.enabled;
                         const auto user_roles = MCPToolHandler::parseRolesFromContext(tool_request.context);
                         MCPAuthorizationPolicy policy;

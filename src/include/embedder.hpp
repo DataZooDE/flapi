@@ -81,12 +81,33 @@ public:
         /// negotiate (see McpCall for both sets), on every MCP path
         /// (`mcp.path` and /mcp/jsonrpc): after flAPI's MCP authentication
         /// (when `mcp.auth` is on), before flAPI runs the method or applies its
-        /// per-tool role checks. It learns the caller, the arguments and the
-        /// endpoint the call resolves to. A refusal ends the call with the
+        /// per-tool role checks (which host_authorizes_mcp_calls turns off). It
+        /// learns the caller, the arguments and the endpoint the call resolves
+        /// to. A refusal ends the call with the
         /// host's JSON-RPC error (see McpCallAuthorizer). REST endpoints are not
         /// covered: a host that must decide every query should set mcp_only.
         /// Empty: flAPI decides alone.
         McpCallAuthorizer authorize_mcp_call;
+        /// Make authorize_mcp_call the only authorization of MCP calls: flAPI
+        /// then skips its own per-endpoint role checks on MCP - an mcp-tool's,
+        /// mcp-resource's or mcp-prompt's `allowed-roles`, including the refusal
+        /// of an endpoint without `allowed-roles` while `mcp.auth` is on - for
+        /// tools/call (synchronous and as a task), resources/read and
+        /// prompts/get. What the host allows runs; what it refuses ends with its
+        /// error. A host that admits callers by its own rules (issuer#subject,
+        /// say) needs no roles in the endpoint files then.
+        /// Authentication is unchanged: `mcp.auth` still validates the
+        /// credentials and refuses a caller without them before the host is
+        /// asked, and the principal it found still reaches authorize_mcp_call
+        /// (McpCall::principal) and the templates' auth context.
+        /// REST endpoints (`url-path`), where the configuration has them, keep
+        /// flAPI's own checks (their `auth` block and roles): the host is not
+        /// asked about them. Use mcp_only to rule them out.
+        /// true without authorize_mcp_call: the construction throws
+        /// std::invalid_argument, so a host never ends up with no authorization.
+        /// false (the default): flAPI's role checks run after the host allowed
+        /// a call, as before.
+        bool host_authorizes_mcp_calls = false;
         /// Refuse a configuration with a REST endpoint (`url-path`): every query
         /// is then reached over MCP only, where authorize_mcp_call is asked. The
         /// construction throws naming the first one and its file.
