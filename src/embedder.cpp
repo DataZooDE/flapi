@@ -99,6 +99,8 @@ void Embedder::Impl::build(duckdb::DuckDB& db, const Options& options) {
             host.authorize_mcp_call = options.authorize_mcp_call;
             host.service_routes = options.service_routes;
             host.persist_mcp_tasks = options.persist_mcp_tasks;
+            host.max_request_body_bytes = options.max_request_body_bytes;
+            host.cors_allow_origins = options.cors_allow_origins;
             server = std::make_shared<APIServer>(config, database, false, "", std::move(host));
         } catch (const std::exception& e) {
             throw std::runtime_error("Error while setting up the server, Details: " + std::string(e.what()));

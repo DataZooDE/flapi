@@ -259,7 +259,8 @@ curl -X POST http://localhost:8080/mcp/jsonrpc \
 A legacy `initialize` response carries an `Mcp-Session-Id` header that a client may echo on later
 requests. The session only keeps the legacy shim's bookkeeping: authentication and method authorization
 are checked on every request whether the header is present or not, and the modern (2026-07-28) path is
-stateless, never mints a session and ignores the header.
+stateless, never mints a session and ignores the header. Only `initialize` opens a session: any
+other request without the header opens none and gets no header back.
 
 ### Health Check
 
@@ -349,11 +350,13 @@ MCP uses HTTP headers for session tracking:
 
 **Session Lifecycle:**
 
-1. **Creation**: New session created on first `initialize` request
+1. **Creation**: a legacy `initialize` opens a session; no other method does
 2. **Maintenance**: Session ID returned in `Mcp-Session-Id` header
 3. **Usage**: Include session ID header in all subsequent requests
 4. **Cleanup**: Send `DELETE /mcp/jsonrpc` with session ID to close
-5. **Timeout**: Sessions expire after 30 minutes of inactivity (configurable)
+5. **Timeout**: a timer removes sessions idle for `mcp.sessions.idle-timeout-s` (default 1800 s)
+6. **Cap**: at most `mcp.sessions.max-count` (default 1000); one more drops the least recently active.
+   `GET /health` reports the count as `mcp.sessions`
 
 **Close Session:**
 
@@ -362,7 +365,7 @@ curl -X DELETE http://localhost:8080/mcp/jsonrpc \
   -H "Mcp-Session-Id: <session_id>"
 ```
 
-> **Implementation:** `src/mcp_session_manager.cpp` | **Tests:** `test/integration/test_mcp_sessions.py`
+> **Implementation:** `src/mcp_session_manager.cpp` | **Tests:** `test/integration/test_mcp_sessions.py`, `test/integration/test_pre_auth_hardening.py`, `test/cpp/mcp_session_manager_test.cpp`
 
 ### 3.3 Error Codes
 

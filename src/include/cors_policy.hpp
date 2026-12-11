@@ -21,6 +21,13 @@ public:
         const std::string& request_origin,
         const std::vector<std::string>& allow_origins) const;
 
+    // `cors.reject-disallowed-origins`: whether a request may proceed at all.
+    // No Origin (CLI and native clients): yes. Otherwise only an origin on the
+    // list, or `*` on it; an empty list admits none - deny by default, unlike
+    // resolveAllowedOrigin's historic "*".
+    bool isOriginAdmitted(const std::string& request_origin,
+                          const std::vector<std::string>& allow_origins) const;
+
     // How long a browser may cache a preflight answer, in seconds.
     static constexpr int kPreflightMaxAgeSeconds = 600;
 

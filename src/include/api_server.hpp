@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 
 #include <crow.h>
 #include "crow/middlewares/cors.h"
@@ -37,6 +38,11 @@ struct APIServerHostOptions {
     bool service_routes = true;
     /// false: MCP tasks live in memory only; no flapi_mcp_tasks table.
     bool persist_mcp_tasks = true;
+    /// Set: replaces `max-request-body-bytes` (0: no limit).
+    std::optional<std::size_t> max_request_body_bytes;
+    /// Set: replaces `cors.allow-origins` and turns on
+    /// `cors.reject-disallowed-origins`; empty allows no origin.
+    std::optional<std::vector<std::string>> cors_allow_origins;
 };
 
 class ConfigService;   // forward declaration
@@ -101,7 +107,7 @@ private:
 
     void createApp();
     void setupRoutes(const std::function<void(FlapiApp&)>& host_routes, bool service_routes = true);
-    void setupCORS();
+    void setupCORS(const std::optional<std::vector<std::string>>& host_allow_origins);
     void setupHeartbeat();
     void handleDynamicRequest(const crow::request& req, crow::response& res);
     crow::response generateOpenAPIDoc();
@@ -134,6 +140,8 @@ private:
     std::shared_ptr<MCPClientCapabilitiesDetector> mcpCapabilitiesDetector;
     RequestHandler requestHandler;
     std::chrono::steady_clock::time_point startedAt;
+    /// Handed to Crow in run(): a larger request body is refused with 413. 0: no limit.
+    std::size_t maxRequestBodyBytes = 0;
 };
 
 } // namespace flapi

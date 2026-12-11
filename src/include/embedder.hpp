@@ -1,7 +1,9 @@
 #pragma once
 
 #include <functional>
+#include <cstddef>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -102,6 +104,22 @@ public:
         /// Off: only MCP, configured endpoints and the host's routes answer;
         /// the rest is 404. A host that serves its own health route turns it off.
         bool service_routes = true;
+        /// Largest request body, in bytes, on every route (MCP, endpoints and
+        /// the host's own). A larger one - a declared Content-Length or a
+        /// chunked body that grows past it - is answered 413 while it is read:
+        /// no middleware, no route and no authorize_mcp_call sees it, and it is
+        /// never buffered whole. 0: no limit. Unset: the configuration's
+        /// `max-request-body-bytes` (16 MiB when absent).
+        std::optional<std::size_t> max_request_body_bytes;
+        /// Browser origins allowed to call flAPI. Set: replaces the
+        /// configuration's `cors.allow-origins`, and a request whose Origin
+        /// header is not on the list - a preflight included - is refused with
+        /// 403 before any route, authentication or authorize_mcp_call runs
+        /// (`cors.reject-disallowed-origins`). An empty list refuses every
+        /// Origin: deny by default. Requests without an Origin header (CLI and
+        /// native MCP clients) are unaffected. Unset: the configuration
+        /// decides; without a `cors:` block that is the historic `*`.
+        std::optional<std::vector<std::string>> cors_allow_origins;
     };
 
     /// Loads the configuration and prepares flAPI on `db`: connection inits,

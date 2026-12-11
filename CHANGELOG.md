@@ -82,6 +82,25 @@ All notable changes to flAPI are documented here. Versions follow `vYY.MM.DD` (t
 
 ### Security
 
+- **What a client reaches before authentication is bounded.** Each of these happened before
+  `auth`, `mcp.auth` or a host's `authorize_mcp_call` ran:
+  - Every MCP request without `Mcp-Session-Id` opened a session, a refused `tools/call` included,
+    and nothing removed one. Now only `initialize` opens one, at most `mcp.sessions.max-count`
+    (1000) exist (one more drops the least recently active), and a timer removes those idle for
+    `mcp.sessions.idle-timeout-s` (1800). `GET /health` reports `mcp.sessions`.
+  - A request body of any size was buffered whole, Content-Length or chunked. Now a body over
+    `max-request-body-bytes` (16 MiB) is answered 413 while it is read, before any middleware or
+    route (Crow overlay patch `ports/crow/request-body-limit.patch`).
+    `Embedder::Options::max_request_body_bytes` sets it for a host.
+  - Invalid JSON sent to MCP was logged at ERROR with the raw body (secrets, forged log lines).
+    Now the warning names its size only.
+  - Crow registers `/static/<path>` (files under `./static`) unless `CROW_DISABLE_STATIC_DIR` is
+    defined. flAPI's catch-all route shadowed it, but it now is defined, `PUBLIC` on `flapi-lib`,
+    so hosts linking it compile Crow the same way.
+  - New `cors.reject-disallowed-origins: true` refuses a request with a non-allowed `Origin` with
+    403, preflights included; an empty `allow-origins` then allows none.
+    `Embedder::Options::cors_allow_origins` sets the list and turns it on for a host. Off by
+    default: without a `cors:` block flAPI still answers `*`.
 - **Endpoints with the same OIDC issuer and client no longer share each other's settings (#293).**
   flAPI kept one token validator per `issuer-url` and `client-id`. Two endpoints with the same pair
   but different `allowed-audiences`, `role-claim-path`, `roles-claim`, `groups-claim`,
@@ -129,6 +148,13 @@ All notable changes to flAPI are documented here. Versions follow `vYY.MM.DD` (t
 
 ### Upgrade notes
 
+- **Request bodies over 16 MiB are refused with 413.** Raise `max-request-body-bytes` (or set `0`
+  for no limit) if a client posts more.
+- **Only `initialize` returns `Mcp-Session-Id`.** A legacy client that skipped `initialize` and
+  took the header from another response gets none; sessions never carried authorization.
+- A host that builds flAPI from source with its own copy of `ports/crow` must add
+  `request-body-limit.patch`: flAPI calls `max_request_body_size()`, so an unpatched Crow fails to
+  compile.
 - A JWK that declares `alg` now verifies only tokens with that `alg`; an RSA key published with
   `"alg": "RS256"` no longer accepts RS384/RS512 tokens.
 - Endpoint files with keys flAPI does not read now log a warning per key at load. Fix the typo, or

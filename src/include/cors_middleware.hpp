@@ -33,6 +33,13 @@ public:
     // allow-origins list takes effect for the next request.
     void initialize(std::shared_ptr<ConfigManager> config_manager);
 
+    // flapi::Embedder::Options::cors_allow_origins: `origins` replace the
+    // configured allow-origins and a request with any other Origin is refused
+    // (as with cors.reject-disallowed-origins). Empty: every Origin is refused.
+    void rejectOriginsExcept(std::vector<std::string> origins);
+
+    // With reject-disallowed-origins: answers 403 to a request whose Origin is
+    // not allowed, preflights included, before any later middleware or route.
     void before_handle(crow::request& req, crow::response& res, context& ctx);
     void after_handle(crow::request& req, crow::response& res, context& ctx);
 
@@ -44,6 +51,7 @@ private:
     std::vector<std::string> allow_headers_;
     std::vector<std::string> allow_methods_;
     bool auth_enabled_ = false;
+    bool reject_disallowed_ = false;
     CorsPolicy policy_;
 };
 

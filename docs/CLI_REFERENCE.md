@@ -888,6 +888,9 @@ If a data request has been in flight for `stall-timeout-s` seconds or longer (to
 `60`, `0` disables), `/health` returns `503` with `"status": "stalled"`, `"stalled_after_s"` and
 `requests.oldest_ms`. This check runs before the cache checks.
 
+`mcp.sessions` is the number of legacy MCP sessions held (opened by `initialize`, capped by
+`mcp.sessions.max-count`, removed when idle for `mcp.sessions.idle-timeout-s`).
+
 Requests to a cached data endpoint while its cache is starting return `503 Service
 Unavailable` with `Retry-After: 5` and a JSON body containing `"error": "cache_warming"`; after a failed
 first build the body says `"error": "cache_build_failed"`. flAPI does not serve partial or empty results

@@ -42,7 +42,17 @@ reference to the connection across the offload: `async-completion-keepalive.patc
 `crow::response::connection_keepalive` (not upstream). The pinned baseline would also resolve an
 older crow (1.2.0 had a JSON writer that cut exponents, `1e300` -> `1000.0`, and no TCP_NODELAY option).
 
-**Upgrading.** Bump `version` and `SHA512` in `portfile.cmake`, re-apply the patch (two lines in
-`http_connection.h`, one member in `http_response.h`), and run the full integration suite: the
-startup-failure tests (Crow 1.3 logs a bind failure instead of throwing), the keep-alive tests and
-test_handler_offload exercise exactly the Crow behaviour flAPI depends on.
+`request-body-limit.patch` adds `App::max_request_body_size(limit)` (not upstream): Crow otherwise
+appends every body chunk to `req.body` without a limit before any middleware or route runs, so an
+authorizer only ever sees a request whose body is already in memory. With a limit, a declared
+`Content-Length` over it is refused once the headers are parsed and a chunked body as soon as it grows
+past it, with 413 and `Connection: close`; nothing else runs for that request. flAPI sets it from
+`max-request-body-bytes` (or `Embedder::Options::max_request_body_bytes`). A host that builds flAPI
+from source with its own copy of this port must carry the patch too: flAPI calls the new setter, so an
+unpatched Crow fails to compile rather than silently accepting any body.
+
+**Upgrading.** Bump `version` and `SHA512` in `portfile.cmake`, re-apply both patches (keepalive: two lines in
+`http_connection.h`, one member in `http_response.h`; body limit: `app.h`, `parser.h`,
+`http_connection.h`), and run the full integration suite: the
+startup-failure tests (Crow 1.3 logs a bind failure instead of throwing), the keep-alive tests,
+test_handler_offload and test_pre_auth_hardening exercise exactly the Crow behaviour flAPI depends on.

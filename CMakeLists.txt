@@ -529,6 +529,14 @@ endif()
 target_compile_definitions(flapi-lib PRIVATE
     FLAPI_VERSION="${FLAPI_VERSION_STR}"
 )
+# Crow's App::run() registers /static/<path>, serving files under ./static
+# relative to the working directory, unless CROW_DISABLE_STATIC_DIR is defined.
+# flAPI serves no such directory, and a route nobody configured must not exist
+# before authentication. PUBLIC: the flapi binary, the tests and every host
+# that links flapi-lib (flapi::Embedder) compile crow.h the same way - App::run()
+# is an inline template, so a TU that saw a different definition would also
+# break the one-definition rule.
+target_compile_definitions(flapi-lib PUBLIC CROW_DISABLE_STATIC_DIR)
 
 # Add RPATH settings for macOS
 if(APPLE)

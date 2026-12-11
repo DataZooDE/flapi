@@ -1,0 +1,185 @@
+Refuse an oversized request body with 413 while it is read.
+
+Crow's parser appends every body chunk to req.body without a limit, and only
+then hands the request to the middlewares and the route. Anything that
+authenticates or authorizes therefore runs after the whole body is in memory:
+a large Content-Length, or an endless chunked body, costs the server memory
+before it can say no.
+
+This adds App::max_request_body_size(limit) (0, the default, keeps today's
+behaviour: no limit). The connection reads it like stream_threshold. The
+parser asks the connection before it accepts a body: a declared
+Content-Length over the limit is refused once the headers are parsed (before
+any 100 Continue), a chunked body as soon as it would grow past it. The
+connection then answers 413 Payload Too Large with Connection: close, runs no
+middleware and no route, half-closes the socket and reads and drops whatever
+the client still sends until it stops or one timeout passes, so a client
+that writes its whole body first still reads the 413 rather than a reset.
+
+Not yet submitted upstream (https://github.com/CrowCpp/crow).
+
+diff --git a/include/crow/app.h b/include/crow/app.h
+index 7aa6052..338c4f5 100644
+--- a/include/crow/app.h
++++ b/include/crow/app.h
+@@ -520,6 +520,23 @@ namespace crow
+             return res_stream_threshold_;
+         }
+ 
++        /// \brief Refuse a request whose body is larger than `limit` bytes (0, the default: no limit).
++        ///
++        /// Checked while the request is read, before it reaches a middleware or a route: a declared
++        /// Content-Length above the limit is refused once the headers are read, a chunked body as soon
++        /// as it grows past it. The client gets 413 Payload Too Large and the connection is closed.
++        self_t& max_request_body_size(size_t limit)
++        {
++            max_request_body_size_ = limit;
++            return *this;
++        }
++
++        /// \brief Get the request body limit in bytes (0: no limit)
++        size_t max_request_body_size() const
++        {
++            return max_request_body_size_;
++        }
++
+ 
+         self_t& register_blueprint(Blueprint& blueprint)
+         {
+@@ -920,6 +937,7 @@ namespace crow
+         detail::socket::tcp_socket_options tcp_socket_options_{};
+         detail::socket::tcp_socket_options websocket_tcp_socket_options_{};
+         size_t res_stream_threshold_ = 1048576;
++        size_t max_request_body_size_ = 0;
+         Router router_;
+         bool static_routes_added_{false};
+ 
+diff --git a/include/crow/http_connection.h b/include/crow/http_connection.h
+index b1b50f3..905be54 100644
+--- a/include/crow/http_connection.h
++++ b/include/crow/http_connection.h
+@@ -67,6 +67,7 @@ namespace crow
+           get_cached_date_str(get_cached_date_str_f),
+           task_timer_(task_timer),
+           res_stream_threshold_(handler->stream_threshold()),
++          max_request_body_size_(handler->max_request_body_size()),
+           queue_length_(queue_length)
+         {
+             queue_length_++;
+@@ -121,6 +122,18 @@ namespace crow
+             }
+         }
+ 
++        /// Whether a request body of `size` bytes is within the limit. Called by the parser; a body
++        /// over it marks the request refused, and do_read answers 413 once the parser has returned.
++        bool accept_body_size(uint64_t size)
++        {
++            if (max_request_body_size_ == 0 || size <= max_request_body_size_)
++            {
++                return true;
++            }
++            body_too_large_ = true;
++            return false;
++        }
++
+         void handle_header()
+         {
+             // HTTP 1.1 Expect: 100-continue
+@@ -415,6 +428,13 @@ namespace crow
+                       }
+                   }
+ 
++                  // Refused for its size, and no earlier response on this connection still pending.
++                  if (self->body_too_large_ && !self->need_to_call_after_handlers_ && self->adaptor_.is_open())
++                  {
++                      self->refuse_body_too_large();
++                      return;
++                  }
++
+                   if (error_while_reading)
+                   {
+                       self->cancel_deadline_timer();
+@@ -442,6 +462,45 @@ namespace crow
+               });
+         }
+ 
++        /// 413 for a request whose body is over max_request_body_size, then close. Nothing ran for
++        /// it: no middleware, no route. The rest of what the client sends is read and dropped until
++        /// it stops or one timeout passes, so it sees the 413 rather than a connection reset.
++        void refuse_body_too_large()
++        {
++            CROW_LOG_WARNING << "Request refused with 413: " << method_name(req_.method) << ' ' << req_.url
++                             << " has a body over the limit of " << max_request_body_size_ << " bytes";
++            cancel_deadline_timer();
++            res = response(413);
++            res.body = "Payload Too Large";
++            res.set_header("Content-Type", "text/plain");
++            close_connection_ = true;
++            add_keep_alive_ = false;
++            need_to_call_after_handlers_ = false;
++            need_to_start_read_after_complete_ = false;   // drain_after_refusal() does the reading
++            res.set_header("Connection", "close");
++            complete_request();
++            buffers_.clear();
++            adaptor_.shutdown_write();
++            start_deadline();
++            drain_after_refusal();
++        }
++
++        void drain_after_refusal()
++        {
++            auto self = this->shared_from_this();
++            adaptor_.socket().async_read_some(
++              asio::buffer(buffer_),
++              [self](const error_code& ec, std::size_t /*bytes_transferred*/) {
++                  if (ec || !self->adaptor_.is_open())
++                  {
++                      self->cancel_deadline_timer();
++                      self->adaptor_.close();
++                      return;
++                  }
++                  self->drain_after_refusal();
++              });
++        }
++
+         void do_write()
+         {
+             auto self = this->shared_from_this();
+@@ -555,6 +614,8 @@ namespace crow
+         detail::task_timer& task_timer_;
+ 
+         size_t res_stream_threshold_;
++        size_t max_request_body_size_;
++        bool body_too_large_{};
+ 
+         std::atomic<unsigned int>& queue_length_;
+     };
+diff --git a/include/crow/parser.h b/include/crow/parser.h
+index 1417d6c..317ad51 100644
+--- a/include/crow/parser.h
++++ b/include/crow/parser.h
+@@ -82,12 +82,24 @@ namespace crow
+ 
+             self->set_connection_parameters();
+ 
++            // A declared body over the limit is refused before anything answers the headers
++            // (no 100 Continue); the connection sends the 413 once the parser has returned.
++            if ((self->flags & F_CONTENTLENGTH) && !self->handler_->accept_body_size(self->content_length))
++            {
++                return -1;
++            }
++
+             self->process_header();
+             return 0;
+         }
+         static int on_body(http_parser* self_, const char* at, size_t length)
+         {
+             HTTPParser* self = static_cast<HTTPParser*>(self_);
++            // Chunked bodies declare no length: stop as soon as the body would grow past the limit.
++            if (!self->handler_->accept_body_size(static_cast<uint64_t>(self->req.body.size()) + length))
++            {
++                return -1;
++            }
+             self->req.body.insert(self->req.body.end(), at, at + length);
+             return 0;
+         }

@@ -11,12 +11,14 @@ void FlapiCorsMiddleware::initialize(std::shared_ptr<ConfigManager> config_manag
         allow_headers_.clear();
         allow_methods_.clear();
         auth_enabled_ = false;
+        reject_disallowed_ = false;
         return;
     }
     const auto& cors = config_manager->getCorsConfig();
     allow_origins_ = cors.allow_origins;
     allow_headers_ = cors.allow_headers;
     allow_methods_ = cors.allow_methods;
+    reject_disallowed_ = cors.reject_disallowed_origins;
 
     bool any_auth = config_manager->isAuthEnabled() || config_manager->getMCPConfig().auth.enabled;
     for (const auto& endpoint : *config_manager->getEndpoints()) {
@@ -30,8 +32,21 @@ bool FlapiCorsMiddleware::isPreflight(const crow::request& req) {
            req.headers.find("Access-Control-Request-Method") != req.headers.end();
 }
 
-void FlapiCorsMiddleware::before_handle(crow::request& /*req*/, crow::response& /*res*/, context& /*ctx*/) {
-    // No-op. The policy applies on the response.
+void FlapiCorsMiddleware::rejectOriginsExcept(std::vector<std::string> origins) {
+    allow_origins_ = std::move(origins);
+    reject_disallowed_ = true;
+}
+
+void FlapiCorsMiddleware::before_handle(crow::request& req, crow::response& res, context& /*ctx*/) {
+    // Without reject-disallowed-origins the policy applies on the response only:
+    // the browser withholds it, but the request has run.
+    if (!reject_disallowed_ || policy_.isOriginAdmitted(req.get_header_value("Origin"), allow_origins_)) {
+        return;
+    }
+    res.code = 403;
+    res.set_header("Content-Type", "text/plain");
+    res.body = "Origin not allowed";
+    res.end();
 }
 
 void FlapiCorsMiddleware::after_handle(crow::request& req, crow::response& res, context& /*ctx*/) {
@@ -41,7 +56,11 @@ void FlapiCorsMiddleware::after_handle(crow::request& req, crow::response& res, 
         request_origin = it->second;
     }
 
-    const auto resolved = policy_.resolveAllowedOrigin(request_origin, allow_origins_);
+    // Rejecting with an empty list allows no origin; the historic "*" for an
+    // empty list must not come back on the response.
+    const auto resolved = reject_disallowed_ && allow_origins_.empty()
+                              ? std::nullopt
+                              : policy_.resolveAllowedOrigin(request_origin, allow_origins_);
     if (!resolved.has_value()) {
         // No CORS header - the browser blocks cross-origin access. Crow's own CORS
         // handler may already have set its wildcard defaults on this response, which

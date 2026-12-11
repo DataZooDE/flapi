@@ -25,6 +25,9 @@
 //   --no-task-persistence    Options::persist_mcp_tasks = false
 //   --no-cloud-credentials   Options::load_cloud_credentials = false
 //   --no-service-routes      Options::service_routes = false
+//   --max-request-body <n>   Options::max_request_body_bytes = n
+//   --cors-allow-origin <o>  Options::cors_allow_origins gains o (repeatable)
+//   --cors-deny-all          Options::cors_allow_origins = {} (refuse every Origin)
 // Each authorizer prints "embed_host: asked about <method> <name>
 // principal=<subject[roles]|-> endpoint=<name@file|-> arguments=<json|->".
 // At exit it prints the host's tables and secrets.
@@ -69,7 +72,8 @@ int usage() {
     std::cerr << "usage: embed_host --config <flapi.yaml> --port <port> [--try-config <yaml>] "
                  "[--try-throwing-routes] [--extension-key <key>]... [--harden-host-database] [--lifecycle-checks] "
                  "[--destroy-while-serving] [--refuse-mcp-calls|--allow-mcp-calls|--throwing-mcp-authorizer] [--mcp-only] "
-                 "[--no-task-persistence] [--no-cloud-credentials] [--no-service-routes]\n";
+                 "[--no-task-persistence] [--no-cloud-credentials] [--no-service-routes] [--max-request-body <n>] "
+                 "[--cors-allow-origin <origin>]... [--cors-deny-all]\n";
     return 2;
 }
 
@@ -154,6 +158,15 @@ int main(int argc, char* argv[]) {
             options.load_cloud_credentials = false;
         } else if (flag == "--no-service-routes") {
             options.service_routes = false;
+        } else if (flag == "--max-request-body" && has_value) {
+            options.max_request_body_bytes = static_cast<std::size_t>(std::stoull(argv[++i]));
+        } else if (flag == "--cors-allow-origin" && has_value) {
+            if (!options.cors_allow_origins) {
+                options.cors_allow_origins.emplace();
+            }
+            options.cors_allow_origins->push_back(argv[++i]);
+        } else if (flag == "--cors-deny-all") {
+            options.cors_allow_origins.emplace();
         } else {
             return usage();
         }

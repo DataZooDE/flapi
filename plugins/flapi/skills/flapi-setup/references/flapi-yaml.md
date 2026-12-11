@@ -18,6 +18,7 @@ under `template:`).
 | `log-format` | `text` | `json` = one JSON object per line, carrying `request_id` (and `trace_id` with tracing) |
 | `log-http-requests` | `false` | `true`: one `info` line per HTTP request DuckDB makes (S3/GCS/Azure/HTTP), with the causing `request_id` or `-`. `FLAPI_LOG_HTTP_REQUESTS` wins |
 | `stall-timeout-s` | `60` | `GET /health` answers 503 `stalled` when a request is older than this; `0` disables |
+| `max-request-body-bytes` | `16777216` (16 MiB) | a larger request body gets 413 while it is read, before auth or any route; `0` = no limit |
 | `server-name` | `localhost` | has **no effect**; a load warning says so |
 | `version` | – | accepted as metadata, not read |
 
@@ -112,6 +113,8 @@ Cache design is covered in `flapi-cache-design` and refresh tuning in `flapi-cac
 | `mcp.strict-descriptions` | `false` | refuse to start on suspicious tool descriptions |
 | `mcp.page-size` | `0` (no pagination) | page size for MCP list results (`tools/list` etc.) |
 | `mcp.tasks.*` | workers 2, queue-depth 32 | async MCP tasks |
+| `mcp.sessions.max-count` | `1000` | most legacy sessions held; one more drops the least recently active. Only `initialize` opens a session |
+| `mcp.sessions.idle-timeout-s` | `1800` | idle sessions are removed by a timer |
 | `mcp.auth.*` | disabled | see `flapi-auth` / `flapi-mcp` |
 | `mcp.port`, `mcp.host` | – | **ignored with a warning**; MCP shares the HTTP port |
 
@@ -123,6 +126,7 @@ Cache design is covered in `flapi-cache-design` and refresh tuning in `flapi-cac
 | `rate_limit.enabled`, `.max`, `.interval` | – | **underscore**; all three are mandatory when the block exists; `key: ip / user / user-or-ip` |
 | `cors.allow-origins` | none: `Access-Control-Allow-Origin: *` | a list; once set, only listed origins get CORS headers; `"*"` allows all (`CORS_WILDCARD_WITH_AUTH` warning when any auth is on) |
 | `cors.allow-headers`, `cors.allow-methods` | – | lists |
+| `cors.reject-disallowed-origins` | `false` | `true`: a request with a non-listed `Origin` gets 403 before anything runs (preflights too); an empty `allow-origins` then allows no origin. No `Origin` header = unaffected |
 | `enforce-https.enabled` | `false` | serve TLS directly; needs `ssl-cert-file` and `ssl-key-file`; must be a map |
 | `duckdb-hardening.external-access` | `auto` | `auto` / `full` / `restricted`; `auto` = `restricted` when `--config` is remote. Restricted: templates reach only the config dir or URL prefix, `template.path`, the DuckLake `data-path`, `embed://` in a bundle and the lists below; DuckDB settings are locked; templates may not use `PRAGMA`, `ATTACH`, `INSTALL`/`LOAD`, `CREATE SECRET` or `SET GLOBAL`. **Top level**, not under `duckdb:` |
 | `duckdb-hardening.allowed-directories`, `.allowed-paths` | `[]` | extra prefixes / files under `restricted` (relative = working directory); they are writable too |

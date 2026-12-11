@@ -642,9 +642,13 @@ void MCPRouteHandlers::registerRoutes(flapi::FlapiApp& app, int port, bool servi
                 if (mcp_request->modern_era) {
                     session_id = std::nullopt;
                 } else if (session_manager_) {
+                    // Only initialize opens a session: any other request without the
+                    // header (a refused tools/call, say) must not leave state behind.
                     if (!session_id) {
-                        session_id = session_manager_->createSession("", auth_context);
-                        CROW_LOG_INFO << "Created new session: " << session_id.value();
+                        if (mcp_request->method == "initialize") {
+                            session_id = session_manager_->createSession("", auth_context);
+                            CROW_LOG_INFO << "Created new session: " << session_id.value();
+                        }
                     } else {
                         CROW_LOG_DEBUG << "Session ID extracted from request: " << session_id.value();
                         session_manager_->updateSessionActivity(session_id.value());
@@ -876,7 +880,8 @@ std::optional<MCPRequest> MCPRouteHandlers::parseMCPRequest(const crow::request&
     // Parse JSON request
     auto json_request = crow::json::load(req.body);
     if (!json_request) {
-        CROW_LOG_ERROR << "Invalid JSON in MCP request: " << req.body;
+        // Never the body: it may carry secrets, and its newlines would forge log lines.
+        CROW_LOG_WARNING << "MCP request body is not valid JSON (" << req.body.size() << " bytes); body not logged";
         return std::nullopt;
     }
     if (json_request.t() != crow::json::type::Object) {
