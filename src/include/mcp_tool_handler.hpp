@@ -2,6 +2,7 @@
 
 #include <crow.h>
 #include <memory>
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <map>
@@ -113,6 +114,10 @@ public:
     // (flapi::Embedder::Options::host_authorizes_mcp_calls). Set once, before
     // the server serves.
     void setRoleChecks(bool enabled) { role_checks_ = enabled; }
+    // The host's answer for a failed tool call (Embedder::Options::public_tool_error).
+    void setPublicToolError(std::function<std::string(const std::string&, const std::string&)> publisher) {
+        public_tool_error_ = std::move(publisher);
+    }
 
     // Tool validation. The overload with `error_out` joins the per-field
     // validator messages (field: reason; ...) so the caller can surface them to
@@ -184,6 +189,7 @@ QueryResult executeQueryWithEndpoint(const EndpointConfig& endpoint_config,
     std::shared_ptr<AuditLogger> audit_logger;
     MCPAuthorizationPolicy authorization_policy;
     bool role_checks_ = true;
+    std::function<std::string(const std::string&, const std::string&)> public_tool_error_;
     MCPToolRateLimiter rate_limiter;
 };
 

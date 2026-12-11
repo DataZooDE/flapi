@@ -397,3 +397,57 @@ TEST_CASE("an Embedder stopped right after it came up does not take its host dow
     }
     SUCCEED("twenty Embedders came up and stopped at once");
 }
+
+TEST_CASE("public_tool_error lets the host explain a failed tool call", "[embedder][mcp_tool_error]") {
+    // A host whose tools fail for reasons the caller can act on (erpl-gateway:
+    // "GW-S120 sap_unavailable: SAP is unavailable ...") needs that line to
+    // reach the caller; flAPI otherwise answers a generic line with the request id.
+    Fixture fx;
+    fx.config.writeSqlTemplate("fails.sql", "SELECT error('HOST-503 backend down: try later - see /healthz')");
+    fx.config.writeEndpoint("failing_tool.yaml",
+                            "mcp-tool:\n  name: failing_tool\n  description: Always fails\n  allowed-roles: [admin]\n"
+                            "template-source: fails.sql\nconnection:\n  - host\n");
+    fx.config.writeEndpoint("async_failing.yaml",
+                            "mcp-tool:\n  name: async_failing\n  description: Always fails, as a task\n"
+                            "  allowed-roles: [admin]\n  async: true\n"
+                            "template-source: fails.sql\nconnection:\n  - host\n");
+    auto text_of = [](const Reply& r) { return r.body; };
+
+    SECTION("without the callback the caller gets the generic line") {
+        Served served(fx.config.configPath(), {});
+        const auto r = served.callTool("failing_tool", kAlice);
+        CHECK(r.toolFailed());
+        CHECK_THAT(text_of(r), ContainsSubstring("Tool execution failed on the server"));
+        CHECK_THAT(text_of(r), !ContainsSubstring("HOST-503"));
+    }
+
+    SECTION("the host's answer replaces the generic line; an empty answer keeps it") {
+        std::mutex mutex;
+        std::vector<std::string> asked;
+        Embedder::Options options;
+        options.public_tool_error = [&](const std::string& tool, const std::string& error) -> std::string {
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                asked.push_back(tool);
+            }
+            const auto at = error.find("HOST-503");
+            if (at == std::string::npos) {
+                return "";
+            }
+            if (tool == "async_failing") {
+                throw std::runtime_error("a throwing host counts as no answer");
+            }
+            return error.substr(at, error.find('\n', at) - at);
+        };
+        Served served(fx.config.configPath(), options);
+        const auto r = served.callTool("failing_tool", kAlice);
+        CHECK(r.toolFailed());
+        CHECK_THAT(text_of(r), ContainsSubstring("HOST-503 backend down: try later - see /healthz"));
+        CHECK_THAT(text_of(r), !ContainsSubstring("Tool execution failed on the server"));
+
+        const auto t = served.callToolAsTask("async_failing", kAlice);
+        CHECK_THAT(text_of(t), !ContainsSubstring("HOST-503"));
+        std::lock_guard<std::mutex> lock(mutex);
+        CHECK(asked.size() >= 2);
+    }
+}

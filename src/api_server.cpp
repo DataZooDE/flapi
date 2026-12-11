@@ -115,6 +115,7 @@ APIServer::APIServer(std::shared_ptr<ConfigManager> cm,
     }
     if (mcpRouteHandlers) {
         mcpRouteHandlers->setCallAuthorizer(std::move(host.authorize_mcp_call), host.host_authorizes_mcp_calls);
+        mcpRouteHandlers->setPublicToolError(std::move(host.public_tool_error));
     } else if (host.authorize_mcp_call) {
         // The host asked to decide every MCP call; without the handlers there are none to decide.
         throw std::runtime_error("the MCP route handlers did not initialize, so the host's MCP call authorizer cannot be installed");

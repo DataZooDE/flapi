@@ -445,6 +445,17 @@ MCPToolExecutionResult MCPToolHandler::executeToolImpl(const MCPToolCallRequest&
             return createErrorResult("The database is busy; retry shortly.",
                                      MCPToolExecutionResult::FailureKind::ExecutionError);
         }
+        if (public_tool_error_) {
+            std::string shown;
+            try {
+                shown = public_tool_error_(request.tool_name, public_detail);
+            } catch (...) {
+                shown.clear();
+            }
+            if (!shown.empty()) {
+                return createErrorResult(shown, MCPToolExecutionResult::FailureKind::ExecutionError);
+            }
+        }
         std::string generic = "Tool execution failed on the server. The details are in the server log";
         if (const auto* rc = RequestContextScope::current()) {
             generic += " under request_id " + std::string(rc->requestIdView());

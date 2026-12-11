@@ -82,6 +82,8 @@ public:
      * flAPI's per-endpoint allowed-roles checks, the authorizer decides alone.
      */
     void setCallAuthorizer(McpCallAuthorizer authorizer, bool only_authorization = false);
+    // Embedder::Options::public_tool_error, handed to the tool handler.
+    void setPublicToolError(std::function<std::string(const std::string&, const std::string&)> publisher);
 
 private:
     // HTTP route handlers

@@ -46,6 +46,8 @@ struct APIServerHostOptions {
     /// Set: replaces `cors.allow-origins` and turns on
     /// `cors.reject-disallowed-origins`; empty allows no origin.
     std::optional<std::vector<std::string>> cors_allow_origins;
+    /// Asked about a failed MCP tool call (Embedder::Options::public_tool_error).
+    std::function<std::string(const std::string&, const std::string&)> public_tool_error;
 };
 
 class ConfigService;   // forward declaration
