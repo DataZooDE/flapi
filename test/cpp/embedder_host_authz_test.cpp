@@ -16,6 +16,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <map>
@@ -450,4 +451,211 @@ TEST_CASE("public_tool_error lets the host explain a failed tool call", "[embedd
         std::lock_guard<std::mutex> lock(mutex);
         CHECK(asked.size() >= 2);
     }
+}
+
+// flapi::Embedder::Options::mcp_list_filter: the host decides, per caller,
+// which tools, resources and prompts a listing shows.
+namespace {
+
+// The names a list reply carries under `key` ("tools", "resources",
+// "resourceTemplates", "prompts"), read from `field` ("name" or "uri").
+std::vector<std::string> listed(const Reply& reply, const char* key, const char* field = "name") {
+    std::vector<std::string> names;
+    if (!reply.json || !reply.json.has("result") || !reply.json["result"].has(key)) {
+        return names;
+    }
+    for (const auto& item : reply.json["result"][key]) {
+        names.push_back(item[field].s());
+    }
+    return names;
+}
+
+bool contains(const std::vector<std::string>& names, const std::string& name) {
+    return std::find(names.begin(), names.end(), name) != names.end();
+}
+
+// Hides admin_* items from everyone but alice and records what it was asked.
+struct AdminOnlyFilter {
+    std::mutex mutex;
+    std::vector<std::string> asked;   // "<kind> <method> <name> <subject> <has endpoint>"
+
+    McpListFilter make() {
+        return [this](const McpListItem& item) {
+            const char* kind = item.kind == McpListItem::Kind::Tool       ? "tool"
+                               : item.kind == McpListItem::Kind::Resource ? "resource"
+                                                                          : "prompt";
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                asked.push_back(std::string(kind) + " " + item.method + " " + item.name + " " + item.principal.subject +
+                                " " + (item.endpoint ? "endpoint" : "none"));
+            }
+            const bool admin_item = item.name.find("admin") != std::string::npos;
+            return !admin_item || item.principal.subject == "alice";
+        };
+    }
+    bool wasAsked(const std::string& line) {
+        std::lock_guard<std::mutex> lock(mutex);
+        return std::find(asked.begin(), asked.end(), line) != asked.end();
+    }
+};
+
+// A fixture with a uri-templated resource on top, for resources/templates/list.
+void addTemplatedResource(Fixture& fx) {
+    fx.config.writeEndpoint("admin_templated.yaml",
+                            "template-source: report.sql\nconnection: [host]\n"
+                            "mcp-resource:\n  name: admin_by_id\n  description: Admin only, by id\n"
+                            "  mime-type: application/json\n  uri-template: \"flapi://admin_by_id/{id}\"\n"
+                            "  allowed-roles: [admin]\n");
+    fx.config.writeEndpoint("open_resource.yaml",
+                            "template-source: report.sql\nconnection: [host]\n"
+                            "mcp-resource:\n  name: open_report\n  description: For everyone\n"
+                            "  mime-type: application/json\n  allowed-roles: [admin, analyst]\n");
+}
+
+}  // namespace
+
+TEST_CASE("mcp_list_filter hides a tool from one caller and shows it to another", "[embedder][mcp_list_filter]") {
+    Fixture fx;
+    AdminOnlyFilter filter;
+    Embedder::Options options;
+    options.mcp_list_filter = filter.make();
+    Served served(fx.config.configPath(), options);
+
+    const auto for_alice = listed(served.rpc("tools/list", "{}", kAlice), "tools");
+    const auto for_bob = listed(served.rpc("tools/list", "{}", kBob), "tools");
+    INFO("alice: " << for_alice.size() << " tools, bob: " << for_bob.size() << " tools");
+    CHECK(contains(for_alice, "admin_tool"));
+    CHECK(contains(for_alice, "unroled_tool"));
+    CHECK_FALSE(contains(for_bob, "admin_tool"));
+    CHECK_FALSE(contains(for_bob, "async_admin"));
+    CHECK(contains(for_bob, "unroled_tool"));
+    // The filter saw the caller flAPI authenticated, the kind and the endpoint.
+    CHECK(filter.wasAsked("tool tools/list admin_tool bob endpoint"));
+    CHECK(filter.wasAsked("tool tools/list admin_tool alice endpoint"));
+
+    SECTION("the modern transport is filtered too") {
+        const auto modern = listed(served.modern("tools/list", "", "", kBob), "tools");
+        CHECK_FALSE(modern.empty());
+        CHECK_FALSE(contains(modern, "admin_tool"));
+    }
+    SECTION("the filter only shapes listings: a call on a hidden tool still meets the call checks") {
+        // bob lacks the admin role: flAPI's own check refuses, not the filter.
+        const auto refused = served.callTool("admin_tool", kBob);
+        CHECK(refused.status == 403);
+        CHECK_THAT(refused.errorMessage(), ContainsSubstring("requires one of [admin]"));
+        // The filter is not asked about calls.
+        std::lock_guard<std::mutex> lock(filter.mutex);
+        for (const auto& line : filter.asked) {
+            CHECK_THAT(line, !ContainsSubstring("tools/call"));
+        }
+    }
+}
+
+TEST_CASE("mcp_list_filter filters resources, resource templates and prompts", "[embedder][mcp_list_filter]") {
+    Fixture fx;
+    addTemplatedResource(fx);
+    AdminOnlyFilter filter;
+    Embedder::Options options;
+    options.mcp_list_filter = filter.make();
+    Served served(fx.config.configPath(), options);
+
+    const auto alice_resources = listed(served.rpc("resources/list", "{}", kAlice), "resources", "uri");
+    const auto bob_resources = listed(served.rpc("resources/list", "{}", kBob), "resources", "uri");
+    CHECK(contains(alice_resources, "flapi://admin_report"));
+    CHECK(contains(alice_resources, "flapi://open_report"));
+    CHECK_FALSE(contains(bob_resources, "flapi://admin_report"));
+    CHECK(contains(bob_resources, "flapi://open_report"));
+    // A resource is named by the URI a resources/read would send.
+    CHECK(filter.wasAsked("resource resources/list flapi://admin_report bob endpoint"));
+
+    const auto alice_templates = listed(served.rpc("resources/templates/list", "{}", kAlice), "resourceTemplates");
+    const auto bob_templates = listed(served.rpc("resources/templates/list", "{}", kBob), "resourceTemplates");
+    CHECK(contains(alice_templates, "admin_by_id"));
+    CHECK_FALSE(contains(bob_templates, "admin_by_id"));
+    CHECK(filter.wasAsked("resource resources/templates/list flapi://admin_by_id/{id} bob endpoint"));
+
+    const auto alice_prompts = listed(served.rpc("prompts/list", "{}", kAlice), "prompts");
+    const auto bob_prompts = listed(served.rpc("prompts/list", "{}", kBob), "prompts");
+    CHECK(contains(alice_prompts, "admin_prompt"));
+    CHECK_FALSE(contains(bob_prompts, "admin_prompt"));
+    CHECK(filter.wasAsked("prompt prompts/list admin_prompt bob endpoint"));
+}
+
+TEST_CASE("a throwing mcp_list_filter hides the item", "[embedder][mcp_list_filter]") {
+    Fixture fx;
+    Embedder::Options options;
+    options.mcp_list_filter = [](const McpListItem& item) -> bool {
+        if (item.name == "admin_tool" || item.name == "admin_prompt" || item.name == "flapi://admin_report") {
+            throw std::runtime_error("the host's policy store is down");
+        }
+        return true;
+    };
+    Served served(fx.config.configPath(), options);
+
+    const auto tools = served.rpc("tools/list", "{}", kAlice);
+    INFO(tools.body);
+    CHECK_FALSE(tools.hasError());
+    CHECK_FALSE(contains(listed(tools, "tools"), "admin_tool"));
+    CHECK(contains(listed(tools, "tools"), "unroled_tool"));
+    CHECK_THAT(tools.body, !ContainsSubstring("policy store"));
+    CHECK_FALSE(contains(listed(served.rpc("resources/list", "{}", kAlice), "resources", "uri"), "flapi://admin_report"));
+    CHECK_FALSE(contains(listed(served.rpc("prompts/list", "{}", kAlice), "prompts"), "admin_prompt"));
+}
+
+TEST_CASE("without mcp_list_filter every caller sees every item", "[embedder][mcp_list_filter]") {
+    Fixture fx;
+    Served served(fx.config.configPath(), {});
+    for (const auto& who : {kAlice, kBob, kCarol}) {
+        const auto tools = listed(served.rpc("tools/list", "{}", who), "tools");
+        CHECK(contains(tools, "admin_tool"));
+        CHECK(contains(tools, "unroled_tool"));
+        CHECK(contains(tools, "async_admin"));
+        CHECK(contains(listed(served.rpc("resources/list", "{}", who), "resources", "uri"), "flapi://admin_report"));
+        CHECK(contains(listed(served.rpc("prompts/list", "{}", who), "prompts"), "admin_prompt"));
+    }
+}
+
+TEST_CASE("paginated listings page over the filtered items", "[embedder][mcp_list_filter]") {
+    // page-size 1: every page holds one item. Pages are cut from what the
+    // filter lets through, so bob's pages never hold a hidden tool and the
+    // page count does not leak how many there are.
+    std::string config = kConfig;
+    config.replace(config.find("  enabled: true\n"), std::string("  enabled: true\n").size(),
+                   "  enabled: true\n  page-size: 1\n");
+    TempTestConfig paged{config, "flapi_embed_list_filter_paged"};
+    paged.writeSqlTemplate("whoami.sql", "SELECT 1 AS one");
+    for (const char* name : {"admin_a", "open_b", "admin_c", "open_d", "admin_e"}) {
+        paged.writeEndpoint(std::string(name) + ".yaml",
+                            std::string("mcp-tool:\n  name: ") + name + "\n  description: t\n  allowed-roles: [admin]\n"
+                                "template-source: whoami.sql\nconnection:\n  - host\n");
+    }
+    AdminOnlyFilter filter;
+    Embedder::Options options;
+    options.mcp_list_filter = filter.make();
+    Served served(paged.configPath(), options);
+
+    auto walk = [&](const std::map<std::string, std::string>& who) {
+        std::vector<std::string> all;
+        std::string cursor;
+        for (int page = 0; page < 20; ++page) {
+            const auto reply = served.rpc("tools/list", cursor.empty() ? "{}" : R"({"cursor":")" + cursor + R"("})", who);
+            INFO(reply.body);
+            REQUIRE_FALSE(reply.hasError());
+            const auto names = listed(reply, "tools");
+            CHECK(names.size() == 1);
+            all.insert(all.end(), names.begin(), names.end());
+            if (!reply.json["result"].has("nextCursor")) {
+                return all;
+            }
+            cursor = reply.json["result"]["nextCursor"].s();
+        }
+        FAIL("the pages did not end");
+        return all;
+    };
+    auto bob = walk(kBob);
+    std::sort(bob.begin(), bob.end());
+    CHECK(bob == std::vector<std::string>{"open_b", "open_d"});
+    auto alice = walk(kAlice);
+    std::sort(alice.begin(), alice.end());
+    CHECK(alice == std::vector<std::string>{"admin_a", "admin_c", "admin_e", "open_b", "open_d"});
 }

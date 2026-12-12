@@ -78,4 +78,35 @@ struct McpCallRefusal {
 /// the reloaded set serves the next request.
 using McpCallAuthorizer = std::function<std::optional<McpCallRefusal>(const McpCall&)>;
 
+/// One item of an MCP listing flAPI puts to the host program that embeds it
+/// (flapi::Embedder::Options::mcp_list_filter): a tool in tools/list, a
+/// resource in resources/list or resources/templates/list, a prompt in
+/// prompts/list.
+struct McpListItem {
+    enum class Kind { Tool, Resource, Prompt };
+    Kind kind;
+    /// The listing's JSON-RPC method (tools/list, resources/list,
+    /// resources/templates/list, prompts/list).
+    std::string method;
+    /// What a call on the item would name (McpCall::name): the tool's or
+    /// prompt's name; a resource's URI (flapi://<name>), or for a
+    /// uri-templated resource its uri-template.
+    std::string name;
+    /// The HTTP request carrying the listing (headers, remote address).
+    const crow::request& http_request;
+    /// The caller, as flAPI's MCP authentication found it (as for McpCall).
+    const McpPrincipal& principal;
+    /// The configured endpoint behind the item; null for flAPI's own tools
+    /// (the flapi_* config-service tools). Valid for the duration of the call
+    /// only.
+    const EndpointConfig* endpoint = nullptr;
+};
+
+/// true lists the item, false leaves it out of the listing. Runs on flAPI's
+/// request threads, concurrently, once per item and listing: it must be
+/// thread-safe and should be cheap. An exception leaves the item out (fail
+/// closed); its text is logged, not sent. It only shapes listings: a call on
+/// an item left out still goes to authorize_mcp_call and flAPI's own checks.
+using McpListFilter = std::function<bool(const McpListItem&)>;
+
 }  // namespace flapi

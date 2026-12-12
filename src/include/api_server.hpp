@@ -35,6 +35,8 @@ struct APIServerHostOptions {
     /// true: authorize_mcp_call is the only authorization of MCP calls; flAPI's
     /// per-endpoint allowed-roles checks are skipped. Requires authorize_mcp_call.
     bool host_authorizes_mcp_calls = false;
+    /// Which items an MCP listing shows to a caller (Embedder::Options::mcp_list_filter).
+    McpListFilter mcp_list_filter;
     /// false: leave out flAPI's own service routes (/, /health, /health/live,
     /// /config, /doc, /doc.yaml, /doc/assets/..., /mcp/health, the config
     /// service's /api/v1/_config/...).
