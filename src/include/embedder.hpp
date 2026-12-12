@@ -121,6 +121,16 @@ public:
         /// `flapi` server does. Off: flAPI neither reads those variables nor
         /// creates secrets; the host owns the instance's secrets.
         bool load_cloud_credentials = true;
+        /// Asked when an MCP tool call fails with anything but a bad argument
+        /// (tools/call, synchronous or as a task), with the tool's name and the
+        /// failure as flAPI logs it (its secrets scrubbed). A non-empty answer
+        /// is what the caller sees instead of flAPI's generic line ("Tool
+        /// execution failed on the server ... request_id ..."); the host
+        /// answers only for failures it means to explain - its own coded
+        /// errors, say - and must not hand back the detail as it came (it
+        /// may quote the statement). Empty answer, or no callback: the
+        /// generic line, as before. A callback that throws counts as empty.
+        std::function<std::string(const std::string& tool, const std::string& error)> public_tool_error;
         /// Serve flAPI's own service routes: /, /health, /health/live, /config,
         /// /doc, /doc.yaml, /doc/assets/..., /mcp/health and the config service.
         /// Off: only MCP, configured endpoints and the host's routes answer;

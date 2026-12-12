@@ -85,6 +85,13 @@ void MCPRouteHandlers::setCallAuthorizer(McpCallAuthorizer authorizer, bool only
     }
 }
 
+void MCPRouteHandlers::setPublicToolError(
+    std::function<std::string(const std::string&, const std::string&)> publisher) {
+    if (tool_handler_) {
+        tool_handler_->setPublicToolError(std::move(publisher));
+    }
+}
+
 std::optional<std::string> MCPRouteHandlers::authorizeMCPEntity(
     const crow::request& http_req,
     const std::optional<std::vector<std::string>>& allowed_roles,
