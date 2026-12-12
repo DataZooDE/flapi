@@ -84,6 +84,13 @@ public:
     void setCallAuthorizer(McpCallAuthorizer authorizer, bool only_authorization = false);
     // Embedder::Options::public_tool_error, handed to the tool handler.
     void setPublicToolError(std::function<std::string(const std::string&, const std::string&)> publisher);
+    /**
+     * The embedding host's per-caller listing filter
+     * (flapi::Embedder::Options::mcp_list_filter), asked about every item of
+     * tools/list, resources/list, resources/templates/list and prompts/list.
+     * Set once, before the server starts serving.
+     */
+    void setListFilter(McpListFilter filter);
 
 private:
     // HTTP route handlers
@@ -98,6 +105,10 @@ private:
     /// A JSON-RPC error object; `message` is escaped.
     static std::string jsonRpcError(int code, const std::string& message);
     std::optional<MCPResponse> askHostAboutCall(const MCPRequest& request, const crow::request& http_req) const;
+    // The caller as flAPI's MCP authentication finds it (McpCall::principal).
+    McpPrincipal principalOf(const crow::request& http_req) const;
+    // The host's listing filter's answer for one item; an exception is false.
+    bool hostListsItem(const McpListItem& item) const;
 
     // JSON-RPC message handling
     MCPResponse handleMessage(const MCPRequest& request, const crow::request& http_req) const;
@@ -277,6 +288,8 @@ private:
     McpCallAuthorizer call_authorizer_;
     // The host's authorizer replaces flAPI's per-endpoint role checks.
     bool host_authorizes_calls_ = false;
+    // Which items a listing shows to a caller (Embedder::Options::mcp_list_filter).
+    McpListFilter list_filter_;
     std::unique_ptr<MCPTaskManager> task_manager_;
     int port_ = 8080;
 

@@ -58,6 +58,13 @@ All notable changes to flAPI are documented here. Versions follow `vYY.MM.DD` (t
   to put roles into endpoint files, and a caller it admits is no longer refused with flAPI's text.
   `mcp.auth` authentication is unchanged; REST endpoints keep flAPI's checks. Setting it without
   `authorize_mcp_call` makes the construction throw `std::invalid_argument`. Off by default.
+- **`Embedder::Options::mcp_list_filter`** lets the host decide, per caller, which items an MCP
+  listing shows: it is asked about every tool of tools/list, resource of resources/list and
+  resources/templates/list and prompt of prompts/list with the caller (the principal
+  `authorize_mcp_call` sees), the kind, the name a call would use and the endpoint
+  (`McpListItem`). false hides the item, and so does an exception (logged). Pagination pages over
+  what it lets through. It shapes listings only; calls still meet `authorize_mcp_call` and flAPI's
+  checks. Unset: listings unchanged.
 
 ### Changes
 

@@ -108,6 +108,18 @@ public:
         /// false (the default): flAPI's role checks run after the host allowed
         /// a call, as before.
         bool host_authorizes_mcp_calls = false;
+        /// Asked, per caller, which items an MCP listing shows: every tool of
+        /// tools/list, resource of resources/list and resources/templates/list
+        /// and prompt of prompts/list, on every MCP path, after flAPI's MCP
+        /// authentication. It learns the caller (the principal authorize_mcp_call
+        /// sees), the kind, the name a call would use and the endpoint (see
+        /// McpListItem). true lists the item; false, or an exception (logged),
+        /// leaves it out. Pagination pages over what it lets through, so a
+        /// cursor never reveals a hidden item. It does not authorize calls: a
+        /// caller naming a hidden item still meets authorize_mcp_call and
+        /// flAPI's own checks, so a host hides what it also refuses.
+        /// Empty: listings show everything, as before.
+        McpListFilter mcp_list_filter;
         /// Refuse a configuration with a REST endpoint (`url-path`): every query
         /// is then reached over MCP only, where authorize_mcp_call is asked. The
         /// construction throws naming the first one and its file.

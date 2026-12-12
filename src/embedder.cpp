@@ -107,6 +107,7 @@ void Embedder::Impl::build(duckdb::DuckDB& db, const Options& options) {
             host.routes = options.register_routes;
             host.authorize_mcp_call = options.authorize_mcp_call;
             host.host_authorizes_mcp_calls = options.host_authorizes_mcp_calls;
+            host.mcp_list_filter = options.mcp_list_filter;
             host.service_routes = options.service_routes;
             host.persist_mcp_tasks = options.persist_mcp_tasks;
             host.max_request_body_bytes = options.max_request_body_bytes;

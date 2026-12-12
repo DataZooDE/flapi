@@ -92,6 +92,10 @@ void MCPRouteHandlers::setPublicToolError(
     }
 }
 
+void MCPRouteHandlers::setListFilter(McpListFilter filter) {
+    list_filter_ = std::move(filter);
+}
+
 std::optional<std::string> MCPRouteHandlers::authorizeMCPEntity(
     const crow::request& http_req,
     const std::optional<std::vector<std::string>>& allowed_roles,
@@ -1394,6 +1398,34 @@ std::string MCPRouteHandlers::jsonRpcError(int code, const std::string& message)
     return error.dump();
 }
 
+McpPrincipal MCPRouteHandlers::principalOf(const crow::request& http_req) const {
+    McpPrincipal principal;
+    if (auth_handler_) {
+        if (auto ac = auth_handler_->authenticate(http_req)) {
+            principal.authenticated = ac->authenticated || !ac->username.empty();
+            principal.subject = ac->username;
+            principal.email = ac->email;
+            principal.roles = ac->roles;
+            principal.auth_type = ac->auth_type;
+        }
+    }
+    return principal;
+}
+
+bool MCPRouteHandlers::hostListsItem(const McpListItem& item) const {
+    try {
+        return list_filter_(item);
+    } catch (const std::exception& e) {
+        CROW_LOG_ERROR << "the host's MCP list filter failed on " << clientText(item.method) << " "
+                       << clientText(item.name) << ": " << e.what() << "; the item is not listed";
+    } catch (...) {
+        CROW_LOG_ERROR << "the host's MCP list filter failed on " << clientText(item.method) << " "
+                       << clientText(item.name) << "; the item is not listed";
+    }
+    // Fail closed: an item the host could not decide on is not shown.
+    return false;
+}
+
 std::optional<MCPResponse> MCPRouteHandlers::askHostAboutCall(const MCPRequest& request,
                                                                const crow::request& http_req) const {
     if (!call_authorizer_ || mcpMethodSkipsHost(request.method)) {
@@ -1444,16 +1476,7 @@ std::optional<MCPResponse> MCPRouteHandlers::askHostAboutCall(const MCPRequest& 
             }
         }
     }
-    McpPrincipal principal;
-    if (auth_handler_) {
-        if (auto ac = auth_handler_->authenticate(http_req)) {
-            principal.authenticated = ac->authenticated || !ac->username.empty();
-            principal.subject = ac->username;
-            principal.email = ac->email;
-            principal.roles = ac->roles;
-            principal.auth_type = ac->auth_type;
-        }
-    }
+    const McpPrincipal principal = principalOf(http_req);
 
     std::optional<McpCallRefusal> refusal;
     bool failed = false;
@@ -1812,6 +1835,27 @@ MCPResponse MCPRouteHandlers::handleToolsListRequest(const MCPRequest& request, 
     try {
         auto tool_definitions = getToolDefinitionsFromConfig();
         CROW_LOG_DEBUG << "Tools list request: found " << tool_definitions.size() << " tools";
+        if (list_filter_) {
+            // Before pagination: pages are cut from what this caller may see.
+            const McpPrincipal principal = principalOf(http_req);
+            const auto endpoints = config_manager_->getEndpoints();
+            std::vector<crow::json::wvalue> shown;
+            for (auto& def : tool_definitions) {
+                auto parsed = crow::json::load(def.dump());
+                const std::string name = parsed ? stringMember(parsed, "name") : std::string();
+                const EndpointConfig* endpoint = nullptr;
+                for (const auto& e : *endpoints) {
+                    if (e.isMCPTool() && e.mcp_tool->name == name) {
+                        endpoint = &e;
+                        break;
+                    }
+                }
+                if (hostListsItem(McpListItem{McpListItem::Kind::Tool, request.method, name, http_req, principal, endpoint})) {
+                    shown.push_back(std::move(def));
+                }
+            }
+            tool_definitions = std::move(shown);
+        }
 
         size_t offset = 0, count = tool_definitions.size();
         std::string next_cursor;
@@ -2136,6 +2180,29 @@ MCPResponse MCPRouteHandlers::handleResourcesListRequest(const MCPRequest& reque
 
     try {
         auto resource_definitions = getResourceDefinitionsFromConfig();
+        if (list_filter_) {
+            // Before pagination: pages are cut from what this caller may see.
+            const McpPrincipal principal = principalOf(http_req);
+            const auto endpoints = config_manager_->getEndpoints();
+            std::vector<crow::json::wvalue> shown;
+            for (auto& def : resource_definitions) {
+                auto parsed = crow::json::load(def.dump());
+                const std::string uri = parsed ? stringMember(parsed, "uri") : std::string();
+                const std::string resource_name =
+                    uri.rfind("flapi://", 0) == 0 ? uri.substr(std::string("flapi://").size()) : std::string();
+                const EndpointConfig* endpoint = nullptr;
+                for (const auto& e : *endpoints) {
+                    if (e.isMCPResource() && e.mcp_resource->name == resource_name) {
+                        endpoint = &e;
+                        break;
+                    }
+                }
+                if (hostListsItem(McpListItem{McpListItem::Kind::Resource, request.method, uri, http_req, principal, endpoint})) {
+                    shown.push_back(std::move(def));
+                }
+            }
+            resource_definitions = std::move(shown);
+        }
 
         size_t offset = 0, count = resource_definitions.size();
         std::string next_cursor;
@@ -2170,8 +2237,14 @@ MCPResponse MCPRouteHandlers::handleResourcesTemplatesListRequest(const MCPReque
         // Collect resources that declare a uri-template.
         std::vector<crow::json::wvalue> templates;
         const auto endpoint_table = config_manager_->getEndpoints();
+        const McpPrincipal principal = list_filter_ ? principalOf(http_req) : McpPrincipal{};
         for (const auto& endpoint : *endpoint_table) {
             if (endpoint.isMCPResource() && !endpoint.mcp_resource->uri_template.empty()) {
+                if (list_filter_
+                    && !hostListsItem(McpListItem{McpListItem::Kind::Resource, request.method,
+                                                  endpoint.mcp_resource->uri_template, http_req, principal, &endpoint})) {
+                    continue;
+                }
                 crow::json::wvalue t;
                 t["uriTemplate"] = endpoint.mcp_resource->uri_template;
                 t["name"] = endpoint.mcp_resource->name;
@@ -2520,8 +2593,14 @@ MCPResponse MCPRouteHandlers::handlePromptsListRequest(const MCPRequest& request
         // Collect all prompt definitions first so pagination has a stable count.
         std::vector<crow::json::wvalue> prompt_defs;
         const auto endpoints = config_manager_->getEndpoints();   // pinned snapshot
+        const McpPrincipal principal = list_filter_ ? principalOf(http_req) : McpPrincipal{};
         for (const auto& endpoint : *endpoints) {
             if (endpoint.isMCPPrompt()) {
+                if (list_filter_
+                    && !hostListsItem(McpListItem{McpListItem::Kind::Prompt, request.method, endpoint.mcp_prompt->name,
+                                                  http_req, principal, &endpoint})) {
+                    continue;
+                }
                 prompt_defs.push_back(endpointToMCPPromptDefinition(endpoint));
             }
         }

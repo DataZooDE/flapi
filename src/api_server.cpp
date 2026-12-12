@@ -116,9 +116,11 @@ APIServer::APIServer(std::shared_ptr<ConfigManager> cm,
     if (mcpRouteHandlers) {
         mcpRouteHandlers->setCallAuthorizer(std::move(host.authorize_mcp_call), host.host_authorizes_mcp_calls);
         mcpRouteHandlers->setPublicToolError(std::move(host.public_tool_error));
-    } else if (host.authorize_mcp_call) {
-        // The host asked to decide every MCP call; without the handlers there are none to decide.
-        throw std::runtime_error("the MCP route handlers did not initialize, so the host's MCP call authorizer cannot be installed");
+        mcpRouteHandlers->setListFilter(std::move(host.mcp_list_filter));
+    } else if (host.authorize_mcp_call || host.mcp_list_filter) {
+        // The host asked to decide every MCP call or listing; without the handlers there are none to decide.
+        throw std::runtime_error(std::string("the MCP route handlers did not initialize, so the host's MCP ")
+                                 + (host.authorize_mcp_call ? "call authorizer" : "list filter") + " cannot be installed");
     }
 
     CROW_LOG_INFO << "APIServer MCP Route Handlers status: " << (mcpRouteHandlers ? "initialized" : "failed to initialize");
