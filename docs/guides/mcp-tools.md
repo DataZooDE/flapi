@@ -297,9 +297,11 @@ clients that want JSON get `structuredContent`:
                        "row_count": 1}}
 ```
 
-After the first successful call of a tool, `tools/list` also advertises an `outputSchema`
+After the first call of a tool that returns rows, `tools/list` also advertises an `outputSchema`
 for it: `{rows: array of objects, row_count: integer}`. The column types come from the
-first row (every number is typed as `number`). A dry run never sets the schema, and a
+rows returned so far: every number is typed as `number`, every column also allows `null`
+(`"type": ["string", "null"]`), and a column that held only NULLs or values of several JSON
+types is `{}`, any value. A dry run never sets the schema, and a
 config reload clears it. A write tool returns the same body as the REST write
 (`rows_affected`, plus `data` with the `RETURNING` rows).
 

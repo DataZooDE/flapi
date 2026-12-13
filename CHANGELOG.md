@@ -154,6 +154,12 @@ All notable changes to flAPI are documented here. Versions follow `vYY.MM.DD` (t
 
 ### Fixed
 
+- **MCP clients accept a tool's NULLs.** The `outputSchema` learned from a tool's rows took each
+  column's type from the first row: a NULL there gave an invalid schema (`"col": null`), and a NULL in a
+  later row did not fit `"type": "string"`. A client that checks results against the schema (the
+  official Python SDK does) refused every such answer. Every column now allows null
+  (`"type": ["string", "null"]`), and a column with only NULLs so far, or with values of several JSON
+  types (a `JSON` column, say), is `{}`. Later calls add to what the first one taught.
 - **Stopping a server within 50 ms of its start no longer terminates the process.** The "listening
   on" announcement ran on Crow's first tick and read the port from the acceptor; a stop() before
   that tick had closed it, and the exception on Crow's io thread called std::terminate - an

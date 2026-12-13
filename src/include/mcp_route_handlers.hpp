@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <fstream>
 #include <iterator>
+#include <map>
+#include <set>
 #include "crow/middlewares/cors.h"
 #include "crow/compression.h"
 
@@ -260,19 +262,26 @@ private:
     mutable std::atomic<uint64_t> entity_generation_{0};
     mutable std::mutex state_mutex_;
 
-    // Per-tool outputSchema learned from the first successful tools/call result
-    // (flAPI cannot know a parameterised query's result columns statically, so
-    // the schema is derived from real data and cached, then merged into
+    // Per-tool outputSchema learned from successful tools/call results (flAPI
+    // cannot know a parameterised query's result columns statically, so the
+    // schema is derived from real data and cached, then merged into
     // tools/list). Cleared on refreshMCPEntities().
+    struct LearnedOutput {
+        // Column -> the JSON types seen in it, NULL aside. None: only NULLs so
+        // far. Several: a JSON, VARIANT or UNION column, or the arguments decide.
+        std::map<std::string, std::set<std::string>> columns;
+        bool capped = false;
+    };
     mutable std::mutex output_schema_mu_;
-    mutable std::unordered_map<std::string, std::string> output_schema_cache_;
+    mutable std::unordered_map<std::string, LearnedOutput> output_schema_cache_;
     // The endpoint table the cached schemas belong to (the one the tool list
     // was last built from); guarded by output_schema_mu_.
     mutable std::shared_ptr<const std::vector<EndpointConfig>> output_schema_snapshot_;
-    // Infer and cache an outputSchema (JSON Schema string) for `tool_name` from
-    // the serialized row array `rows_json`, if not already cached.
+    // Adds the columns and types of the serialized row array `rows_json` to what
+    // is known of `tool_name`'s rows.
     void cacheOutputSchemaFromRows(const std::string& tool_name, const std::string& rows_json,
                                    bool capped = false) const;
+    // The learned outputSchema (a JSON Schema string); empty when nothing is learned.
     std::string getCachedOutputSchema(const std::string& tool_name) const;
     // Tests only: runs in cacheOutputSchemaFromRows just before the insert.
     std::function<void()> before_output_schema_insert_for_test_;

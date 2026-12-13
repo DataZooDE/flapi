@@ -67,8 +67,8 @@ curl -s $B -H 'Content-Type: application/json' \
 ## Results
 
 - `tools/call`: `content[0].text` is the JSON array of rows as text, and
-  `structuredContent` is `{"rows":[...],"row_count":N}`. After the first call `tools/list`
-  also advertises an `outputSchema` learned from the result columns.
+  `structuredContent` is `{"rows":[...],"row_count":N}`. After the first call with rows
+  `tools/list` also advertises an `outputSchema` learned from them; every column allows `null`.
 - `resources/read`: `{"contents":[{"uri":"flapi://name","mimeType":"application/json","text":"[...]"}]}`.
 - `prompts/get`: `{"description":...,"messages":[{"role":"user","content":{"type":"text","text":"..."}}]}`.
 
