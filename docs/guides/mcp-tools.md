@@ -300,8 +300,11 @@ clients that want JSON get `structuredContent`:
 After the first call of a tool that returns rows, `tools/list` also advertises an `outputSchema`
 for it: `{rows: array of objects, row_count: integer}`. The column types come from the
 rows returned so far: every number is typed as `number`, every column also allows `null`
-(`"type": ["string", "null"]`), and a column that held only NULLs or values of several JSON
-types is `{}`, any value. A dry run never sets the schema, and a
+(`"type": ["string", "null"]`), and a column that held only NULLs so far is `{}`, any value. So are
+`JSON` and `VARIANT` columns. A `DECIMAL` of more than 15 digits (18 without decimals) is
+`["number", "string", "null"]`, because a value too long for an exact number is sent as a string.
+Give a column one type whatever the arguments are: many clients read the schema once per session
+and refuse a result that no longer fits it. A dry run never sets the schema, and a
 config reload clears it. A write tool returns the same body as the REST write
 (`rows_affected`, plus `data` with the `RETURNING` rows).
 

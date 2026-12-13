@@ -4,6 +4,7 @@
 #include <crow.h>
 #include <stdexcept>
 #include <optional>
+#include <set>
 #include <functional>
 #include <string>
 #include <map>
@@ -63,6 +64,10 @@ struct ResultSink {
     std::string* json_rows = nullptr;
 };
 
+// Column -> the JSON types ("number", "string", ...) its values can have, for the columns where
+// that depends on the value and not on the column's type alone. An empty set: any type.
+using VaryingJsonTypes = std::map<std::string, std::set<std::string>>;
+
 class QueryResult {
 public:
     crow::json::wvalue data;
@@ -81,6 +86,7 @@ public:
     // The result's column names in SELECT order. crow's object is an
     // unordered map, so `data` alone cannot say which column came first.
     std::vector<std::string> columns;
+    VaryingJsonTypes varying_types;
 
     // `max_rows`: rows past it are read but not converted (the pagination probe row).
     //
@@ -231,6 +237,7 @@ public:
         }
         return names;
     }
+    VaryingJsonTypes varyingJsonTypes() const;
     
     crow::json::wvalue toJson(idx_t max_rows = static_cast<idx_t>(-1), bool* more = nullptr) const;
 

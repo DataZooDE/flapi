@@ -29,11 +29,22 @@ NULL_TOOLS = {
     "null_by_call": "SELECT 1 AS id, CASE WHEN {{{ params.n }}} = 1 THEN 'x' END AS v",
     "empty_first": "SELECT * FROM (VALUES (1, 'x'), (2, NULL)) t(id, v) WHERE {{{ params.n }}} > 1 ORDER BY id",
 }
-# A JSON column holds another type in each row, or in each call.
+# Columns whose JSON type depends on the value: JSON, VARIANT, and a DECIMAL too wide for an exact number.
+# name -> (SQL of the value for n=1, for n=2).
+BY_CALL = {
+    "calls_json": ("'{\"a\": 1}'::JSON", "'[1]'::JSON"),
+    "calls_variant": ("'x'::VARIANT", "1::VARIANT"),
+    "calls_decimal": ("1.5::DECIMAL(38,2)", "999999999999999999999999999999999999.99::DECIMAL(38,2)"),
+    "calls_narrow_decimal": ("1.5::DECIMAL(15,2)", "9999999999999.99::DECIMAL(15,2)"),
+    "calls_integer_decimal": ("1::DECIMAL(18,0)", "999999999999999999::DECIMAL(18,0)"),
+}
+# `calls_shape` is SQL that returns another column type for other arguments.
 MIXED_TOOLS = {
     "mixed_rows": "SELECT * FROM (VALUES (1, '{\"a\": 1}'::JSON), (2, '[1]'::JSON), (3, '7'::JSON), (4, NULL)) t(id, v) "
                   "ORDER BY id",
-    "mixed_calls": "SELECT 1 AS id, (CASE WHEN {{{ params.n }}} = 1 THEN '{\"a\": 1}' ELSE '[1]' END)::JSON AS v",
+    **{name: f"SELECT v FROM (VALUES (1, {a}), (2, {b})) t(i, v) WHERE i = {{{{{{ params.n }}}}}}"
+       for name, (a, b) in BY_CALL.items()},
+    "calls_shape": "SELECT {{#params.text}}'x'{{/params.text}}{{^params.text}}1{{/params.text}} AS v",
 }
 
 
@@ -90,7 +101,8 @@ mcp:
         with open(os.path.join(sqls, f"{name}.yaml"), "w") as f:
             f.write(f"template-source: {name}.sql\nconnection: [inmem]\nmcp-tool: {{name: {name}, description: t}}\n"
                     "request:\n  - field-name: n\n    field-in: query\n    required: false\n    default: \"1\"\n"
-                    "    validators:\n      - type: int\n")
+                    "    validators:\n      - type: int\n"
+                    "  - field-name: text\n    field-in: query\n    required: false\n")
 
     log = open(os.path.join(tmp, "server.log"), "w")
     proc = subprocess.Popen([binary, "-c", os.path.join(tmp, "flapi.yaml"), "--no-telemetry"],
@@ -198,10 +210,21 @@ class TestOutputSchema:
         assert _columns(server, "empty_first")["v"] == {"type": ["string", "null"]}
 
     @pytest.mark.asyncio
-    async def test_a_column_of_another_type_in_a_later_call(self, server):
-        """The schema drops the column's type as soon as a call returns another one."""
-        assert await _call(server, "mixed_calls", 1) == [[{"id": 1, "v": {"a": 1}}]]
-        assert _columns(server, "mixed_calls")["v"] == {"type": ["object", "null"]}
-        assert await _call(server, "mixed_calls", 2) == [[{"id": 1, "v": [1]}]]
-        assert _columns(server, "mixed_calls")["v"] == {}
-        assert await _call(server, "mixed_calls", 1, 2) == [[{"id": 1, "v": {"a": 1}}], [{"id": 1, "v": [1]}]]
+    @pytest.mark.parametrize("name, schema, values", [
+        ("calls_json", {}, [{"a": 1}, [1]]),
+        ("calls_variant", {}, ["x", 1]),
+        ("calls_decimal", {"type": ["number", "string", "null"]}, [1.5, "999999999999999999999999999999999999.99"]),
+        ("calls_narrow_decimal", {"type": ["number", "null"]}, [1.5, 9999999999999.99]),
+        ("calls_integer_decimal", {"type": ["number", "null"]}, [1, 999999999999999999]),
+    ])
+    async def test_a_value_of_another_type_in_a_later_call(self, server, name, schema, values):
+        """A client reads the schema once per session, so the first call must already allow both."""
+        assert await _call(server, name, 1, 2) == [[{"v": v}] for v in values]
+        assert _columns(server, name) == {"v": schema}
+
+    def test_a_column_whose_type_the_arguments_change(self, server):
+        """Nothing in the first result tells that the SQL can return another type: the schema grows."""
+        _rpc(server, "tools/call", {"name": "calls_shape", "arguments": {}})
+        assert _columns(server, "calls_shape") == {"v": {"type": ["number", "null"]}}
+        _rpc(server, "tools/call", {"name": "calls_shape", "arguments": {"text": "1"}})
+        assert _columns(server, "calls_shape") == {"v": {"type": ["number", "string", "null"]}}

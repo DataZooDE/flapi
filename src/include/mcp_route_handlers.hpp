@@ -267,9 +267,11 @@ private:
     // schema is derived from real data and cached, then merged into
     // tools/list). Cleared on refreshMCPEntities().
     struct LearnedOutput {
-        // Column -> the JSON types seen in it, NULL aside. None: only NULLs so
-        // far. Several: a JSON, VARIANT or UNION column, or the arguments decide.
-        std::map<std::string, std::set<std::string>> columns;
+        struct Column {
+            std::set<std::string> types;  // seen or possible, NULL aside; none: only NULLs so far
+            bool any = false;             // JSON or VARIANT: the next value may have any type
+        };
+        std::map<std::string, Column> columns;
         bool capped = false;
     };
     mutable std::mutex output_schema_mu_;
@@ -278,9 +280,10 @@ private:
     // was last built from); guarded by output_schema_mu_.
     mutable std::shared_ptr<const std::vector<EndpointConfig>> output_schema_snapshot_;
     // Adds the columns and types of the serialized row array `rows_json` to what
-    // is known of `tool_name`'s rows.
+    // is known of `tool_name`'s rows. A client may read the schema only once, so
+    // a column in `varying` gets all its possible types at once.
     void cacheOutputSchemaFromRows(const std::string& tool_name, const std::string& rows_json,
-                                   bool capped = false) const;
+                                   bool capped = false, const VaryingJsonTypes& varying = {}) const;
     // The learned outputSchema (a JSON Schema string); empty when nothing is learned.
     std::string getCachedOutputSchema(const std::string& tool_name) const;
     // Tests only: runs in cacheOutputSchemaFromRows just before the insert.

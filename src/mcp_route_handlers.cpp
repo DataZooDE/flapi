@@ -831,7 +831,8 @@ void MCPRouteHandlers::registerRoutes(flapi::FlapiApp& app, int port, bool servi
 }
 
 void MCPRouteHandlers::cacheOutputSchemaFromRows(const std::string& tool_name,
-                                                const std::string& rows_json, bool capped) const {
+                                                const std::string& rows_json, bool capped,
+                                                 const VaryingJsonTypes& varying) const {
     // A call still running on a table a reload replaced must not teach the
     // new tool of that name its old row shape: the cache belongs to the table
     // tools/list was last built from, and only a call on that table may fill
@@ -849,13 +850,13 @@ void MCPRouteHandlers::cacheOutputSchemaFromRows(const std::string& tool_name,
         return;
     }
 
-    std::map<std::string, std::set<std::string>> columns;
+    std::map<std::string, LearnedOutput::Column> columns;
     for (const auto& row : rows) {
         if (row.t() != crow::json::type::Object) {
             return;
         }
         for (const auto& value : row) {
-            auto& types = columns[value.key()];
+            auto& types = columns[value.key()].types;
             switch (value.t()) {
                 // Type numbers as "number" rather than guessing "integer" from the
                 // values seen: 3.0 must not advertise "integer" and then be
@@ -871,14 +872,23 @@ void MCPRouteHandlers::cacheOutputSchemaFromRows(const std::string& tool_name,
         }
     }
 
+    for (auto& [name, column] : columns) {
+        if (const auto it = varying.find(name); it != varying.end()) {
+            column.any = it->second.empty();
+            column.types.insert(it->second.begin(), it->second.end());
+        }
+    }
+
     if (before_output_schema_insert_for_test_) {
         before_output_schema_insert_for_test_();
     }
     std::lock_guard<std::mutex> lock(output_schema_mu_);
     if (call_table == output_schema_snapshot_) {
         auto& learned = output_schema_cache_[tool_name];
-        for (const auto& [name, types] : columns) {
-            learned.columns[name].insert(types.begin(), types.end());
+        for (const auto& [name, column] : columns) {
+            auto& known = learned.columns[name];
+            known.types.insert(column.types.begin(), column.types.end());
+            known.any = known.any || column.any;
         }
         learned.capped = learned.capped || capped;
     }
@@ -896,13 +906,16 @@ std::string MCPRouteHandlers::getCachedOutputSchema(const std::string& tool_name
     }
 
     // The full result shape: {rows: array<row>, row_count: integer}. Any column
-    // may be NULL in a row not seen yet; one without a single type takes any value.
+    // may be NULL in a row not seen yet; {} takes any value.
     crow::json::wvalue row_props = crow::json::wvalue::object();
-    for (const auto& [name, types] : learned.columns) {
+    for (const auto& [name, column] : learned.columns) {
         crow::json::wvalue col = crow::json::wvalue::object();
-        if (types.size() == 1) {
-            col["type"][0] = *types.begin();
-            col["type"][1] = "null";
+        if (!column.any && !column.types.empty()) {
+            unsigned i = 0;
+            for (const auto& type : column.types) {
+                col["type"][i++] = type;
+            }
+            col["type"][i] = "null";
         }
         row_props[name] = std::move(col);
     }
@@ -2143,7 +2156,8 @@ MCPResponse MCPRouteHandlers::handleToolsCallRequest(const MCPRequest& request, 
                     // dry-run preview, whose shape is not the tool's.
                     if (!is_dry_run) {
                         cacheOutputSchemaFromRows(tool_name, result.result,
-                                                  result.metadata.count(kTruncatedMetadataKey) > 0);
+                                                  result.metadata.count(kTruncatedMetadataKey) > 0,
+                                                  result.varying_types);
                     }
                 } else if (result.failure_kind == MCPToolExecutionResult::FailureKind::NotFound) {
                     // Unknown tool is a protocol-level error the model cannot fix.
