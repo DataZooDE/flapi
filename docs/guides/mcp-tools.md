@@ -86,7 +86,7 @@ connection: [customers]
 <!-- flapi: check-mcp find_customers {"segment": "BUILDING", "limit": 2, "offset": 2} -> ok contains ""row_count":2" -->
 <!-- flapi: check-mcp find_customers {"segment": "boats"} -> error contains "segment: Invalid enum value" -->
 <!-- flapi: check-mcp find_customers {"segmnt": "BUILDING"} -> error contains "segmnt: Unknown parameter" -->
-<!-- flapi: check POST /mcp/jsonrpc body={"jsonrpc":"2.0","id":1,"method":"tools/list"} -> 200 contains ""c_acctbal":{"type":"number"}" -->
+<!-- flapi: check POST /mcp/jsonrpc body={"jsonrpc":"2.0","id":1,"method":"tools/list"} -> 200 contains ""c_acctbal":{"type":["number","null"]}" -->
 <!-- flapi: check-mcp find_customers {"id": 3, "_dryRun": true} -> ok contains "rendered_sql" -->
 <!-- flapi: check GET /mcp/health -> 200 contains "tools_count" -->
 
