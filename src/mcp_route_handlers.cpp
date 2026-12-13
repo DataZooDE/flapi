@@ -831,7 +831,8 @@ void MCPRouteHandlers::registerRoutes(flapi::FlapiApp& app, int port, bool servi
 }
 
 void MCPRouteHandlers::cacheOutputSchemaFromRows(const std::string& tool_name,
-                                                const std::string& rows_json, bool capped) const {
+                                                const std::string& rows_json, bool capped,
+                                                 const VaryingJsonTypes& varying) const {
     // A call still running on a table a reload replaced must not teach the
     // new tool of that name its old row shape: the cache belongs to the table
     // tools/list was last built from, and only a call on that table may fill
@@ -840,40 +841,83 @@ void MCPRouteHandlers::cacheOutputSchemaFromRows(const std::string& tool_name,
     const auto call_table = config_manager_->getEndpoints();
     {
         std::lock_guard<std::mutex> lock(output_schema_mu_);
-        if (call_table != output_schema_snapshot_ || output_schema_cache_.count(tool_name)) {
-            return;  // another table's call, or already learned
+        if (call_table != output_schema_snapshot_) {
+            return;  // another table's call
         }
     }
     auto rows = crow::json::load(rows_json);
     if (!rows || rows.t() != crow::json::type::List || rows.size() == 0) {
         return;
     }
-    auto first = rows[0];
-    if (first.t() != crow::json::type::Object) {
-        return;
+
+    std::map<std::string, LearnedOutput::Column> columns;
+    for (const auto& row : rows) {
+        if (row.t() != crow::json::type::Object) {
+            return;
+        }
+        for (const auto& value : row) {
+            auto& types = columns[value.key()].types;
+            switch (value.t()) {
+                // Type numbers as "number" rather than guessing "integer" from the
+                // values seen: 3.0 must not advertise "integer" and then be
+                // violated by a later 3.14. "number" accepts both.
+                case crow::json::type::Number: types.insert("number"); break;
+                case crow::json::type::True:
+                case crow::json::type::False:  types.insert("boolean"); break;
+                case crow::json::type::String: types.insert("string"); break;
+                case crow::json::type::List:   types.insert("array"); break;
+                case crow::json::type::Object: types.insert("object"); break;
+                default: break;  // null says nothing about the type
+            }
+        }
     }
 
-    // Infer a JSON Schema for one row from the first row's value types, then the
-    // full result shape as {rows: array<row>, row_count: integer}.
-    crow::json::wvalue row_props = crow::json::wvalue::object();
-    for (const auto& key : first.keys()) {
-        crow::json::wvalue col;
-        switch (first[key].t()) {
-            case crow::json::type::Number:
-                // Type numbers as "number" rather than guessing "integer" from a
-                // single row's runtime value: a first row of 3.0 must not advertise
-                // "integer" and then be violated by a later 3.14. "number" accepts
-                // both.
-                col["type"] = "number";
-                break;
-            case crow::json::type::True:
-            case crow::json::type::False:  col["type"] = "boolean"; break;
-            case crow::json::type::String: col["type"] = "string"; break;
-            case crow::json::type::List:   col["type"] = "array"; break;
-            case crow::json::type::Object: col["type"] = "object"; break;
-            default: break;  // null/unknown: leave type unset
+    for (auto& [name, column] : columns) {
+        if (const auto it = varying.find(name); it != varying.end()) {
+            column.any = it->second.empty();
+            column.types.insert(it->second.begin(), it->second.end());
         }
-        row_props[key] = std::move(col);
+    }
+
+    if (before_output_schema_insert_for_test_) {
+        before_output_schema_insert_for_test_();
+    }
+    std::lock_guard<std::mutex> lock(output_schema_mu_);
+    if (call_table == output_schema_snapshot_) {
+        auto& learned = output_schema_cache_[tool_name];
+        for (const auto& [name, column] : columns) {
+            auto& known = learned.columns[name];
+            known.types.insert(column.types.begin(), column.types.end());
+            known.any = known.any || column.any;
+        }
+        learned.capped = learned.capped || capped;
+    }
+}
+
+std::string MCPRouteHandlers::getCachedOutputSchema(const std::string& tool_name) const {
+    LearnedOutput learned;
+    {
+        std::lock_guard<std::mutex> lock(output_schema_mu_);
+        auto it = output_schema_cache_.find(tool_name);
+        if (it == output_schema_cache_.end()) {
+            return "";
+        }
+        learned = it->second;
+    }
+
+    // The full result shape: {rows: array<row>, row_count: integer}. Any column
+    // may be NULL in a row not seen yet; {} takes any value.
+    crow::json::wvalue row_props = crow::json::wvalue::object();
+    for (const auto& [name, column] : learned.columns) {
+        crow::json::wvalue col = crow::json::wvalue::object();
+        if (!column.any && !column.types.empty()) {
+            unsigned i = 0;
+            for (const auto& type : column.types) {
+                col["type"][i++] = type;
+            }
+            col["type"][i] = "null";
+        }
+        row_props[name] = std::move(col);
     }
 
     crow::json::wvalue schema;
@@ -882,23 +926,10 @@ void MCPRouteHandlers::cacheOutputSchemaFromRows(const std::string& tool_name,
     schema["properties"]["rows"]["items"]["type"] = "object";
     schema["properties"]["rows"]["items"]["properties"] = std::move(row_props);
     schema["properties"]["row_count"]["type"] = "integer";
-    if (capped) {
+    if (learned.capped) {
         schema["properties"]["truncated"]["type"] = "boolean";   // B3: response.max-rows cut the rows
     }
-
-    if (before_output_schema_insert_for_test_) {
-        before_output_schema_insert_for_test_();
-    }
-    std::lock_guard<std::mutex> lock(output_schema_mu_);
-    if (call_table == output_schema_snapshot_) {
-        output_schema_cache_.emplace(tool_name, schema.dump());
-    }
-}
-
-std::string MCPRouteHandlers::getCachedOutputSchema(const std::string& tool_name) const {
-    std::lock_guard<std::mutex> lock(output_schema_mu_);
-    auto it = output_schema_cache_.find(tool_name);
-    return it == output_schema_cache_.end() ? std::string() : it->second;
+    return schema.dump();
 }
 
 void MCPRouteHandlers::refreshMCPEntities() {
@@ -1869,7 +1900,7 @@ MCPResponse MCPRouteHandlers::handleToolsListRequest(const MCPRequest& request, 
         for (size_t i = 0; i < count; ++i) {
             auto def = crow::json::load(tool_definitions[offset + i].dump());
             crow::json::wvalue tool_def(def);
-            // Attach a learned outputSchema when this tool has been called at
+            // Attach a learned outputSchema when this tool has returned rows at
             // least once (endpoint tools only; config tools carry their own).
             if (def && def.has("name") && !def.has("outputSchema")) {
                 std::string schema = getCachedOutputSchema(def["name"].s());
@@ -2125,7 +2156,8 @@ MCPResponse MCPRouteHandlers::handleToolsCallRequest(const MCPRequest& request, 
                     // dry-run preview, whose shape is not the tool's.
                     if (!is_dry_run) {
                         cacheOutputSchemaFromRows(tool_name, result.result,
-                                                  result.metadata.count(kTruncatedMetadataKey) > 0);
+                                                  result.metadata.count(kTruncatedMetadataKey) > 0,
+                                                  result.varying_types);
                     }
                 } else if (result.failure_kind == MCPToolExecutionResult::FailureKind::NotFound) {
                     // Unknown tool is a protocol-level error the model cannot fix.

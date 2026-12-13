@@ -40,6 +40,7 @@ struct MCPToolExecutionResult {
     std::string result;
     std::string error_message;
     std::unordered_map<std::string, std::string> metadata;
+    VaryingJsonTypes varying_types;  // of a read's columns, for the learned outputSchema
 };
 
 // B3: set on a tool with `response.max-rows` ("true"/"false"), and its cap. The transport puts

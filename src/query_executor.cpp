@@ -1534,6 +1534,39 @@ crow::json::wvalue QueryResult::convertVectorDecimalToJson(const duckdb_vector &
     return decimalToJson(decimal);
 }
 
+VaryingJsonTypes QueryExecutor::varyingJsonTypes() const {
+    VaryingJsonTypes out;
+    auto* res = const_cast<duckdb_result*>(&result);
+    for (idx_t col = 0; col < columnCount(); ++col) {
+        duckdb_logical_type type = duckdb_column_logical_type(res, col);
+        const std::string name = duckdb_column_name(res, col);
+        switch (duckdb_get_type_id(type)) {
+            case DUCKDB_TYPE_VARIANT:
+                out[name] = {};
+                break;
+            case DUCKDB_TYPE_VARCHAR: {
+                DuckDBString alias(duckdb_logical_type_get_alias(type));
+                if (!alias.is_null() && std::string(alias.get()) == "JSON") {
+                    out[name] = {};
+                }
+                break;
+            }
+            case DUCKDB_TYPE_DECIMAL: {
+                // decimalToJson: a value with too many digits goes out as a string.
+                const auto width = duckdb_decimal_width(type);
+                if (width > 18 || (width > 15 && duckdb_decimal_scale(type) > 0)) {
+                    out[name] = {"number", "string"};
+                }
+                break;
+            }
+            default:
+                break;
+        }
+        duckdb_destroy_logical_type(&type);
+    }
+    return out;
+}
+
 crow::json::wvalue QueryResult::decimalToJson(const duckdb_decimal& decimal) {
     // A DECIMAL is exact; going through `double` and crow's "%.21g" made
     // 7790.62 come out as 7790.61999999999989086. The JSON text is built from

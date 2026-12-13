@@ -412,7 +412,9 @@ MCPToolExecutionResult MCPToolHandler::executeToolImpl(const MCPToolCallRequest&
         }
 
         emit_audit("success", static_cast<std::int64_t>(query_result.rowCount()));
-        return createSuccessResult(formatted_result, metadata);
+        auto success = createSuccessResult(formatted_result, metadata);
+        success.varying_types = std::move(query_result.varying_types);
+        return success;
         }
     } catch (const std::exception& e) {
         emit_audit("error:exception", -1);

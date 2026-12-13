@@ -2390,6 +2390,7 @@ static QueryResult RunPaginated(QueryExecutor& executor, const std::string& sql,
 
     QueryResult result;
     result.columns = executor.columnNames();
+    result.varying_types = executor.varyingJsonTypes();
     const auto take = [&](idx_t max_rows, bool* more) {
         if (sink && sink->reset) {
             sink->reset();

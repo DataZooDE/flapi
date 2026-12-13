@@ -86,7 +86,7 @@ connection: [customers]
 <!-- flapi: check-mcp find_customers {"segment": "BUILDING", "limit": 2, "offset": 2} -> ok contains ""row_count":2" -->
 <!-- flapi: check-mcp find_customers {"segment": "boats"} -> error contains "segment: Invalid enum value" -->
 <!-- flapi: check-mcp find_customers {"segmnt": "BUILDING"} -> error contains "segmnt: Unknown parameter" -->
-<!-- flapi: check POST /mcp/jsonrpc body={"jsonrpc":"2.0","id":1,"method":"tools/list"} -> 200 contains ""c_acctbal":{"type":"number"}" -->
+<!-- flapi: check POST /mcp/jsonrpc body={"jsonrpc":"2.0","id":1,"method":"tools/list"} -> 200 contains ""c_acctbal":{"type":["number","null"]}" -->
 <!-- flapi: check-mcp find_customers {"id": 3, "_dryRun": true} -> ok contains "rendered_sql" -->
 <!-- flapi: check GET /mcp/health -> 200 contains "tools_count" -->
 
@@ -297,9 +297,14 @@ clients that want JSON get `structuredContent`:
                        "row_count": 1}}
 ```
 
-After the first successful call of a tool, `tools/list` also advertises an `outputSchema`
+After the first call of a tool that returns rows, `tools/list` also advertises an `outputSchema`
 for it: `{rows: array of objects, row_count: integer}`. The column types come from the
-first row (every number is typed as `number`). A dry run never sets the schema, and a
+rows returned so far: every number is typed as `number`, every column also allows `null`
+(`"type": ["string", "null"]`), and a column that held only NULLs so far is `{}`, any value. So are
+`JSON` and `VARIANT` columns. A `DECIMAL` of more than 15 digits (18 without decimals) is
+`["number", "string", "null"]`, because a value too long for an exact number is sent as a string.
+Give a column one type whatever the arguments are: many clients read the schema once per session
+and refuse a result that no longer fits it. A dry run never sets the schema, and a
 config reload clears it. A write tool returns the same body as the REST write
 (`rows_affected`, plus `data` with the `RETURNING` rows).
 
