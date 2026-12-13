@@ -11,6 +11,30 @@ from typing import Iterator
 
 import pytest
 import requests
+from jsonschema import Draft202012Validator
+from mcp import ClientSession
+
+try:  # mcp 1.x
+    from mcp.client.streamable_http import streamablehttp_client as _streamable_http_client
+except ImportError:  # mcp 2.x renamed it
+    from mcp.client.streamable_http import streamable_http_client as _streamable_http_client
+
+# Tools whose rows hold NULLs or values of several JSON types: name -> SQL. `n` is the call's argument.
+NULL_TOOLS = {
+    "null_first": "SELECT * FROM (VALUES (1, NULL), (2, 'x')) t(id, v) ORDER BY id",
+    "null_later": "SELECT * FROM (VALUES (1, 'x'), (2, NULL)) t(id, v) ORDER BY id",
+    "null_always": "SELECT * FROM (VALUES (1, NULL), (2, NULL)) t(id, v) ORDER BY id",
+    "null_list": "SELECT * FROM (VALUES (1, [1, NULL]), (2, NULL), (3, [])) t(id, v) ORDER BY id",
+    "null_struct": "SELECT * FROM (VALUES (1, {'a': 1, 'b': NULL}), (2, NULL)) t(id, v) ORDER BY id",
+    "null_by_call": "SELECT 1 AS id, CASE WHEN {{{ params.n }}} = 1 THEN 'x' END AS v",
+    "empty_first": "SELECT * FROM (VALUES (1, 'x'), (2, NULL)) t(id, v) WHERE {{{ params.n }}} > 1 ORDER BY id",
+}
+# A JSON column holds another type in each row, or in each call.
+MIXED_TOOLS = {
+    "mixed_rows": "SELECT * FROM (VALUES (1, '{\"a\": 1}'::JSON), (2, '[1]'::JSON), (3, '7'::JSON), (4, NULL)) t(id, v) "
+                  "ORDER BY id",
+    "mixed_calls": "SELECT 1 AS id, (CASE WHEN {{{ params.n }}} = 1 THEN '{\"a\": 1}' ELSE '[1]' END)::JSON AS v",
+}
 
 
 def _repo_root() -> str:
@@ -60,6 +84,14 @@ mcp:
     with open(os.path.join(sqls, "c.yaml"), "w") as f:
         f.write("template-source: c.sql\nconnection: [inmem]\nmcp-tool: {name: cust, description: c}\n")
 
+    for name, sql in {**NULL_TOOLS, **MIXED_TOOLS}.items():
+        with open(os.path.join(sqls, f"{name}.sql"), "w") as f:
+            f.write(sql + "\n")
+        with open(os.path.join(sqls, f"{name}.yaml"), "w") as f:
+            f.write(f"template-source: {name}.sql\nconnection: [inmem]\nmcp-tool: {{name: {name}, description: t}}\n"
+                    "request:\n  - field-name: n\n    field-in: query\n    required: false\n    default: \"1\"\n"
+                    "    validators:\n      - type: int\n")
+
     log = open(os.path.join(tmp, "server.log"), "w")
     proc = subprocess.Popen([binary, "-c", os.path.join(tmp, "flapi.yaml"), "--no-telemetry"],
                             cwd=tmp, stdout=log, stderr=subprocess.STDOUT)
@@ -90,21 +122,86 @@ def _rpc(base, method, params):
                          timeout=10).json()
 
 
+def _tool(base, name):
+    return next(t for t in _rpc(base, "tools/list", {})["result"]["tools"] if t["name"] == name)
+
+
+def _columns(base, name):
+    """The columns of the tool's advertised outputSchema, which must be a valid JSON Schema."""
+    schema = _tool(base, name)["outputSchema"]
+    Draft202012Validator.check_schema(schema)
+    return schema["properties"]["rows"]["items"]["properties"]
+
+
+async def _call(base, name, *calls):
+    """Calls the tool with each `n` in one session of the official client, which checks every answer
+    against the advertised outputSchema and raises when it does not fit. Returns the rows per call."""
+    out = []
+    async with _streamable_http_client(f"{base}/mcp") as streams:
+        async with ClientSession(streams[0], streams[1]) as session:
+            await session.initialize()
+            for n in calls:
+                result = await session.call_tool(name, {"n": n})
+                assert not getattr(result, "is_error", getattr(result, "isError", None)), result
+                structured = getattr(result, "structured_content", getattr(result, "structuredContent", None))
+                out.append(structured["rows"])
+    return out
+
+
 @pytest.mark.standalone_server
 class TestOutputSchema:
     def test_output_schema_learned_after_first_call(self, server):
         # Absent before any call.
-        t = _rpc(server, "tools/list", {})["result"]["tools"][0]
+        t = _tool(server, "cust")
         assert "outputSchema" not in t
 
         # Call the tool, then it appears with correct per-column types.
         _rpc(server, "tools/call", {"name": "cust", "arguments": {}})
-        t = _rpc(server, "tools/list", {})["result"]["tools"][0]
+        t = _tool(server, "cust")
         assert "outputSchema" in t
         cols = t["outputSchema"]["properties"]["rows"]["items"]["properties"]
         # JSON numbers are typed as "number" (not guessed "integer" from one row's
         # runtime value), so an integer-looking column and a fractional one agree.
-        assert cols["id"]["type"] == "number"
-        assert cols["name"]["type"] == "string"
-        assert cols["active"]["type"] == "boolean"
-        assert cols["score"]["type"] == "number"
+        # Any column may be NULL in a later row, so each allows null.
+        assert cols["id"] == {"type": ["number", "null"]}
+        assert cols["name"] == {"type": ["string", "null"]}
+        assert cols["active"] == {"type": ["boolean", "null"]}
+        assert cols["score"] == {"type": ["number", "null"]}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("name, schema, values", [
+        ("null_first", {"type": ["string", "null"]}, [None, "x"]),
+        ("null_later", {"type": ["string", "null"]}, ["x", None]),
+        ("null_always", {}, [None, None]),
+        ("null_list", {"type": ["array", "null"]}, [[1, None], None, []]),
+        ("null_struct", {"type": ["object", "null"]}, [{"a": 1, "b": None}, None]),
+        ("mixed_rows", {}, [{"a": 1}, [1], 7, None]),
+    ])
+    async def test_client_accepts_nulls_and_mixed_types(self, server, name, schema, values):
+        for _ in range(2):  # the second session starts with the learned schema
+            for rows in await _call(server, name, 1, 1):
+                assert [r["v"] for r in rows] == values
+            assert _columns(server, name) == {"id": {"type": ["number", "null"]}, "v": schema}
+
+    @pytest.mark.asyncio
+    async def test_a_column_null_in_one_call_only(self, server):
+        assert await _call(server, "null_by_call", 2, 1, 2) == [
+            [{"id": 1, "v": None}], [{"id": 1, "v": "x"}], [{"id": 1, "v": None}]]
+        assert _columns(server, "null_by_call")["v"] == {"type": ["string", "null"]}
+        assert await _call(server, "null_by_call", 1, 2) == [[{"id": 1, "v": "x"}], [{"id": 1, "v": None}]]
+
+    @pytest.mark.asyncio
+    async def test_a_first_call_without_rows_teaches_nothing(self, server):
+        assert await _call(server, "empty_first", 1) == [[]]
+        assert "outputSchema" not in _tool(server, "empty_first")
+        assert [len(rows) for rows in await _call(server, "empty_first", 2, 1, 2)] == [2, 0, 2]
+        assert _columns(server, "empty_first")["v"] == {"type": ["string", "null"]}
+
+    @pytest.mark.asyncio
+    async def test_a_column_of_another_type_in_a_later_call(self, server):
+        """The schema drops the column's type as soon as a call returns another one."""
+        assert await _call(server, "mixed_calls", 1) == [[{"id": 1, "v": {"a": 1}}]]
+        assert _columns(server, "mixed_calls")["v"] == {"type": ["object", "null"]}
+        assert await _call(server, "mixed_calls", 2) == [[{"id": 1, "v": [1]}]]
+        assert _columns(server, "mixed_calls")["v"] == {}
+        assert await _call(server, "mixed_calls", 1, 2) == [[{"id": 1, "v": {"a": 1}}], [{"id": 1, "v": [1]}]]
