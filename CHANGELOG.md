@@ -65,6 +65,15 @@ All notable changes to flAPI are documented here. Versions follow `vYY.MM.DD` (t
   (`McpListItem`). false hides the item, and so does an exception (logged). Pagination pages over
   what it lets through. It shapes listings only; calls still meet `authorize_mcp_call` and flAPI's
   checks. Unset: listings unchanged.
+- **`Embedder::Options::mcp_task_hooks`** lets the host take part in each MCP task (an `async`
+  tool's call as a task). Asked on the request thread that submits the task, after
+  `authorize_mcp_call` allowed it, with the tool and the caller, it returns `McpTaskHooks`:
+  `around` runs on the task's worker thread in place of the tool call (with the task's id and the
+  call to run), so a host that keeps what it decided about a call in a thread-local has it there
+  too; `on_cancel` is asked when tasks/cancel cancels a task whose work runs, before flAPI
+  interrupts its query, and its answer becomes the task's `statusMessage` in the tasks/cancel answer
+  and in tasks/get (why the work cannot stop at once, say). A factory that throws refuses the call
+  with -32603 and starts no task. Unset: tasks run as before.
 
 ### Changes
 

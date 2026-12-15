@@ -109,4 +109,33 @@ struct McpListItem {
 /// an item left out still goes to authorize_mcp_call and flAPI's own checks.
 using McpListFilter = std::function<bool(const McpListItem&)>;
 
+/// How one MCP task runs (a tools/call of an `async` tool that a client offering
+/// the 2026-07-28 Tasks extension made), as the host that embeds flAPI wants it
+/// (flapi::Embedder::Options::mcp_task_hooks). Both members may be empty.
+struct McpTaskHooks {
+    /// Runs on the task's worker thread in place of the tool call, with the
+    /// task's id. `run` is the tool call: it returns the result envelope (what a
+    /// synchronous tools/call answers with). Call it at most once, on this
+    /// thread, and return what it returns, or throw (the task then fails with
+    /// the exception's text). Empty: flAPI calls `run` itself.
+    std::function<std::string(const std::string& task_id, const std::function<std::string()>& run)> around;
+    /// Asked when tasks/cancel cancels the task while its work runs (not while
+    /// it waits in the queue, and not at shutdown), with the task's id, on the
+    /// thread that cancels, before flAPI interrupts the task's query. A
+    /// non-empty answer becomes the task's `statusMessage`, in the tasks/cancel
+    /// answer and in tasks/get from then on: why it does not stop at once, for
+    /// instance. It may run while `around` runs: it must be
+    /// thread-safe against it. An exception counts as an empty answer (logged).
+    std::function<std::string(const std::string& task_id)> on_cancel;
+};
+
+/// Asked on the request thread of a tools/call that becomes a task, after the
+/// host's authorize_mcp_call allowed it and before the task is queued, with the
+/// tool's name and the caller (the task's owner, as tasks/get checks it). What
+/// the host knows about the call on that thread (a thread-local its authorizer
+/// set, say) it captures in the hooks it returns. An exception refuses the call
+/// with -32603 "Internal error: the host could not start the task" (its text is
+/// logged, not sent) and no task is created.
+using McpTaskHooksFactory = std::function<McpTaskHooks(const std::string& tool_name, const std::string& principal)>;
+
 }  // namespace flapi

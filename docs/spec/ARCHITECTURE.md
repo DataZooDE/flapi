@@ -289,7 +289,8 @@ flAPI can be extended through:
    (the host may also decide every MCP request but listing and negotiation, knowing the caller,
    arguments and endpoint: `Options::authorize_mcp_call`, alone in place of flAPI's
    `allowed-roles` checks with `Options::host_authorizes_mcp_calls`; show each caller only the
-   tools, resources and prompts it may use with `Options::mcp_list_filter`; and keep flAPI's tasks, cloud secrets and
+   tools, resources and prompts it may use with `Options::mcp_list_filter`; run each MCP task inside its own code on the
+   worker thread, and explain a cancel that cannot stop the work, with `Options::mcp_task_hooks`; and keep flAPI's tasks, cloud secrets and
    service routes out of its instance and listener). `Embedder::reloadEndpoints()` switches the
    running server to the endpoint files as they are now (a host installing a tool pack): validated
    whole, then one swap of the copy-on-write endpoint table, each request finishing on the table it

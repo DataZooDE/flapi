@@ -86,6 +86,8 @@ public:
     void setCallAuthorizer(McpCallAuthorizer authorizer, bool only_authorization = false);
     // Embedder::Options::public_tool_error, handed to the tool handler.
     void setPublicToolError(std::function<std::string(const std::string&, const std::string&)> publisher);
+    // Embedder::Options::mcp_task_hooks. Set once, before the server starts serving.
+    void setTaskHooks(McpTaskHooksFactory factory);
     /**
      * The embedding host's per-caller listing filter
      * (flapi::Embedder::Options::mcp_list_filter), asked about every item of
@@ -302,6 +304,7 @@ private:
     bool host_authorizes_calls_ = false;
     // Which items a listing shows to a caller (Embedder::Options::mcp_list_filter).
     McpListFilter list_filter_;
+    McpTaskHooksFactory task_hooks_;
     std::unique_ptr<MCPTaskManager> task_manager_;
     int port_ = 8080;
 

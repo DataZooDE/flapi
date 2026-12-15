@@ -96,6 +96,10 @@ void MCPRouteHandlers::setListFilter(McpListFilter filter) {
     list_filter_ = std::move(filter);
 }
 
+void MCPRouteHandlers::setTaskHooks(McpTaskHooksFactory factory) {
+    task_hooks_ = std::move(factory);
+}
+
 std::optional<std::string> MCPRouteHandlers::authorizeMCPEntity(
     const crow::request& http_req,
     const std::optional<std::vector<std::string>>& allowed_roles,
@@ -1685,6 +1689,9 @@ crow::json::wvalue MCPRouteHandlers::taskToJson(const MCPTaskManager::Task& task
     }
     t["pollIntervalMs"] = static_cast<int64_t>(task.poll_interval_ms);
     t["ttlMs"] = static_cast<int64_t>(task.ttl_ms);
+    if (!task.status_message.empty()) {
+        t["statusMessage"] = task.status_message;
+    }
     return t;
 }
 
@@ -1755,6 +1762,12 @@ MCPResponse MCPRouteHandlers::handleTasksCancelRequest(const MCPRequest& request
         crow::json::wvalue result;
         result["taskId"] = task_id;
         result["status"] = "cancelling";
+        // Why the task may not stop at once, as the host said (McpTaskHooks::on_cancel).
+        MCPTaskManager::Task task;
+        bool found = false;
+        if (task_manager_->get(task_id, principal, task, found) && !task.status_message.empty()) {
+            result["statusMessage"] = task.status_message;
+        }
         response.result = result.dump();
     } catch (const std::exception& e) {
         response.error = formatJsonRpcError(-32603, "tasks/cancel error: " + std::string(e.what()));
@@ -2055,6 +2068,24 @@ MCPResponse MCPRouteHandlers::handleToolsCallRequest(const MCPRequest& request, 
                     if (pit != tool_request.context.end() && !pit->second.empty()) {
                         principal = pit->second;
                     }
+                    // The host's part in the task (Embedder::Options::mcp_task_hooks),
+                    // asked here, on the thread its authorizer ran on.
+                    McpTaskHooks hooks;
+                    if (task_hooks_) {
+                        try {
+                            hooks = task_hooks_(tool_name, principal);
+                        } catch (const std::exception& e) {
+                            CROW_LOG_ERROR << "the host could not start a task for " << clientText(tool_name) << ": "
+                                           << e.what();
+                            response.error = formatJsonRpcError(-32603, "Internal error: the host could not start the task");
+                            return response;
+                        } catch (...) {
+                            CROW_LOG_ERROR << "the host could not start a task for " << clientText(tool_name);
+                            response.error = formatJsonRpcError(-32603, "Internal error: the host could not start the task");
+                            return response;
+                        }
+                    }
+                    const std::string new_task_id = MCPTaskManager::newTaskId();
                     // The work runs the tool and serializes the same envelope a
                     // synchronous call would (content + structuredContent, or an
                     // isError text block on failure).
@@ -2063,7 +2094,8 @@ MCPResponse MCPRouteHandlers::handleToolsCallRequest(const MCPRequest& request, 
                     // call was authorized against, not on whatever a reload has
                     // published since.
                     auto work = [handler, tool_request, cm = config_manager_,
-                                 table = config_manager_->endpointsSnapshot()](
+                                 table = config_manager_->endpointsSnapshot(), around = hooks.around,
+                                 new_task_id](
                                     const std::atomic<bool>&,
                                     const MCPTaskManager::SetInterrupt& set_interrupt) -> std::string {
                         ConfigManager::EndpointTablePin endpoint_pin(*cm, table);
@@ -2074,19 +2106,27 @@ MCPResponse MCPRouteHandlers::handleToolsCallRequest(const MCPRequest& request, 
                         set_interrupt([tid = std::this_thread::get_id()]() {
                             interruptActiveExecutor(tid);
                         });
-                        auto r = handler->executeTool(tool_request);
-                        if (r.success) {
-                            return toolSuccessResultJson(r.result, r.metadata);
-                        }
-                        mcp::ContentResponse cr;
-                        cr.addText(r.error_message);
-                        cr.setError(true);
-                        return cr.toJson().dump();
+                        const std::function<std::string()> run = [&]() -> std::string {
+                            auto r = handler->executeTool(tool_request);
+                            if (r.success) {
+                                return toolSuccessResultJson(r.result, r.metadata);
+                            }
+                            mcp::ContentResponse cr;
+                            cr.addText(r.error_message);
+                            cr.setError(true);
+                            return cr.toJson().dump();
+                        };
+                        return around ? around(new_task_id, run) : run();
                     };
+                    MCPTaskManager::OnCancel on_cancel;
+                    if (hooks.on_cancel) {
+                        on_cancel = [ask = hooks.on_cancel, new_task_id]() { return ask(new_task_id); };
+                    }
 
                     std::string task_id = task_manager_->submit(
                         tool_name, principal,
-                        mcp_cfg.tasks_default_ttl_ms, mcp_cfg.tasks_poll_interval_ms, work);
+                        mcp_cfg.tasks_default_ttl_ms, mcp_cfg.tasks_poll_interval_ms, work,
+                        std::move(on_cancel), new_task_id);
                     if (task_id.empty()) {
                         response.error = formatJsonRpcError(-32603,
                             "Task queue is full; retry shortly");
