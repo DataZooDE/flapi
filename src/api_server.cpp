@@ -116,6 +116,7 @@ APIServer::APIServer(std::shared_ptr<ConfigManager> cm,
     if (mcpRouteHandlers) {
         mcpRouteHandlers->setCallAuthorizer(std::move(host.authorize_mcp_call), host.host_authorizes_mcp_calls);
         mcpRouteHandlers->setPublicToolError(std::move(host.public_tool_error));
+        mcpRouteHandlers->setTaskHooks(std::move(host.mcp_task_hooks));
         mcpRouteHandlers->setListFilter(std::move(host.mcp_list_filter));
     } else if (host.authorize_mcp_call || host.mcp_list_filter) {
         // The host asked to decide every MCP call or listing; without the handlers there are none to decide.

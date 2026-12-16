@@ -50,6 +50,8 @@ struct APIServerHostOptions {
     std::optional<std::vector<std::string>> cors_allow_origins;
     /// Asked about a failed MCP tool call (Embedder::Options::public_tool_error).
     std::function<std::string(const std::string&, const std::string&)> public_tool_error;
+    /// How MCP tasks run (Embedder::Options::mcp_task_hooks).
+    McpTaskHooksFactory mcp_task_hooks;
 };
 
 class ConfigService;   // forward declaration

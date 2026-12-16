@@ -128,6 +128,13 @@ public:
         /// `flapi_mcp_tasks` table on the host's instance, so they survive a
         /// restart. Off: tasks live in memory only and flAPI creates no table.
         bool persist_mcp_tasks = true;
+        /// Lets the host run each MCP task (an `async` tool's call as a task)
+        /// inside its own code on the worker thread, and explain a cancel that
+        /// cannot stop the work at once (see McpTaskHooks and
+        /// McpTaskHooksFactory). Asked once per task, on the request thread
+        /// that submits it, after authorize_mcp_call allowed the call. Empty:
+        /// tasks run as before.
+        McpTaskHooksFactory mcp_task_hooks;
         /// Turn AWS, GCS and Azure credentials found in the environment into
         /// DuckDB secrets (`zz_flapi_s3`, ...) on the host's instance, as the
         /// `flapi` server does. Off: flAPI neither reads those variables nor

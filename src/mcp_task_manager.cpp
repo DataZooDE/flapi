@@ -2,6 +2,7 @@
 
 #include "runtime_metrics.hpp"
 
+#include <cstdio>
 #include <iomanip>
 #include <random>
 #include <sstream>
@@ -183,9 +184,11 @@ void MCPTaskManager::sweepExpiredLocked() {
 }
 
 std::string MCPTaskManager::submit(const std::string& tool_name, const std::string& principal,
-                                   int64_t ttl_ms, int64_t poll_interval_ms, Work work) {
+                                   int64_t ttl_ms, int64_t poll_interval_ms, Work work,
+                                   OnCancel on_cancel, std::string task_id) {
     auto entry = std::make_shared<Entry>();
-    entry->task.task_id = newTaskId();
+    entry->task.task_id = task_id.empty() ? newTaskId() : std::move(task_id);
+    entry->on_cancel = std::move(on_cancel);
     entry->task.tool_name = tool_name;
     entry->task.principal = principal;
     entry->task.status = Status::Working;
@@ -305,17 +308,41 @@ bool MCPTaskManager::get(const std::string& task_id, const std::string& principa
 }
 
 bool MCPTaskManager::cancel(const std::string& task_id, const std::string& principal) {
-    std::unique_lock<std::mutex> lock(mu_);
-    auto it = tasks_.find(task_id);
-    if (it == tasks_.end() || it->second->task.principal != principal) {
-        return false;
+    std::shared_ptr<Entry> entry;
+    OnCancel on_cancel;
+    {
+        std::unique_lock<std::mutex> lock(mu_);
+        auto it = tasks_.find(task_id);
+        if (it == tasks_.end() || it->second->task.principal != principal) {
+            return false;
+        }
+        entry = it->second;
+        entry->cancelled.store(true);
+        // Only a task whose work runs is asked why it may not stop at once.
+        if (entry->interrupt && entry->task.status == Status::Working) {
+            on_cancel = entry->on_cancel;
+        }
     }
-    it->second->cancelled.store(true);
-    // Preemptively interrupt a running query if the task published a hook;
-    // otherwise the worker flips a queued task on its pre-check, and a running
-    // task without a hook is caught cooperatively when its work returns.
-    if (it->second->interrupt) {
-        it->second->interrupt();
+    std::string message;
+    if (on_cancel) {
+        try {
+            message = on_cancel();
+        } catch (const std::exception& e) {
+            fprintf(stderr, "[flapi] MCP task %s: on_cancel failed: %s\n", task_id.c_str(), e.what());
+        } catch (...) {
+            fprintf(stderr, "[flapi] MCP task %s: on_cancel failed\n", task_id.c_str());
+        }
+    }
+    std::unique_lock<std::mutex> lock(mu_);
+    if (!message.empty() && entry->task.status == Status::Working) {
+        entry->task.status_message = std::move(message);
+    }
+    // Preemptively interrupt a running query if the task published a hook (and
+    // has not finished since: the worker clears it under this lock); otherwise
+    // the worker flips a queued task on its pre-check, and a running task
+    // without a hook is caught cooperatively when its work returns.
+    if (entry->interrupt) {
+        entry->interrupt();
     }
     return true;
 }

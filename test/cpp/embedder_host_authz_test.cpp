@@ -659,3 +659,170 @@ TEST_CASE("paginated listings page over the filtered items", "[embedder][mcp_lis
     std::sort(alice.begin(), alice.end());
     CHECK(alice == std::vector<std::string>{"admin_a", "admin_c", "admin_e", "open_b", "open_d"});
 }
+
+// flapi::Embedder::Options::mcp_task_hooks: the host runs each MCP task inside
+// its own code on the worker thread, with what its authorizer learnt on the
+// request thread, and explains a cancel that cannot stop the work at once.
+namespace {
+
+thread_local std::string t_admitted;   // what the host's authorizer knows, on its thread
+
+struct TaskHost {
+    std::mutex mutex;
+    std::vector<std::string> made;     // "<tool> <principal> <admitted on the request thread>"
+    std::vector<std::string> ran;      // "<task id> <admitted on the worker thread> <same thread as the request?>"
+    std::vector<std::string> cancels;  // task ids
+    std::thread::id request_thread;
+
+    McpCallAuthorizer authorizer() {
+        return [this](const McpCall& call) -> std::optional<McpCallRefusal> {
+            t_admitted = call.method + ":" + call.name;
+            std::lock_guard<std::mutex> lock(mutex);
+            request_thread = std::this_thread::get_id();
+            return std::nullopt;
+        };
+    }
+    McpTaskHooksFactory hooks(std::string cancel_answer) {
+        return [this, cancel_answer](const std::string& tool, const std::string& principal) {
+            if (tool == "async_refused_by_host") {
+                throw std::runtime_error("no task for this one");
+            }
+            const auto admitted = t_admitted;   // captured on the request thread
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                made.push_back(tool + " " + principal + " " + admitted);
+            }
+            McpTaskHooks h;
+            h.around = [this, admitted](const std::string& task_id, const std::function<std::string()>& run) {
+                t_admitted = admitted;
+                const bool other_thread = std::this_thread::get_id() != request_thread;
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    ran.push_back(task_id + " " + t_admitted + " " + (other_thread ? "worker" : "request"));
+                }
+                auto out = run();
+                t_admitted.clear();
+                return out;
+            };
+            h.on_cancel = [this, cancel_answer](const std::string& task_id) {
+                std::lock_guard<std::mutex> lock(mutex);
+                cancels.push_back(task_id);
+                return cancel_answer;
+            };
+            return h;
+        };
+    }
+};
+
+void addSlowTask(Fixture& fx) {
+    fx.config.writeSqlTemplate("slow.sql", "SELECT count(*) AS n FROM range(100000000000)");
+    fx.config.writeEndpoint("async_slow.yaml",
+                            "mcp-tool:\n  name: async_slow\n  description: Runs for minutes, as a task\n"
+                            "  allowed-roles: [admin]\n  async: true\n"
+                            "template-source: slow.sql\nconnection:\n  - host\n");
+    fx.config.writeEndpoint("async_refused_by_host.yaml",
+                            "mcp-tool:\n  name: async_refused_by_host\n  description: The host starts no task\n"
+                            "  allowed-roles: [admin]\n  async: true\n"
+                            "template-source: whoami.sql\nconnection:\n  - host\n");
+}
+
+}  // namespace
+
+TEST_CASE("mcp_task_hooks runs a task inside the host's code on the worker thread", "[embedder][mcp_task_hooks]") {
+    Fixture fx;
+    addSlowTask(fx);
+    TaskHost host;
+    Embedder::Options options;
+    options.authorize_mcp_call = host.authorizer();
+    options.mcp_task_hooks = host.hooks("");
+    Served served(fx.config.configPath(), options);
+
+    const auto submitted = served.modern("tools/call", "async_admin", R"("name":"async_admin","arguments":{})", kAlice);
+    INFO(submitted.body);
+    REQUIRE(submitted.json["result"].has("task"));
+    const std::string task_id = submitted.json["result"]["task"]["taskId"].s();
+    const auto done = served.callToolAsTask("async_admin", kAlice);
+    INFO(done.body);
+    CHECK(std::string(done.json["result"]["task"]["status"].s()) == "completed");
+    CHECK_THAT(done.body, ContainsSubstring("alice"));
+
+    std::lock_guard<std::mutex> lock(host.mutex);
+    REQUIRE(host.made.size() == 2);
+    CHECK(host.made[0] == "async_admin alice tools/call:async_admin");
+    REQUIRE(host.ran.size() == 2);
+    CHECK(std::find(host.ran.begin(), host.ran.end(), task_id + " tools/call:async_admin worker") != host.ran.end());
+    CHECK(host.cancels.empty());
+}
+
+TEST_CASE("mcp_task_hooks: on_cancel's answer is the task's statusMessage", "[embedder][mcp_task_hooks]") {
+    Fixture fx;
+    addSlowTask(fx);
+    TaskHost host;
+    Embedder::Options options;
+    options.authorize_mcp_call = host.authorizer();
+
+    auto start = [&](Served& served) {
+        const auto submitted = served.modern("tools/call", "async_slow", R"("name":"async_slow","arguments":{})", kAlice);
+        INFO(submitted.body);
+        REQUIRE(submitted.json["result"].has("task"));
+        const std::string id = submitted.json["result"]["task"]["taskId"].s();
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));   // its query runs
+        return id;
+    };
+    auto until_ended = [](Served& served, const std::string& id) {
+        for (int i = 0; i < 200; ++i) {
+            auto polled = served.modern("tasks/get", id, R"("taskId":")" + id + R"(")", kAlice);
+            if (std::string(polled.json["result"]["task"]["status"].s()) != "working") {
+                return polled;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        FAIL("the task did not end");
+        return Reply{};
+    };
+
+    SECTION("a non-empty answer is shown by tasks/cancel and tasks/get") {
+        options.mcp_task_hooks = host.hooks("HOST-202 still waiting for the backend: it ends when the backend answers");
+        Served served(fx.config.configPath(), options);
+        const auto id = start(served);
+        const auto cancelled = served.modern("tasks/cancel", id, R"("taskId":")" + id + R"(")", kAlice);
+        INFO(cancelled.body);
+        CHECK(std::string(cancelled.json["result"]["status"].s()) == "cancelling");
+        CHECK(std::string(cancelled.json["result"]["statusMessage"].s()) ==
+              "HOST-202 still waiting for the backend: it ends when the backend answers");
+        const auto ended = until_ended(served, id);
+        INFO(ended.body);
+        CHECK(std::string(ended.json["result"]["task"]["status"].s()) == "cancelled");
+        CHECK(std::string(ended.json["result"]["task"]["statusMessage"].s()) ==
+              "HOST-202 still waiting for the backend: it ends when the backend answers");
+        std::lock_guard<std::mutex> lock(host.mutex);
+        CHECK(host.cancels == std::vector<std::string>{id});
+    }
+    SECTION("an empty answer adds nothing") {
+        options.mcp_task_hooks = host.hooks("");
+        Served served(fx.config.configPath(), options);
+        const auto id = start(served);
+        const auto cancelled = served.modern("tasks/cancel", id, R"("taskId":")" + id + R"(")", kAlice);
+        INFO(cancelled.body);
+        CHECK_FALSE(cancelled.json["result"].has("statusMessage"));
+        const auto ended = until_ended(served, id);
+        CHECK(std::string(ended.json["result"]["task"]["status"].s()) == "cancelled");
+        CHECK_FALSE(ended.json["result"]["task"].has("statusMessage"));
+    }
+}
+
+TEST_CASE("mcp_task_hooks: a factory that throws starts no task", "[embedder][mcp_task_hooks]") {
+    Fixture fx;
+    addSlowTask(fx);
+    TaskHost host;
+    Embedder::Options options;
+    options.authorize_mcp_call = host.authorizer();
+    options.mcp_task_hooks = host.hooks("");
+    Served served(fx.config.configPath(), options);
+    const auto reply = served.modern("tools/call", "async_refused_by_host",
+                                     R"("name":"async_refused_by_host","arguments":{})", kAlice);
+    INFO(reply.body);
+    CHECK(reply.hasError());
+    CHECK(reply.errorMessage() == "Internal error: the host could not start the task");
+    CHECK_THAT(reply.body, !ContainsSubstring("no task for this one"));
+}

@@ -2,6 +2,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <stdexcept>
+#include <string>
 #include <thread>
 
 #include "mcp_task_manager.hpp"
@@ -133,6 +135,76 @@ TEST_CASE("MCPTaskManager: queue backpressure returns an empty id", "[mcp][tasks
     REQUIRE_FALSE(id2.empty());
     REQUIRE(id3.empty());
     release.store(true);
+}
+
+TEST_CASE("MCPTaskManager: on_cancel's answer becomes the status message of a running task", "[mcp][tasks]") {
+    MCPTaskManager m(1, 16);
+    std::atomic<bool> interrupted{false};
+    std::atomic<bool> release{false};
+    std::atomic<int> asked{0};
+    // The work cannot stop at once: it ignores the interrupt until released, the
+    // way a call that is waiting for a remote system does.
+    auto id = m.submit(
+        "tool", "alice", 60000, 100,
+        [&](const std::atomic<bool>&, const MCPTaskManager::SetInterrupt& set_interrupt) {
+            set_interrupt([&interrupted]() { interrupted.store(true); });
+            while (!release.load()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            return std::string("{}");
+        },
+        [&]() {
+            asked++;
+            // asked before the interrupt fires
+            return interrupted.load() ? std::string("too late") : std::string("waits for the remote system");
+        },
+        "task_00000000000000000000000000000042");
+    REQUIRE(id == "task_00000000000000000000000000000042");
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    REQUIRE(m.cancel(id, "alice"));
+    REQUIRE(asked.load() == 1);
+    REQUIRE(interrupted.load());
+    MCPTaskManager::Task t;
+    bool found = false;
+    REQUIRE(m.get(id, "alice", t, found));
+    REQUIRE(t.status == Status::Working);
+    REQUIRE(t.status_message == "waits for the remote system");
+    release.store(true);
+    REQUIRE(waitFor(m, id, "alice", Status::Cancelled, 3000));
+    REQUIRE(m.get(id, "alice", t, found));
+    REQUIRE(t.status_message == "waits for the remote system");
+    // once the task has ended, a cancel asks nothing more
+    REQUIRE(m.cancel(id, "alice"));
+    REQUIRE(asked.load() == 1);
+}
+
+TEST_CASE("MCPTaskManager: on_cancel is not asked for a queued task, nor by another principal", "[mcp][tasks]") {
+    MCPTaskManager m(1, 16);
+    std::atomic<bool> release{false};
+    std::atomic<int> asked{0};
+    auto blocker = [&release](const std::atomic<bool>& cancelled, const MCPTaskManager::SetInterrupt&) {
+        while (!release.load() && !cancelled.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        return std::string("{}");
+    };
+    const auto ask = [&asked]() -> std::string {
+        asked++;
+        throw std::runtime_error("the host failed");   // counts as no answer
+    };
+    auto running = m.submit("t", "alice", 60000, 100, blocker, ask);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    auto queued = m.submit("t", "alice", 60000, 100, blocker, ask);
+    REQUIRE_FALSE(m.cancel(queued, "mallory"));
+    REQUIRE(m.cancel(queued, "alice"));
+    REQUIRE(asked.load() == 0);   // the queued task's work never ran: nothing to explain
+    release.store(true);
+    REQUIRE(waitFor(m, queued, "alice", Status::Cancelled, 3000));
+    REQUIRE(waitFor(m, running, "alice", Status::Completed, 3000));
+    MCPTaskManager::Task t;
+    bool found = false;
+    REQUIRE(m.get(queued, "alice", t, found));
+    REQUIRE(t.status_message.empty());
 }
 
 } // namespace test

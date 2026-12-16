@@ -44,6 +44,9 @@ public:
         int64_t poll_interval_ms = 0;
         std::string result_json;  // MCP tool result envelope, when Completed
         std::string error_message; // when Failed
+        // An OnCancel answer, given while the task still worked (tasks/get's
+        // statusMessage). Not persisted: a restart fails a working task anyway.
+        std::string status_message;
     };
 
     // A running task registers an interrupt closure through this callback so the
@@ -69,13 +72,26 @@ public:
     // recreated empty each start. A null exec disables persistence entirely.
     using SqlExec = std::function<std::vector<std::map<std::string, std::string>>(const std::string&)>;
 
+    // Asked by cancel() when the task's work runs (it has published its
+    // interrupt), before that interrupt fires, on the cancelling thread and
+    // outside the manager's lock. A non-empty answer becomes the task's
+    // status_message while it still works: why it does not stop at once, say.
+    // An exception counts as an empty answer.
+    using OnCancel = std::function<std::string()>;
+
     MCPTaskManager(size_t workers, size_t queue_depth, SqlExec sql_exec = nullptr);
     ~MCPTaskManager();
 
     // Submit work; returns the new task_id, or empty string if the queue is
     // full (backpressure — the caller should fall back to synchronous or error).
+    // `task_id`: the id to use (from newTaskId(), so that the work can know it);
+    // empty: a new one.
     std::string submit(const std::string& tool_name, const std::string& principal,
-                       int64_t ttl_ms, int64_t poll_interval_ms, Work work);
+                       int64_t ttl_ms, int64_t poll_interval_ms, Work work,
+                       OnCancel on_cancel = nullptr, std::string task_id = {});
+
+    // A fresh task id ("task_" + 32 hex digits).
+    static std::string newTaskId();
 
     // Snapshot a task if it exists and belongs to `principal`. `found` is set
     // true when a task with that id exists at all (even if owned by another
@@ -98,11 +114,11 @@ private:
         // finishes; guarded by the manager mutex (mu_). Empty when the task is
         // queued or already terminal.
         std::function<void()> interrupt;
+        OnCancel on_cancel;
     };
 
     void workerLoop();
     void sweepExpiredLocked();
-    static std::string newTaskId();
 
     // Stamps finished_at and records the end-to-end latency. Caller holds mu_.
     void markFinishedLocked(Entry& entry);
