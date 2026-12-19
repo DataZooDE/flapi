@@ -368,6 +368,8 @@ add_library(flapi-lib STATIC
     src/database_manager_cache_adapter.cpp
     src/duckdb_embed_fs.cpp
     src/config_loader.cpp
+    src/dashboard_loader.cpp
+    src/dashboard_executor.cpp
     src/endpoint_repository.cpp
     src/config_manager.cpp
     src/config_service.cpp

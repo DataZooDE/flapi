@@ -332,8 +332,11 @@ Real `tools/call` result (trimmed):
   typed params are `?` in `rendered_sql` with their values in `bindings`, and `parameters`
   are typed (`3`, not `"3"`). `structuredContent` holds the same preview object without `rows` or `row_count`.
   The SQL is withheld if it would expose a secret too short to redact.
-- Other methods: `resources/list`, `resources/read` (`{"uri":"flapi://segment_summary"}`),
-  `prompts/list`, `prompts/get` (`{"name":..,"arguments":{..}}`), `ping`,
+- Other methods: `resources/list`, `resources/read` (`{"uri":"flapi://segment_summary"}` or
+  `flapi://dashboards/<id>` for a `dashboard:` config), `tools/call` on `dashboard_panel`
+  (`{"dashboard":"<id>","panel":"<name>","view":{"tab":...,"vars":{...}},"page":{"limit":...,"offset":...}}`,
+  which returns `{columns, rows, roles, title, subtitle, row_count, truncated}` in
+  `structuredContent`), `prompts/list`, `prompts/get` (`{"name":..,"arguments":{..}}`), `ping`,
   `logging/setLevel`, `completion/complete`.
 
 Async tasks (modern 2026-07-28 era, headers, `tasks/get`, `tasks/cancel`), error codes and a

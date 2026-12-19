@@ -1294,6 +1294,17 @@ Arguments are passed in the `prompts/get` request and substituted into the templ
 
 ---
 
+## 7A. Dashboards (`dashboard:` & `dashboard_panel`)
+
+Dashboard YAML files discovered under `template.path` or `<base_path>/dashboards/` are planned and linted at startup, `--validate-config`, and reload via the DuckDB dashboard planner contract ([dashboards-contract.md](./spec/components/dashboards-contract.md)).
+
+- **Describing resources (`flapi://dashboards/<id>`)**: Listed in `resources/list` and served via `resources/read` (`application/json`) containing `{id, tabs, panels (name, title, subtitle, roles), vars, view_schema}` without SQL or row data. Respects `dashboard.allowed-roles`.
+- **`dashboard_panel` tool**: Listed in `tools/list` whenever at least one dashboard is loaded. Accepts `{dashboard, panel, view?: {tab?, vars?, selection?}, page?: {limit?, offset?}}` and returns `structuredContent = {columns, rows, roles, title, subtitle, row_count, truncated}` preserving exact SQL column order.
+
+> **Implementation:** `src/dashboard_loader.cpp`, `src/dashboard_executor.cpp`, `src/mcp_route_handlers.cpp` | **Tests:** `test/cpp/dashboard_loader_test.cpp`, `test/integration/test_dashboards_config.py`, `test/integration/test_dashboards_panel_tool.py`
+
+---
+
 ## 8. Authentication
 
 ### 8.1 Basic Auth

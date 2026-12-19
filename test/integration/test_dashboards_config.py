@@ -117,14 +117,14 @@ def _write_dashboard_project(
         script_flags.append("-- BROKEN_PANEL_TOKEN")
     if warn_lint:
         script_flags.append("-- WARN_UNNAMED_PANEL")
-    with open(os.path.join(dash_dir, "carrier-decision.sql"), "w") as f:
+    with open(os.path.join(sqls, "carrier-decision.sql"), "w") as f:
         f.write(
             "-- @vars route strategy\n"
             + "\n".join(script_flags)
             + "\nSELECT carrier, on_time_pct, delay_hours FROM shipments;\n"
         )
 
-    with open(os.path.join(dash_dir, "carrier-decision.yaml"), "w") as f:
+    with open(os.path.join(sqls, "carrier-decision.yaml"), "w") as f:
         f.write(
             "dashboard:\n"
             "  id: carrier-decision\n"
@@ -135,6 +135,18 @@ def _write_dashboard_project(
             "  max-rows: 100\n"
             "  redact-columns: [margin_secret]\n"
         )
+
+    if not broken_lint:
+        with open(os.path.join(dash_dir, "regional-overview.sql"), "w") as f:
+            f.write("SELECT route, count(*) AS total_carriers FROM shipments GROUP BY route;\n")
+        with open(os.path.join(dash_dir, "regional-overview.yaml"), "w") as f:
+            f.write(
+                "dashboard:\n"
+                "  id: regional-overview\n"
+                "  source: regional-overview.sql\n"
+                "  connection: [ncr]\n"
+                "  vars: [route]\n"
+            )
 
     cfg_path = os.path.join(dirpath, "flapi.yaml")
     init_escaped = init_path.replace("'", "''")
@@ -204,11 +216,12 @@ class TestDashboardConfig:
                         time.sleep(0.2)
                 assert proc.poll() is None, open(log_path).read()
 
-                # 1. resources/list includes flapi://dashboards/carrier-decision
+                # 1. resources/list includes both template.path and dashboards/ dir dashboards
                 rlist = _rpc(base_url, "resources/list")
                 assert rlist.status_code == 200, rlist.text
                 uris = [r["uri"] for r in rlist.json()["result"]["resources"]]
                 assert "flapi://dashboards/carrier-decision" in uris
+                assert "flapi://dashboards/regional-overview" in uris
 
                 # 2. resources/read returns tabs, panels, roles, vars (filtered), view_schema; never row data
                 rread = _rpc(base_url, "resources/read", {"uri": "flapi://dashboards/carrier-decision"})
@@ -245,12 +258,13 @@ class TestDashboardConfig:
                 t.start()
                 assert ready_evt.wait(timeout=5)
 
-                with open(os.path.join(tmpdir, "dashboards", "carrier-decision.sql"), "w") as f:
+                with open(os.path.join(tmpdir, "sqls", "carrier-decision.sql"), "w") as f:
                     f.write("-- UPDATED_DASH_V2\nSELECT 1;\n")
 
                 rel = requests.post(
-                    f"{base_url}/api/v1/_config/reload",
-                    headers={"X-Config-Token": CONFIG_TOKEN},
+                    f"{base_url}/api/v1/_config/endpoints/reload-file",
+                    headers={"X-Config-Token": CONFIG_TOKEN, "Content-Type": "application/json"},
+                    json={"file": "sqls/carrier-decision.yaml"},
                     timeout=10,
                 )
                 assert rel.status_code == 200, rel.text

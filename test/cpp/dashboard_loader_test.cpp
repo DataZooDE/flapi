@@ -92,7 +92,7 @@ TEST_CASE("DashboardLoader: planAndLint enforces contract, fails on lint errors,
             if (sql.find("anofox_lint_dashboard") != std::string::npos) {
                 return R"([{"severity":"warning","panel":"unnamed_1","message":"panel addressed by position"}])";
             }
-            return R"({
+            return R"JSON({
                 "version": "1.0",
                 "setup_sql": "CREATE TEMP TABLE t AS SELECT 'north' AS route, 95.5 AS pct",
                 "tabs": [{
@@ -110,7 +110,7 @@ TEST_CASE("DashboardLoader: planAndLint enforces contract, fails on lint errors,
                     {"name": "route", "type": "string", "default": "north", "options": ["north", "south"]},
                     {"name": "secret_var", "type": "string", "default": "x", "options": ["x"]}
                 ]
-            })";
+            })JSON";
         };
         DashboardLoader::planAndLint(cfg, query_fn);
         REQUIRE(cfg.planned);
@@ -146,8 +146,8 @@ connections:
 )");
     auto cm = std::make_shared<ConfigManager>(tmp.dir / "flapi.yaml");
     cm->loadConfig();
-    DatabaseManager db;
-    db.initializeDBManagerFromConfig(cm);
+    auto db = std::make_shared<DatabaseManager>();
+    db->initializeDBManagerFromConfig(cm);
 
     DashboardConfig dash;
     dash.id = "carrier-decision";
@@ -179,7 +179,7 @@ connections:
 
     SECTION("unauthorized caller gets 403") {
         auto args = crow::json::load(R"({"dashboard":"carrier-decision","panel":"carrier_perf"})");
-        auto res = DashboardExecutor::execute(dash, args, {"viewer"}, /*mcp_auth_enabled=*/true, db);
+        auto res = DashboardExecutor::execute(dash, args, {"viewer"}, /*mcp_auth_enabled=*/true, *db);
         REQUIRE_FALSE(res.success);
         REQUIRE(res.http_status == 403);
     }
@@ -187,7 +187,7 @@ connections:
     SECTION("invalid var option returns 400 / -32602 naming the variable") {
         auto args = crow::json::load(
             R"({"dashboard":"carrier-decision","panel":"carrier_perf","view":{"vars":{"route":"' OR 1=1--"}}})");
-        auto res = DashboardExecutor::execute(dash, args, {"planner"}, true, db);
+        auto res = DashboardExecutor::execute(dash, args, {"planner"}, true, *db);
         REQUIRE_FALSE(res.success);
         REQUIRE(res.http_status == 400);
         REQUIRE(res.error_code == -32602);
@@ -197,7 +197,7 @@ connections:
     SECTION("valid execution shapes max-rows, redacts columns, and preserves SELECT column order") {
         auto args = crow::json::load(
             R"({"dashboard":"carrier-decision","panel":"carrier_perf","view":{"vars":{"route":"EU-US"}}})");
-        auto res = DashboardExecutor::execute(dash, args, {"planner"}, true, db);
+        auto res = DashboardExecutor::execute(dash, args, {"planner"}, true, *db);
         REQUIRE(res.success);
         auto sc = crow::json::load(res.structured_json);
         REQUIRE(sc);
@@ -216,7 +216,7 @@ connections:
         REQUIRE(p1 < p2);
     }
 
-    db.shutdown();
+    db->shutdown();
 }
 
 }  // namespace test

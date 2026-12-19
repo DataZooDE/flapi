@@ -1,0 +1,736 @@
+#include "dashboard_loader.hpp"
+
+#include <crow/logging.h>
+#include <algorithm>
+#include <cctype>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+
+#include "database_manager.hpp"
+#include "path_utils.hpp"
+
+namespace flapi {
+
+namespace {
+
+bool isValidDashboardId(const std::string& id) {
+    if (id.empty()) {
+        return false;
+    }
+    return std::all_of(id.begin(), id.end(), [](unsigned char c) {
+        return std::isalnum(c) || c == '-' || c == '_';
+    });
+}
+
+bool isValidSqlIdentifier(const std::string& name) {
+    if (name.empty()) {
+        return false;
+    }
+    if (!(std::isalpha(static_cast<unsigned char>(name[0])) || name[0] == '_')) {
+        return false;
+    }
+    return std::all_of(name.begin(), name.end(), [](unsigned char c) {
+        return std::isalnum(c) || c == '_';
+    });
+}
+
+std::string resolveScriptPath(const std::string& source,
+                              const std::filesystem::path& yaml_dir,
+                              const std::filesystem::path& project_base_dir,
+                              IFileProvider& file_provider) {
+    if (PathSchemeUtils::IsRemotePath(source) || source.rfind("embed://", 0) == 0) {
+        return source;
+    }
+    const std::filesystem::path src_path(source);
+    if (src_path.is_absolute()) {
+        return src_path.string();
+    }
+
+    auto try_base = [&](const std::filesystem::path& base) -> std::optional<std::string> {
+        if (base.empty()) {
+            return std::nullopt;
+        }
+        const std::string base_str = base.string();
+        if (PathSchemeUtils::IsRemotePath(base_str)) {
+            std::string combined = base_str;
+            if (!combined.empty() && combined.back() != '/') {
+                combined += '/';
+            }
+            combined += source;
+            return combined;
+        }
+        std::filesystem::path candidate = base / src_path;
+        std::error_code ec;
+        auto canonical_candidate = std::filesystem::weakly_canonical(candidate, ec);
+        const std::string candidate_str = ec ? candidate.string() : canonical_candidate.string();
+        if (file_provider.FileExists(candidate_str)) {
+            return candidate_str;
+        }
+        return std::nullopt;
+    };
+
+    if (auto hit = try_base(yaml_dir)) {
+        return *hit;
+    }
+    if (auto hit = try_base(project_base_dir)) {
+        return *hit;
+    }
+    if (!yaml_dir.empty()) {
+        return (yaml_dir / src_path).string();
+    }
+    return (project_base_dir / src_path).string();
+}
+
+std::string jsonScalarToString(const crow::json::rvalue& val) {
+    switch (val.t()) {
+        case crow::json::type::String:
+            return std::string(val.s());
+        case crow::json::type::True:
+            return "true";
+        case crow::json::type::False:
+            return "false";
+        case crow::json::type::Number:
+            return static_cast<std::string>(val);
+        default:
+            return "";
+    }
+}
+
+bool isSupportedContractVersion(const std::string& version) {
+    if (version.empty()) {
+        return false;
+    }
+    return version == "1" || version.rfind("1.", 0) == 0;
+}
+
+std::string executeDuckDBScalar(DatabaseManager& db_manager,
+                                const std::string& sql,
+                                const std::string& script_arg) {
+    duckdb_connection conn = db_manager.getConnection();
+    struct ConnGuard {
+        duckdb_connection c;
+        ~ConnGuard() {
+            if (c) {
+                duckdb_disconnect(&c);
+            }
+        }
+    } conn_guard{conn};
+
+    duckdb_prepared_statement stmt = nullptr;
+    if (duckdb_prepare(conn, sql.c_str(), &stmt) != DuckDBSuccess) {
+        const char* err = stmt ? duckdb_prepare_error(stmt) : nullptr;
+        std::string msg = err ? err : "failed to prepare dashboard contract query";
+        if (stmt) {
+            duckdb_destroy_prepare(&stmt);
+        }
+        throw std::runtime_error(msg);
+    }
+    struct StmtGuard {
+        duckdb_prepared_statement s;
+        ~StmtGuard() {
+            if (s) {
+                duckdb_destroy_prepare(&s);
+            }
+        }
+    } stmt_guard{stmt};
+
+    if (duckdb_bind_varchar_length(stmt, 1, script_arg.data(), script_arg.size()) != DuckDBSuccess) {
+        throw std::runtime_error("failed to bind dashboard SQL script argument");
+    }
+
+    duckdb_result res;
+    if (duckdb_execute_prepared(stmt, &res) != DuckDBSuccess) {
+        const char* err = duckdb_result_error(&res);
+        std::string msg = err ? err : "dashboard contract query failed";
+        duckdb_destroy_result(&res);
+        throw std::runtime_error(msg);
+    }
+    struct ResGuard {
+        duckdb_result* r;
+        ~ResGuard() { duckdb_destroy_result(r); }
+    } res_guard{&res};
+
+    if (duckdb_row_count(&res) == 0 || duckdb_column_count(&res) == 0) {
+        throw std::runtime_error("dashboard contract query returned no rows");
+    }
+    if (duckdb_value_is_null(&res, 0, 0)) {
+        return "";
+    }
+    char* raw = duckdb_value_varchar(&res, 0, 0);
+    if (!raw) {
+        return "";
+    }
+    std::string out(raw);
+    duckdb_free(raw);
+    return out;
+}
+
+}  // namespace
+
+const DashboardPanelDef* DashboardPlan::findPanel(const std::string& panel_name) const {
+    for (const auto& tab : tabs) {
+        for (const auto& panel : tab.panels) {
+            if (panel.name == panel_name) {
+                return &panel;
+            }
+        }
+    }
+    return nullptr;
+}
+
+bool DashboardPlan::hasTab(const std::string& tab_id) const {
+    for (const auto& tab : tabs) {
+        if (tab.id == tab_id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::vector<DashboardVarDef> DashboardConfig::effectiveVars() const {
+    if (vars_allowlist.empty()) {
+        return plan.vars;
+    }
+    std::vector<DashboardVarDef> filtered;
+    for (const auto& allowed : vars_allowlist) {
+        for (const auto& v : plan.vars) {
+            if (v.name == allowed) {
+                filtered.push_back(v);
+                break;
+            }
+        }
+    }
+    return filtered;
+}
+
+crow::json::wvalue buildDashboardViewSchema(const DashboardConfig& dashboard) {
+    crow::json::wvalue schema;
+    schema["type"] = "object";
+    schema["additionalProperties"] = false;
+
+    crow::json::wvalue props;
+    if (!dashboard.plan.tabs.empty()) {
+        crow::json::wvalue tab_schema;
+        tab_schema["type"] = "string";
+        crow::json::wvalue tab_enum = crow::json::wvalue::list();
+        for (std::size_t i = 0; i < dashboard.plan.tabs.size(); ++i) {
+            tab_enum[i] = dashboard.plan.tabs[i].id;
+        }
+        tab_schema["enum"] = std::move(tab_enum);
+        props["tab"] = std::move(tab_schema);
+    }
+
+    crow::json::wvalue vars_schema;
+    vars_schema["type"] = "object";
+    vars_schema["additionalProperties"] = false;
+    crow::json::wvalue var_props = crow::json::wvalue::object();
+    for (const auto& v : dashboard.effectiveVars()) {
+        crow::json::wvalue vp;
+        vp["type"] = v.type.empty() ? "string" : v.type;
+        if (v.has_default) {
+            vp["default"] = v.default_value;
+        }
+        if (!v.options.empty()) {
+            crow::json::wvalue opts = crow::json::wvalue::list();
+            for (std::size_t i = 0; i < v.options.size(); ++i) {
+                opts[i] = v.options[i];
+            }
+            vp["enum"] = std::move(opts);
+        }
+        var_props[v.name] = std::move(vp);
+    }
+    vars_schema["properties"] = std::move(var_props);
+    props["vars"] = std::move(vars_schema);
+
+    crow::json::wvalue sel_schema;
+    sel_schema["type"] = "object";
+    props["selection"] = std::move(sel_schema);
+
+    schema["properties"] = std::move(props);
+    return schema;
+}
+
+std::string serializeDescribingResourceJson(const DashboardConfig& dashboard) {
+    crow::json::wvalue doc;
+    doc["id"] = dashboard.id;
+
+    crow::json::wvalue tabs = crow::json::wvalue::list();
+    for (std::size_t ti = 0; ti < dashboard.plan.tabs.size(); ++ti) {
+        const auto& tab = dashboard.plan.tabs[ti];
+        crow::json::wvalue tab_json;
+        tab_json["id"] = tab.id;
+        tab_json["title"] = tab.title;
+        crow::json::wvalue panels = crow::json::wvalue::list();
+        for (std::size_t pi = 0; pi < tab.panels.size(); ++pi) {
+            const auto& panel = tab.panels[pi];
+            crow::json::wvalue pj;
+            pj["name"] = panel.name;
+            pj["title"] = panel.title;
+            pj["subtitle"] = panel.subtitle;
+            auto roles_r = crow::json::load(panel.roles_json);
+            pj["roles"] = (roles_r && roles_r.t() == crow::json::type::Object)
+                              ? crow::json::wvalue(roles_r)
+                              : crow::json::wvalue::object();
+            panels[pi] = std::move(pj);
+        }
+        tab_json["panels"] = std::move(panels);
+        tabs[ti] = std::move(tab_json);
+    }
+    doc["tabs"] = std::move(tabs);
+
+    const auto vars_list = dashboard.effectiveVars();
+    crow::json::wvalue vars_json = crow::json::wvalue::list();
+    for (std::size_t vi = 0; vi < vars_list.size(); ++vi) {
+        const auto& v = vars_list[vi];
+        crow::json::wvalue vj;
+        vj["name"] = v.name;
+        vj["type"] = v.type;
+        if (v.has_default) {
+            vj["default"] = v.default_value;
+        }
+        crow::json::wvalue opts = crow::json::wvalue::list();
+        for (std::size_t oi = 0; oi < v.options.size(); ++oi) {
+            opts[oi] = v.options[oi];
+        }
+        vj["options"] = std::move(opts);
+        vars_json[vi] = std::move(vj);
+    }
+    doc["vars"] = std::move(vars_json);
+    doc["view_schema"] = buildDashboardViewSchema(dashboard);
+    return doc.dump();
+}
+
+std::string buildDashboardToolDescription(const std::vector<DashboardConfig>& dashboards) {
+    std::ostringstream oss;
+    oss << "Read data rows and column role metadata from a configured dashboard panel. "
+        << "Available dashboards: ";
+    for (std::size_t i = 0; i < dashboards.size(); ++i) {
+        if (i > 0) {
+            oss << "; ";
+        }
+        const auto& d = dashboards[i];
+        oss << d.id << " (panels: ";
+        bool first_panel = true;
+        for (const auto& tab : d.plan.tabs) {
+            for (const auto& p : tab.panels) {
+                if (!first_panel) {
+                    oss << ", ";
+                }
+                first_panel = false;
+                oss << p.name;
+                if (!p.title.empty() && p.title != p.name) {
+                    oss << " [" << p.title << "]";
+                }
+            }
+        }
+        if (first_panel) {
+            oss << "none";
+        }
+        const auto vars = d.effectiveVars();
+        if (!vars.empty()) {
+            oss << "; vars: ";
+            for (std::size_t vi = 0; vi < vars.size(); ++vi) {
+                if (vi > 0) {
+                    oss << ", ";
+                }
+                oss << vars[vi].name;
+            }
+        }
+        oss << ")";
+    }
+    oss << ". Read flapi://dashboards/<id> for full tab/panel/variable schemas.";
+    return oss.str();
+}
+
+crow::json::wvalue buildDashboardPanelInputSchema() {
+    crow::json::wvalue schema;
+    schema["type"] = "object";
+
+    crow::json::wvalue props;
+    crow::json::wvalue dash_prop;
+    dash_prop["type"] = "string";
+    dash_prop["description"] = "Configured dashboard id";
+    props["dashboard"] = std::move(dash_prop);
+
+    crow::json::wvalue panel_prop;
+    panel_prop["type"] = "string";
+    panel_prop["description"] = "Panel name within the dashboard";
+    props["panel"] = std::move(panel_prop);
+
+    crow::json::wvalue view_prop;
+    view_prop["type"] = "object";
+    view_prop["description"] = "Optional view state (tab, vars, selection)";
+    crow::json::wvalue view_props;
+    view_props["tab"]["type"] = "string";
+    view_props["vars"]["type"] = "object";
+    view_props["selection"]["type"] = "object";
+    view_prop["properties"] = std::move(view_props);
+    props["view"] = std::move(view_prop);
+
+    crow::json::wvalue page_prop;
+    page_prop["type"] = "object";
+    page_prop["description"] = "Optional pagination (limit, offset)";
+    crow::json::wvalue page_props;
+    page_props["limit"]["type"] = "integer";
+    page_props["limit"]["minimum"] = 1;
+    page_props["offset"]["type"] = "integer";
+    page_props["offset"]["minimum"] = 0;
+    page_prop["properties"] = std::move(page_props);
+    props["page"] = std::move(page_prop);
+
+    schema["properties"] = std::move(props);
+    crow::json::wvalue req = crow::json::wvalue::list();
+    req[0] = "dashboard";
+    req[1] = "panel";
+    schema["required"] = std::move(req);
+    return schema;
+}
+
+bool DashboardLoader::isDashboardYaml(const YAML::Node& node) {
+    return node && node.IsMap() && node["dashboard"] && node["dashboard"].IsDefined();
+}
+
+DashboardConfig DashboardLoader::parseFromFile(const std::string& yaml_file_path,
+                                               const std::filesystem::path& project_base_dir,
+                                               ExtendedYamlParser& yaml_parser,
+                                               IFileProvider& file_provider) {
+    auto parse_result = yaml_parser.parseFile(yaml_file_path);
+    if (!parse_result.success) {
+        throw std::runtime_error("Failed to parse dashboard YAML '" + yaml_file_path + "': " +
+                                 parse_result.error_message);
+    }
+    std::filesystem::path yaml_dir = std::filesystem::path(yaml_file_path).parent_path();
+    if (PathSchemeUtils::IsRemotePath(yaml_file_path)) {
+        const std::string no_query = PathSchemeUtils::StripQuery(yaml_file_path);
+        const auto slash = no_query.find_last_of('/');
+        yaml_dir = no_query.substr(0, slash == std::string::npos ? 0 : slash) +
+                   yaml_file_path.substr(no_query.size());
+    }
+    return parseFromYaml(parse_result.node, yaml_dir, project_base_dir, yaml_file_path, file_provider);
+}
+
+DashboardConfig DashboardLoader::parseFromYaml(const YAML::Node& root,
+                                               const std::filesystem::path& yaml_dir,
+                                               const std::filesystem::path& project_base_dir,
+                                               const std::string& config_file_path,
+                                               IFileProvider& file_provider) {
+    if (!isDashboardYaml(root)) {
+        throw std::runtime_error("Missing top-level 'dashboard' block in '" + config_file_path + "'");
+    }
+
+    static const std::set<std::string> kKnownTopKeys = {"dashboard"};
+    for (const auto& entry : root) {
+        const std::string k = entry.first.IsScalar() ? entry.first.Scalar() : "<non-scalar>";
+        if (kKnownTopKeys.find(k) == kKnownTopKeys.end()) {
+            throw std::runtime_error("Unknown top-level key '" + k + "' in dashboard config '" +
+                                     config_file_path + "'");
+        }
+    }
+
+    const YAML::Node d = root["dashboard"];
+    if (!d.IsMap()) {
+        throw std::runtime_error("'dashboard' block must be a map in '" + config_file_path + "'");
+    }
+
+    static const std::set<std::string> kKnownDashKeys = {
+        "id", "source", "connection", "allowed-roles", "vars", "max-rows", "redact-columns"
+    };
+    for (const auto& entry : d) {
+        const std::string k = entry.first.IsScalar() ? entry.first.Scalar() : "<non-scalar>";
+        if (kKnownDashKeys.find(k) == kKnownDashKeys.end()) {
+            throw std::runtime_error("Unknown key 'dashboard." + k + "' in '" + config_file_path + "'");
+        }
+    }
+
+    DashboardConfig cfg;
+    cfg.config_file_path = config_file_path;
+
+    if (!d["id"] || !d["id"].IsScalar()) {
+        throw std::runtime_error("Dashboard config '" + config_file_path + "' must define scalar 'dashboard.id'");
+    }
+    cfg.id = d["id"].as<std::string>();
+    if (!isValidDashboardId(cfg.id)) {
+        throw std::runtime_error("Invalid dashboard.id '" + cfg.id + "' in '" + config_file_path +
+                                 "' (use letters, digits, '-' or '_')");
+    }
+
+    if (!d["source"] || !d["source"].IsScalar()) {
+        throw std::runtime_error("Dashboard '" + cfg.id + "' must define scalar 'dashboard.source'");
+    }
+    cfg.source = d["source"].as<std::string>();
+    if (cfg.source.empty()) {
+        throw std::runtime_error("Dashboard '" + cfg.id + "' has empty 'dashboard.source'");
+    }
+
+    if (!d["connection"]) {
+        throw std::runtime_error("Dashboard '" + cfg.id + "' must define 'dashboard.connection'");
+    }
+    if (d["connection"].IsScalar()) {
+        cfg.connections.push_back(d["connection"].as<std::string>());
+    } else if (d["connection"].IsSequence()) {
+        for (const auto& c : d["connection"]) {
+            if (!c.IsScalar()) {
+                throw std::runtime_error("Dashboard '" + cfg.id + "' connection entry must be a string");
+            }
+            cfg.connections.push_back(c.as<std::string>());
+        }
+    } else {
+        throw std::runtime_error("Dashboard '" + cfg.id + "' connection must be a string or sequence");
+    }
+    if (cfg.connections.empty()) {
+        throw std::runtime_error("Dashboard '" + cfg.id + "' must specify at least one connection");
+    }
+
+    if (d["allowed-roles"]) {
+        if (!d["allowed-roles"].IsSequence()) {
+            throw std::runtime_error("Dashboard '" + cfg.id + "' allowed-roles must be a sequence");
+        }
+        std::vector<std::string> roles;
+        for (const auto& r : d["allowed-roles"]) {
+            if (!r.IsScalar()) {
+                throw std::runtime_error("Dashboard '" + cfg.id + "' allowed-roles entries must be strings");
+            }
+            roles.push_back(r.as<std::string>());
+        }
+        cfg.allowed_roles = std::move(roles);
+    }
+
+    if (d["vars"]) {
+        if (!d["vars"].IsSequence()) {
+            throw std::runtime_error("Dashboard '" + cfg.id + "' vars must be a sequence");
+        }
+        for (const auto& v : d["vars"]) {
+            if (!v.IsScalar()) {
+                throw std::runtime_error("Dashboard '" + cfg.id + "' vars entries must be strings");
+            }
+            cfg.vars_allowlist.push_back(v.as<std::string>());
+        }
+    }
+
+    if (d["max-rows"]) {
+        const long long mr = d["max-rows"].as<long long>();
+        if (mr < 1) {
+            throw std::runtime_error("Dashboard '" + cfg.id + "' max-rows must be at least 1 (got " +
+                                     std::to_string(mr) + ")");
+        }
+        cfg.max_rows = static_cast<std::size_t>(mr);
+    }
+
+    if (d["redact-columns"]) {
+        if (!d["redact-columns"].IsSequence()) {
+            throw std::runtime_error("Dashboard '" + cfg.id + "' redact-columns must be a sequence");
+        }
+        for (const auto& col : d["redact-columns"]) {
+            if (!col.IsScalar()) {
+                throw std::runtime_error("Dashboard '" + cfg.id + "' redact-columns entries must be strings");
+            }
+            cfg.redact_columns.push_back(col.as<std::string>());
+        }
+    }
+
+    const std::string resolved_source =
+        resolveScriptPath(cfg.source, yaml_dir, project_base_dir, file_provider);
+    if (!PathSchemeUtils::IsRemotePath(resolved_source) && !file_provider.FileExists(resolved_source)) {
+        throw std::runtime_error("Dashboard '" + cfg.id + "' script file not found: " + resolved_source);
+    }
+    cfg.script_sql = file_provider.ReadFile(resolved_source);
+    return cfg;
+}
+
+void DashboardLoader::planAndLint(DashboardConfig& dashboard, const SqlScalarQueryFn& query_fn) {
+    dashboard.lint_findings.clear();
+    dashboard.planned = false;
+    dashboard.plan = DashboardPlan{};
+
+    // 1. Lint phase (`anofox_lint_dashboard`)
+    const std::string lint_raw = query_fn("SELECT anofox_lint_dashboard(?) AS lint_json", dashboard.script_sql);
+    if (!lint_raw.empty()) {
+        auto lint_json = crow::json::load(lint_raw);
+        if (!lint_json || lint_json.t() != crow::json::type::List) {
+            throw std::runtime_error("Dashboard '" + dashboard.id +
+                                     "' lint contract returned invalid JSON (expected array)");
+        }
+        std::vector<std::string> error_msgs;
+        for (const auto& item : lint_json) {
+            if (item.t() != crow::json::type::Object) {
+                continue;
+            }
+            DashboardLintFinding finding;
+            finding.severity = item.has("severity") && item["severity"].t() == crow::json::type::String
+                                   ? std::string(item["severity"].s())
+                                   : std::string("warning");
+            finding.panel = item.has("panel") && item["panel"].t() == crow::json::type::String
+                                ? std::string(item["panel"].s())
+                                : std::string();
+            finding.message = item.has("message") && item["message"].t() == crow::json::type::String
+                                  ? std::string(item["message"].s())
+                                  : std::string("unspecified lint issue");
+            dashboard.lint_findings.push_back(finding);
+
+            if (finding.severity == "error") {
+                std::string desc = "Dashboard '" + dashboard.id + "'";
+                if (!finding.panel.empty()) {
+                    desc += " panel '" + finding.panel + "'";
+                }
+                desc += ": " + finding.message;
+                error_msgs.push_back(desc);
+            } else {
+                CROW_LOG_WARNING << "Dashboard '" << dashboard.id << "' lint warning"
+                                 << (finding.panel.empty() ? "" : " (panel '" + finding.panel + "')")
+                                 << ": " << finding.message;
+            }
+        }
+        if (!error_msgs.empty()) {
+            std::string combined;
+            for (std::size_t i = 0; i < error_msgs.size(); ++i) {
+                if (i > 0) {
+                    combined += "; ";
+                }
+                combined += error_msgs[i];
+            }
+            throw std::runtime_error(combined);
+        }
+    }
+
+    // 2. Plan phase (`anofox_plan_dashboard`)
+    const std::string plan_raw = query_fn("SELECT anofox_plan_dashboard(?) AS plan_json", dashboard.script_sql);
+    auto plan_json = crow::json::load(plan_raw);
+    if (!plan_json || plan_json.t() != crow::json::type::Object) {
+        throw std::runtime_error("Dashboard '" + dashboard.id +
+                                 "' plan contract returned invalid JSON (expected object)");
+    }
+
+    DashboardPlan plan;
+    plan.version = plan_json.has("version") && plan_json["version"].t() == crow::json::type::String
+                       ? std::string(plan_json["version"].s())
+                       : std::string();
+    if (!isSupportedContractVersion(plan.version)) {
+        throw std::runtime_error("Dashboard '" + dashboard.id +
+                                 "' returned unsupported plan contract version '" + plan.version + "'");
+    }
+
+    if (plan_json.has("setup_sql") && plan_json["setup_sql"].t() == crow::json::type::String) {
+        plan.setup_sql = std::string(plan_json["setup_sql"].s());
+    }
+
+    if (!plan_json.has("tabs") || plan_json["tabs"].t() != crow::json::type::List) {
+        throw std::runtime_error("Dashboard '" + dashboard.id + "' plan missing 'tabs' array");
+    }
+    for (const auto& tab_node : plan_json["tabs"]) {
+        if (tab_node.t() != crow::json::type::Object) {
+            continue;
+        }
+        DashboardTabDef tab;
+        if (tab_node.has("id") && tab_node["id"].t() == crow::json::type::String) {
+            tab.id = std::string(tab_node["id"].s());
+        }
+        if (tab_node.has("title") && tab_node["title"].t() == crow::json::type::String) {
+            tab.title = std::string(tab_node["title"].s());
+        }
+        if (tab_node.has("panels") && tab_node["panels"].t() == crow::json::type::List) {
+            for (const auto& pnode : tab_node["panels"]) {
+                if (pnode.t() != crow::json::type::Object) {
+                    continue;
+                }
+                DashboardPanelDef panel;
+                if (pnode.has("name") && pnode["name"].t() == crow::json::type::String) {
+                    panel.name = std::string(pnode["name"].s());
+                }
+                if (panel.name.empty()) {
+                    throw std::runtime_error("Dashboard '" + dashboard.id + "' contains a panel with empty name");
+                }
+                if (pnode.has("title") && pnode["title"].t() == crow::json::type::String) {
+                    panel.title = std::string(pnode["title"].s());
+                }
+                if (pnode.has("subtitle") && pnode["subtitle"].t() == crow::json::type::String) {
+                    panel.subtitle = std::string(pnode["subtitle"].s());
+                }
+                if (pnode.has("sql") && pnode["sql"].t() == crow::json::type::String) {
+                    panel.sql = std::string(pnode["sql"].s());
+                }
+                if (panel.sql.empty()) {
+                    throw std::runtime_error("Dashboard '" + dashboard.id + "' panel '" + panel.name +
+                                             "' has empty SQL");
+                }
+                if (pnode.has("roles") && pnode["roles"].t() == crow::json::type::Object) {
+                    panel.roles_json = crow::json::wvalue(pnode["roles"]).dump();
+                    for (const auto& child : pnode["roles"]) {
+                        if (child.t() == crow::json::type::String) {
+                            panel.roles.emplace(std::string(child.key()), std::string(child.s()));
+                        }
+                    }
+                }
+                tab.panels.push_back(std::move(panel));
+            }
+        }
+        plan.tabs.push_back(std::move(tab));
+    }
+
+    if (plan_json.has("vars") && plan_json["vars"].t() == crow::json::type::List) {
+        for (const auto& vnode : plan_json["vars"]) {
+            if (vnode.t() != crow::json::type::Object) {
+                continue;
+            }
+            DashboardVarDef var;
+            if (vnode.has("name") && vnode["name"].t() == crow::json::type::String) {
+                var.name = std::string(vnode["name"].s());
+            }
+            if (!isValidSqlIdentifier(var.name)) {
+                throw std::runtime_error("Dashboard '" + dashboard.id + "' declares invalid variable name '" +
+                                         var.name + "'");
+            }
+            if (vnode.has("type") && vnode["type"].t() == crow::json::type::String) {
+                var.type = std::string(vnode["type"].s());
+            }
+            if (vnode.has("default") && vnode["default"].t() != crow::json::type::Null) {
+                var.default_value = jsonScalarToString(vnode["default"]);
+                var.has_default = true;
+            }
+            if (vnode.has("options") && vnode["options"].t() == crow::json::type::List) {
+                for (const auto& opt : vnode["options"]) {
+                    var.options.push_back(jsonScalarToString(opt));
+                }
+            }
+            plan.vars.push_back(std::move(var));
+        }
+    }
+
+    // Verify every allowlisted var in `dashboard.vars` exists in the script plan.
+    for (const auto& allowed : dashboard.vars_allowlist) {
+        const bool found = std::any_of(plan.vars.begin(), plan.vars.end(),
+                                       [&](const DashboardVarDef& v) { return v.name == allowed; });
+        if (!found) {
+            throw std::runtime_error("Dashboard '" + dashboard.id + "' references unknown var '" + allowed +
+                                     "' in dashboard.vars");
+        }
+    }
+
+    dashboard.plan = std::move(plan);
+    dashboard.planned = true;
+}
+
+void DashboardLoader::planAndLint(DashboardConfig& dashboard, DatabaseManager& db_manager) {
+    planAndLint(dashboard, [&](const std::string& sql, const std::string& arg) {
+        return executeDuckDBScalar(db_manager, sql, arg);
+    });
+}
+
+std::vector<std::string> DashboardLoader::planAndLintAll(std::vector<DashboardConfig>& dashboards,
+                                                         DatabaseManager& db_manager,
+                                                         bool collect_errors) {
+    std::vector<std::string> errors;
+    for (auto& dash : dashboards) {
+        try {
+            planAndLint(dash, db_manager);
+        } catch (const std::exception& e) {
+            if (!collect_errors) {
+                throw;
+            }
+            errors.emplace_back(e.what());
+        }
+    }
+    return errors;
+}
+
+}  // namespace flapi

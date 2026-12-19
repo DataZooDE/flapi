@@ -17,6 +17,7 @@
 #include "mcp_schema_builder.hpp"
 #include "mcp_header_validation.hpp"
 #include "query_executor.hpp"
+#include "dashboard_loader.hpp"
 #include <iostream>
 #include <thread>
 #include <sstream>
@@ -1702,6 +1703,7 @@ void MCPRouteHandlers::discoverMCPEntitiesImpl(bool notify_changes) const {
         // reload must not rebuild the shared lists from the table it replaced.
         // Taken under state_mutex_, so the lists only ever move forward.
         auto endpoints = config_manager_->liveEndpointsSnapshot();
+        auto dashboards = config_manager_->liveDashboardsSnapshot();
         CROW_LOG_DEBUG << "Found " << endpoints->size() << " total endpoints in config manager";
 
         for (const auto& endpoint : *endpoints) {
@@ -1728,6 +1730,28 @@ void MCPRouteHandlers::discoverMCPEntitiesImpl(bool notify_changes) const {
             if (endpoint.isMCPPrompt()) {
                 new_prompt_sigs.push_back(endpointToMCPPromptDefinition(endpoint).dump());
             }
+        }
+
+        if (dashboards && !dashboards->empty()) {
+            crow::json::wvalue dash_tool;
+            dash_tool["name"] = "dashboard_panel";
+            dash_tool["description"] = buildDashboardToolDescription(*dashboards);
+            dash_tool["inputSchema"] = buildDashboardPanelInputSchema();
+            std::string dash_tool_sig = dash_tool.dump();
+            for (const auto& d : *dashboards) {
+                dash_tool_sig += "|" + d.id + "|" + std::to_string(std::hash<std::string>{}(d.script_sql));
+                crow::json::wvalue rdef;
+                rdef["name"] = d.id;
+                rdef["description"] = "Dashboard specification for " + d.id;
+                rdef["mimeType"] = "application/json";
+                rdef["uri"] = d.resourceUri();
+                new_resource_sigs.push_back(
+                    rdef.dump() + "|" + serializeDescribingResourceJson(d) + "|" +
+                    std::to_string(std::hash<std::string>{}(d.script_sql)));
+                resources.push_back(std::move(rdef));
+            }
+            new_tool_sigs.push_back(std::move(dash_tool_sig));
+            tools.push_back(std::move(dash_tool));
         }
 
         // Add the flapi_* config-service tools (independent of endpoints).
@@ -1764,6 +1788,7 @@ void MCPRouteHandlers::discoverMCPEntitiesImpl(bool notify_changes) const {
             output_schema_snapshot_ = endpoints;
         }
         discovered_snapshot_ = std::move(endpoints);
+        discovered_dashboards_snapshot_ = std::move(dashboards);
         // Invalidate outstanding pagination cursors: a cursor minted against the
         // previous list must not silently page over a changed one.
         entity_generation_.fetch_add(1, std::memory_order_relaxed);
@@ -1787,9 +1812,10 @@ void MCPRouteHandlers::discoverMCPEntitiesImpl(bool notify_changes) const {
 
 void MCPRouteHandlers::ensureEntitiesFresh() const {
     const auto current = config_manager_->liveEndpointsSnapshot();
+    const auto current_dashboards = config_manager_->liveDashboardsSnapshot();
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
-        if (current == discovered_snapshot_) {
+        if (current == discovered_snapshot_ && current_dashboards == discovered_dashboards_snapshot_) {
             return;
         }
     }
@@ -2634,6 +2660,58 @@ MCPResponse MCPRouteHandlers::handleToolsCallRequest(const MCPRequest& request, 
             } else {
                 response.error = formatJsonRpcError(-32603, "Tool execution failed: Config tools not available");
             }
+        } else if (tool_name == "dashboard_panel" && config_manager_ && db_manager_ &&
+                   !config_manager_->getDashboards()->empty()) {
+            if (auto* rc = RequestContextScope::current()) {
+                rc->mcp_tool = "dashboard_panel";
+            }
+            const std::string raw_args = arguments.dump();
+            auto args_r = crow::json::load(raw_args);
+            if (!args_r || args_r.t() != crow::json::type::Object || !args_r.has("dashboard") ||
+                args_r["dashboard"].t() != crow::json::type::String) {
+                response.error = formatJsonRpcError(-32602, "Missing or invalid 'dashboard' parameter");
+                response.http_status = 400;
+                return response;
+            }
+            const std::string dash_id = args_r["dashboard"].s();
+            const auto dash = config_manager_->getDashboardById(dash_id);
+            if (!dash) {
+                response.error = formatJsonRpcError(-32602, "Unknown dashboard '" + dash_id + "'");
+                response.http_status = 400;
+                return response;
+            }
+            std::vector<std::string> user_roles;
+            if (auth_handler_) {
+                user_roles = MCPToolHandler::parseRolesFromContext(
+                    mcpAuthContextFrom(auth_handler_->authenticate(http_req)));
+            }
+            const bool enforce_rbac = config_manager_->getMCPConfig().auth.enabled && !host_authorizes_calls_;
+            const auto exec_res = DashboardExecutor::execute(*dash, args_r, user_roles, enforce_rbac, *db_manager_);
+            if (!exec_res.success) {
+                if (exec_res.http_status == 403) {
+                    response.error = formatJsonRpcError(-32000, "Permission denied: " + exec_res.error_message);
+                    response.http_status = 403;
+                    response.www_authenticate = buildWwwAuthenticate(http_req, /*insufficient_scope=*/true);
+                } else if (exec_res.error_code == -32602) {
+                    response.error = formatJsonRpcError(-32602, exec_res.error_message);
+                    response.http_status = 400;
+                } else {
+                    mcp::ContentResponse cr;
+                    cr.addText(exec_res.error_message);
+                    cr.setError(true);
+                    response.result = cr.toJson().dump();
+                }
+            } else {
+                if (auto* rc = RequestContextScope::current()) {
+                    rc->row_count = static_cast<int64_t>(exec_res.row_count);
+                }
+                mcp::ContentResponse cr;
+                cr.addText(exec_res.structured_json);
+                std::string out = cr.toJson().dump();
+                const auto close_brace = out.find_last_of('}');
+                response.result = out.substr(0, close_brace) + ",\"structuredContent\":" +
+                                  exec_res.structured_json + out.substr(close_brace);
+            }
         } else {
             // Endpoint tool - use MCPToolHandler
             if (tool_handler_) {
@@ -2997,6 +3075,35 @@ MCPResponse MCPRouteHandlers::handleResourcesReadRequest(const MCPRequest& reque
             return response;
         }
         CROW_LOG_DEBUG << "Resource read request: " << resource_uri;
+
+        static constexpr const char kDashboardUriPrefix[] = "flapi://dashboards/";
+        if (resource_uri.rfind(kDashboardUriPrefix, 0) == 0) {
+            const std::string dash_id = resource_uri.substr(sizeof(kDashboardUriPrefix) - 1);
+            const auto dash = config_manager_ ? config_manager_->getDashboardById(dash_id) : std::nullopt;
+            if (!dash) {
+                response.error = formatJsonRpcError(-32602, "Resource not found: " + resource_uri);
+                return response;
+            }
+            if (auto denial = authorizeMCPEntity(
+                    http_req, dash->allowed_roles, "Dashboard '" + dash->id + "'")) {
+                CROW_LOG_WARNING << "MCP resources/read denied for dashboard '"
+                                 << dash->id << "': " << *denial;
+                response.error = formatJsonRpcError(-32000, "Permission denied: " + *denial);
+                response.http_status = 403;
+                response.www_authenticate = buildWwwAuthenticate(http_req, /*insufficient_scope=*/true);
+                return response;
+            }
+            crow::json::wvalue content;
+            content["uri"] = resource_uri;
+            content["mimeType"] = "application/json";
+            content["text"] = serializeDescribingResourceJson(*dash);
+            crow::json::wvalue contents = crow::json::wvalue::list();
+            contents[0] = std::move(content);
+            crow::json::wvalue result;
+            result["contents"] = std::move(contents);
+            response.result = result.dump();
+            return response;
+        }
 
         // Find the resource configuration by URI (exact or uri-template match).
         std::map<std::string, std::string> bound_params;
