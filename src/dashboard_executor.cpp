@@ -1,6 +1,7 @@
 #include "dashboard_executor.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <condition_variable>
@@ -13,6 +14,7 @@
 #include <thread>
 
 #include "database_manager.hpp"
+#include "external_access_policy.hpp"
 #include "mcp_authorization_policy.hpp"
 #include "mcp_response_shaper.hpp"
 #include "query_executor.hpp"
@@ -316,6 +318,15 @@ DashboardPanelResult DashboardExecutor::execute(
         return makeError(-32602, 400, e.what());
     }
 
+    try {
+        if (!dashboard.plan.setup_sql.empty()) {
+            RefuseRestrictedTemplateStatements(dashboard.plan.setup_sql);
+        }
+        RefuseRestrictedTemplateStatements(panel_def->sql);
+    } catch (const std::exception& e) {
+        return makeError(-32603, 500, e.what());
+    }
+
     duckdb_connection conn = nullptr;
     try {
         conn = db_manager.getConnection();
@@ -336,13 +347,13 @@ DashboardPanelResult DashboardExecutor::execute(
     std::mutex watchdog_mu;
     std::condition_variable watchdog_cv;
     bool query_done = false;
-    bool timed_out = false;
+    std::atomic<bool> timed_out{false};
     std::thread watchdog;
     if (timeout > std::chrono::milliseconds::zero()) {
         watchdog = std::thread([&] {
             std::unique_lock<std::mutex> lock(watchdog_mu);
             if (!watchdog_cv.wait_for(lock, timeout, [&] { return query_done; })) {
-                timed_out = true;
+                timed_out.store(true, std::memory_order_release);
                 duckdb_interrupt(conn);
             }
         });
@@ -372,20 +383,16 @@ DashboardPanelResult DashboardExecutor::execute(
             execStatementNoResult(conn, stmt);
         }
 
-        std::optional<std::size_t> effective_cap;
-        if (dashboard.max_rows.has_value() && page_limit.has_value()) {
-            effective_cap = std::min(*dashboard.max_rows, *page_limit);
-        } else if (dashboard.max_rows.has_value()) {
-            effective_cap = *dashboard.max_rows;
-        } else if (page_limit.has_value()) {
-            effective_cap = *page_limit;
-        }
+        static constexpr std::size_t kDefaultDashboardMaxRows = 1000;
+        const std::size_t base_cap = dashboard.max_rows.value_or(kDefaultDashboardMaxRows);
+        const std::size_t effective_cap = page_limit.has_value()
+                                              ? std::min(base_cap, *page_limit)
+                                              : base_cap;
 
         const std::string inner_sql = stripTrailingSemicolons(panel_def->sql);
-        std::string wrapped_sql = "SELECT * FROM (" + inner_sql + ") AS _flapi_panel";
-        if (effective_cap.has_value()) {
-            wrapped_sql += " LIMIT " + std::to_string(*effective_cap + 1);
-        }
+        std::string wrapped_sql =
+            "SELECT * FROM (\n" + inner_sql + "\n) AS _flapi_panel LIMIT " +
+            std::to_string(effective_cap + 1);
         if (page_offset > 0) {
             wrapped_sql += " OFFSET " + std::to_string(page_offset);
         }
@@ -393,11 +400,12 @@ DashboardPanelResult DashboardExecutor::execute(
         duckdb_result duck_res;
         if (duckdb_query(conn, wrapped_sql.c_str(), &duck_res) != DuckDBSuccess) {
             const char* err = duckdb_result_error(&duck_res);
-            std::string msg = timed_out
+            const bool did_timeout = timed_out.load(std::memory_order_acquire);
+            std::string msg = did_timeout
                                   ? "Panel query timed out"
                                   : (err ? err : "Panel query execution failed");
             duckdb_destroy_result(&duck_res);
-            return makeError(-32603, timed_out ? 504 : 500, msg);
+            return makeError(-32603, did_timeout ? 504 : 500, msg);
         }
         struct ResGuard {
             duckdb_result* r;
@@ -412,9 +420,7 @@ DashboardPanelResult DashboardExecutor::execute(
             columns.emplace_back(cname ? cname : "");
         }
 
-        const idx_t cap_arg = effective_cap.has_value()
-                                  ? static_cast<idx_t>(*effective_cap)
-                                  : std::numeric_limits<idx_t>::max();
+        const idx_t cap_arg = static_cast<idx_t>(effective_cap);
         std::string rows_body;
         bool more = false;
         const idx_t emitted_rows =
@@ -456,7 +462,8 @@ DashboardPanelResult DashboardExecutor::execute(
         ok.truncated = more;
         return ok;
     } catch (const std::exception& e) {
-        return makeError(-32603, timed_out ? 504 : 500, e.what());
+        const bool did_timeout = timed_out.load(std::memory_order_acquire);
+        return makeError(-32603, did_timeout ? 504 : 500, e.what());
     }
 }
 

@@ -18,8 +18,8 @@ Endpoint YAMLs and dashboard YAMLs are disambiguated by top-level key: files wit
 ```yaml
 dashboard:
   id: carrier-decision
-  source: carrier-decision.sql        # Relative to YAML dir, base_path, or template.path
-  connection: [ncr]                   # Optional: defaults to default/first connection
+  source: carrier-decision.sql        # Required: relative to YAML dir or base_path, remote URI, or embed://
+  connection: [ncr]                   # Required: non-empty list of configured connection name(s)
   allowed-roles: [planner, viewer]    # Optional RBAC allow-list for resources/read & dashboard_panel
   vars: [route, strategy]             # Optional allow-list restricting exposed dashboard vars
   max-rows: 100                       # Optional per-panel row cap (defaults to 1000)

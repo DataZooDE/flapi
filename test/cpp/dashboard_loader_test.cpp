@@ -1,15 +1,17 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
+#include <chrono>
 #include <filesystem>
 #include <fstream>
-#include <unistd.h>
+#include <random>
 
 #include "dashboard_config.hpp"
 #include "dashboard_loader.hpp"
 #include "dashboard_executor.hpp"
 #include "database_manager.hpp"
 #include "config_manager.hpp"
+#include "external_access_policy.hpp"
 
 using Catch::Matchers::ContainsSubstring;
 
@@ -21,8 +23,10 @@ namespace {
 struct TempDashboardDir {
     std::filesystem::path dir;
     explicit TempDashboardDir(const std::string& prefix) {
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        std::random_device rd;
         dir = std::filesystem::temp_directory_path() /
-              (prefix + "_" + std::to_string(getpid()) + "_" + std::to_string(rand()));
+              (prefix + "_" + std::to_string(stamp) + "_" + std::to_string(rd()));
         std::filesystem::create_directories(dir / "dashboards");
         std::filesystem::create_directories(dir / "sqls");
     }
@@ -214,6 +218,43 @@ connections:
         auto p2 = res.structured_json.find("\"secret_note\"");
         REQUIRE(p0 < p1);
         REQUIRE(p1 < p2);
+    }
+
+    SECTION("trailing SQL line comment wraps safely") {
+        DashboardConfig comment_dash = dash;
+        comment_dash.plan.tabs[0].panels[0].sql =
+            "SELECT carrier, on_time_pct, secret_note FROM shipments\n"
+            "WHERE route = getvariable('route')\n"
+            "-- trailing comment without newline";
+        auto args = crow::json::load(
+            R"({"dashboard":"carrier-decision","panel":"carrier_perf","view":{"vars":{"route":"EU-US"}}})");
+        auto res = DashboardExecutor::execute(comment_dash, args, {"planner"}, true, *db);
+        REQUIRE(res.success);
+        REQUIRE(res.row_count == 2);
+    }
+
+    SECTION("restricted external-access refuses INSTALL/LOAD/CREATE SECRET in setup_sql and panel sql") {
+        struct RestrictedGuard {
+            bool prev;
+            explicit RestrictedGuard(bool enabled) : prev(ExternalAccessRestricted()) {
+                SetExternalAccessRestricted(enabled);
+            }
+            ~RestrictedGuard() { SetExternalAccessRestricted(prev); }
+        } guard(true);
+
+        DashboardConfig bad_setup = dash;
+        bad_setup.plan.setup_sql = "INSTALL httpfs; " + dash.plan.setup_sql;
+        auto args = crow::json::load(
+            R"({"dashboard":"carrier-decision","panel":"carrier_perf","view":{"vars":{"route":"EU-US"}}})");
+        auto res_setup = DashboardExecutor::execute(bad_setup, args, {"planner"}, true, *db);
+        REQUIRE_FALSE(res_setup.success);
+        REQUIRE(res_setup.error_message.find("INSTALL") != std::string::npos);
+
+        DashboardConfig bad_panel = dash;
+        bad_panel.plan.tabs[0].panels[0].sql = "CREATE SECRET s (TYPE s3); SELECT 1";
+        auto res_panel = DashboardExecutor::execute(bad_panel, args, {"planner"}, true, *db);
+        REQUIRE_FALSE(res_panel.success);
+        REQUIRE(res_panel.error_message.find("CREATE SECRET") != std::string::npos);
     }
 
     db->shutdown();
