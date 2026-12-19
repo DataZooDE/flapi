@@ -675,13 +675,93 @@ const char* knownMcpMethodOrUnknown(const std::string& method) {
 
 namespace {
 
-bool acceptsEventStream(const std::string& accept_header) {
-    std::string lower;
-    lower.reserve(accept_header.size());
-    for (unsigned char c : accept_header) {
-        lower.push_back(static_cast<char>(std::tolower(c)));
+bool parseAcceptQValue(std::string_view raw, double& out_q) {
+    const std::string trimmed = trimAsciiWs(raw);
+    if (trimmed.empty()) {
+        return false;
     }
-    return lower.find("text/event-stream") != std::string::npos;
+    if (trimmed[0] != '0' && trimmed[0] != '1') {
+        return false;
+    }
+    if (trimmed.size() > 1) {
+        if (trimmed[1] != '.' || trimmed.size() > 5) {
+            return false;
+        }
+        for (size_t i = 2; i < trimmed.size(); ++i) {
+            if (!std::isdigit(static_cast<unsigned char>(trimmed[i]))) {
+                return false;
+            }
+            if (trimmed[0] == '1' && trimmed[i] != '0') {
+                return false;
+            }
+        }
+    }
+    out_q = std::stod(trimmed);
+    return true;
+}
+
+bool acceptsEventStream(const std::string& accept_header) {
+    // Parse comma-separated media ranges (RFC 9110 §12.5.1) while requiring an
+    // explicit `text/event-stream` token (wildcards like `*/*` stay 405 per MCP
+    // Streamable HTTP GET semantics). Rejects prefix matches like
+    // `text/event-stream-extra` and explicit zero quality (`q=0`).
+    bool saw_match = false;
+    double best_q = 0.0;
+    size_t pos = 0;
+    while (pos <= accept_header.size()) {
+        const size_t comma = accept_header.find(',', pos);
+        const std::string_view item = (comma == std::string::npos)
+            ? std::string_view(accept_header).substr(pos)
+            : std::string_view(accept_header).substr(pos, comma - pos);
+
+        const size_t first_semi = item.find(';');
+        std::string media_type = trimAsciiWs(
+            first_semi == std::string_view::npos ? item : item.substr(0, first_semi));
+        std::transform(media_type.begin(), media_type.end(), media_type.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+
+        if (media_type == "text/event-stream") {
+            double q = 1.0;
+            bool valid = true;
+            if (first_semi != std::string_view::npos) {
+                size_t p = first_semi + 1;
+                while (p <= item.size()) {
+                    const size_t next_semi = item.find(';', p);
+                    const std::string_view param = (next_semi == std::string_view::npos)
+                        ? item.substr(p)
+                        : item.substr(p, next_semi - p);
+                    const size_t eq = param.find('=');
+                    if (eq != std::string_view::npos) {
+                        std::string key = trimAsciiWs(param.substr(0, eq));
+                        std::transform(key.begin(), key.end(), key.begin(),
+                                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                        if (key == "q") {
+                            if (!parseAcceptQValue(param.substr(eq + 1), q)) {
+                                valid = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (next_semi == std::string_view::npos) {
+                        break;
+                    }
+                    p = next_semi + 1;
+                }
+            }
+            if (valid) {
+                if (!saw_match || q > best_q) {
+                    best_q = q;
+                }
+                saw_match = true;
+            }
+        }
+
+        if (comma == std::string::npos) {
+            break;
+        }
+        pos = comma + 1;
+    }
+    return saw_match && best_q > 0.0;
 }
 
 class SSEConnectionStream final
