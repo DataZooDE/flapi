@@ -1,5 +1,6 @@
 """`flapi pack` refuses an invalid config and writes nothing (#162)."""
 
+import glob
 import os
 import subprocess
 import tempfile
@@ -40,3 +41,14 @@ def test_skip_validation_packs_anyway():
     code, out, path = _pack(GOOD + "server:\n  port: 9000\n", "--skip-validation")
     assert code == 0, out
     assert os.path.exists(path)
+
+
+def test_pack_leaves_no_temp_dirs():
+    temp_root = tempfile.gettempdir()
+    before = set(glob.glob(os.path.join(temp_root, "flapi_packval_*")))
+    code, out, path = _pack(GOOD)
+    assert code == 0, out
+    assert os.path.exists(path)
+    after = set(glob.glob(os.path.join(temp_root, "flapi_packval_*")))
+    leaked = after - before
+    assert not leaked, f"Leaked flapi_packval_* temp directories: {leaked}"

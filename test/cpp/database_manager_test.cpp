@@ -431,3 +431,129 @@ TEST_CASE_METHOD(TestFixture, "DatabaseManager executeWrite reports DuckDB's cha
     // Summed over the statements of a multi-statement template.
     CHECK(write("DELETE FROM test_count WHERE id = 4; INSERT INTO test_count VALUES (10, 'a'), (11, 'b')").rows_affected == 3);
 }
+
+TEST_CASE_METHOD(TestFixture, "DatabaseManager executeQuery binds positional parameters (#264)", "[database_manager]") {
+    std::map<std::string, std::string> params = {
+        {"1", "alpha"},
+        {"2", "beta"}
+    };
+    auto result = db_manager->executeQuery(
+        "SELECT ? AS first_col, ? AS second_col", params, false);
+
+    REQUIRE(result.data.size() == 1);
+    auto row = crow::json::load(result.data[0].dump());
+    REQUIRE(row);
+    CHECK(std::string(row["first_col"].s()) == "alpha");
+    CHECK(std::string(row["second_col"].s()) == "beta");
+}
+
+TEST_CASE_METHOD(TestFixture, "DatabaseManager getTableColumns returns unquoted metadata (#264)", "[database_manager]") {
+    db_manager->executeQuery(
+        "CREATE TABLE items_schema_test (id INTEGER NOT NULL, name VARCHAR, price DOUBLE NOT NULL)",
+        {}, false);
+
+    auto columns = db_manager->getTableColumns("main", "items_schema_test");
+    REQUIRE(columns.size() == 3);
+
+    CHECK(columns[0].name == "id");
+    CHECK(columns[0].type == "INTEGER");
+    CHECK(columns[0].nullable == false);
+
+    CHECK(columns[1].name == "name");
+    CHECK(columns[1].type == "VARCHAR");
+    CHECK(columns[1].nullable == true);
+
+    CHECK(columns[2].name == "price");
+    CHECK(columns[2].type == "DOUBLE");
+    CHECK(columns[2].nullable == false);
+}
+
+TEST_CASE_METHOD(TestFixture, "DatabaseManager executeWrite single SELECT with returns_data (#271)", "[database_manager]") {
+    db_manager->executeQuery(
+        "CREATE TABLE search_items (id INTEGER, title VARCHAR, score DOUBLE)",
+        {}, false);
+    db_manager->executeQuery(
+        "INSERT INTO search_items VALUES (1, 'alpha', 1.5), (2, 'beta', 3.5), (3, 'gamma', 2.5)",
+        {}, false);
+
+    // Case 1: single SELECT statement with returns_data = true
+    {
+        EndpointConfig endpoint;
+        endpoint.templateSource = (templates_dir / "single_select_write.sql").string();
+        endpoint.operation.type = OperationConfig::Write;
+        endpoint.operation.returns_data = true;
+        endpoint.operation.transaction = false;
+        endpoint.connection.push_back("default");
+
+        std::ofstream template_file(templates_dir / "single_select_write.sql");
+        template_file << "SELECT id, title, score FROM search_items WHERE score >= 2.0 ORDER BY id";
+        template_file.close();
+
+        std::map<std::string, std::string> params;
+        auto result = db_manager->executeWrite(endpoint, params);
+        REQUIRE(result.rows_affected == 0);
+        REQUIRE(result.returned_data.has_value());
+        REQUIRE(result.returned_data->size() == 2);
+        auto row0 = crow::json::load((*result.returned_data)[0].dump());
+        auto row1 = crow::json::load((*result.returned_data)[1].dump());
+        CHECK(row0["id"].i() == 2);
+        CHECK(std::string(row0["title"].s()) == "beta");
+        CHECK(row1["id"].i() == 3);
+        CHECK(std::string(row1["title"].s()) == "gamma");
+    }
+
+    // Case 2: single WITH ... SELECT CTE with returns_data = true
+    {
+        EndpointConfig endpoint;
+        endpoint.templateSource = (templates_dir / "cte_select_write.sql").string();
+        endpoint.operation.type = OperationConfig::Write;
+        endpoint.operation.returns_data = true;
+        endpoint.operation.transaction = false;
+        endpoint.connection.push_back("default");
+
+        std::ofstream template_file(templates_dir / "cte_select_write.sql");
+        template_file << "WITH top_items AS (SELECT id, title FROM search_items WHERE id >= 2) "
+                         "SELECT id, title FROM top_items ORDER BY id DESC";
+        template_file.close();
+
+        std::map<std::string, std::string> params;
+        auto result = db_manager->executeWrite(endpoint, params);
+        REQUIRE(result.rows_affected == 0);
+        REQUIRE(result.returned_data.has_value());
+        REQUIRE(result.returned_data->size() == 2);
+        auto row0 = crow::json::load((*result.returned_data)[0].dump());
+        CHECK(row0["id"].i() == 3);
+        CHECK(std::string(row0["title"].s()) == "gamma");
+    }
+}
+
+TEST_CASE_METHOD(TestFixture, "CacheManager refuses write endpoint refresh without template_file (#276)", "[database_manager][cache]") {
+    db_manager->executeQuery("CREATE TABLE write_cache_guard (id INTEGER)", {}, false);
+
+    EndpointConfig endpoint;
+    endpoint.urlPath = "/write-guard";
+    endpoint.method = "POST";
+    endpoint.templateSource = (templates_dir / "write_guard.sql").string();
+    endpoint.operation.type = OperationConfig::Write;
+    endpoint.cache.enabled = true;
+    endpoint.cache.table = "write_guard_cache";
+    endpoint.cache.schema = "main";
+    endpoint.connection.push_back("default");
+
+    std::ofstream template_file(templates_dir / "write_guard.sql");
+    template_file << "INSERT INTO write_cache_guard VALUES (1)";
+    template_file.close();
+
+    auto cache_manager = db_manager->getCacheManager();
+    REQUIRE(cache_manager != nullptr);
+    std::map<std::string, std::string> params;
+    REQUIRE_THROWS_WITH(
+        cache_manager->refreshDuckLakeCache(config_manager, endpoint, params),
+        Catch::Matchers::ContainsSubstring("template-file"));
+
+    // The write template must NOT have been executed by the cache refresh.
+    auto check = db_manager->executeQuery("SELECT COUNT(*) AS cnt FROM write_cache_guard", {}, false);
+    REQUIRE(check.data.size() == 1);
+    auto row = crow::json::load(check.data[0].dump());
+    CHECK(row["cnt"].i() == 0);
+}
