@@ -1176,3 +1176,75 @@ TEST_CASE("SQLTemplateProcessor: a marker inside a token is still found at rende
         }
     }
 }
+
+TEST_CASE("CheckMustacheSyntax and FormatMustacheSyntaxError cover remaining error branches",
+          "[mustache][sql_template_processor]") {
+    SECTION("nameless closing tag {{/}} and {{/ }}") {
+        for (const std::string& tpl : {std::string("{{/}}"), std::string("{{/ }}")}) {
+            const auto err = CheckMustacheSyntax(tpl);
+            REQUIRE(err.has_value());
+            REQUIRE(err->message.find("closing tag '{{/}}' has no name") != std::string::npos);
+        }
+    }
+
+    SECTION("empty unescaped ampersand tag {{&}} and {{& }}") {
+        for (const std::string& tpl : {std::string("{{&}}"), std::string("{{& }}")}) {
+            const auto err = CheckMustacheSyntax(tpl);
+            REQUIRE(err.has_value());
+            REQUIRE(err->message.find("empty tag '{{&}}'") != std::string::npos);
+        }
+    }
+
+    SECTION("empty triple-brace and nameless inverted section tags") {
+        REQUIRE(CheckMustacheSyntax("{{{}}}").has_value());
+        REQUIRE(CheckMustacheSyntax("{{{x}}y").has_value());
+        REQUIRE(CheckMustacheSyntax("{{{x}}").has_value());
+        REQUIRE(CheckMustacheSyntax("{{^}}").has_value());
+        REQUIRE(CheckMustacheSyntax("{{^ }}").has_value());
+        REQUIRE(CheckMustacheSyntax("{{#a}}{{#b}}{{/a}}{{/b}}").has_value());
+        REQUIRE(CheckMustacheSyntax("{{#a}}unclosed").has_value());
+    }
+
+    SECTION("FormatMustacheSyntaxError with empty label omits filename prefix") {
+        const auto err = CheckMustacheSyntax("line1\n  {{&}}");
+        REQUIRE(err.has_value());
+        REQUIRE(FormatMustacheSyntaxError(*err, "").rfind("line 2, column 3: ", 0) == 0);
+        REQUIRE(FormatMustacheSyntaxError(*err, "q.sql").rfind("q.sql:2:3: ", 0) == 0);
+    }
+
+    SECTION("CheckMustacheTemplateFile reports syntax errors and ignores missing/empty paths") {
+        TemporaryDirectory temp_dir;
+        REQUIRE_FALSE(CheckMustacheTemplateFile("").has_value());
+        REQUIRE_FALSE(CheckMustacheTemplateFile((temp_dir.getPath() / "missing.sql").string()).has_value());
+
+        const auto good = temp_dir.getPath() / "good.sql";
+        std::ofstream(good) << "SELECT {{ params.id }}";
+        REQUIRE_FALSE(CheckMustacheTemplateFile(good.string()).has_value());
+
+        const auto bad = temp_dir.getPath() / "bad.sql";
+        std::ofstream(bad) << "SELECT {{/}}";
+        const auto msg = CheckMustacheTemplateFile(bad.string());
+        REQUIRE(msg.has_value());
+        REQUIRE(msg->find("Invalid template") != std::string::npos);
+        REQUIRE(msg->find("closing tag '{{/}}' has no name") != std::string::npos);
+    }
+
+    SECTION("CollectMustacheVariables handles all tag forms and stops cleanly on malformed tags") {
+        const auto vars = CollectMustacheVariables(
+            "{{#s}}{{ a }}{{^inv}}{{{ raw }}}{{&amp}}{{! cmt }}{{> part }}{{=<% %>=}}{{/inv}}{{/s}}{{ }}");
+        REQUIRE(vars.size() == 5);
+        REQUIRE(vars[0].name == "s");
+        REQUIRE(vars[0].is_section == true);
+        REQUIRE(vars[1].name == "a");
+        REQUIRE(vars[1].html_escaped == true);
+        REQUIRE(vars[2].name == "inv");
+        REQUIRE(vars[2].is_section == true);
+        REQUIRE(vars[3].name == "raw");
+        REQUIRE(vars[3].html_escaped == false);
+        REQUIRE(vars[4].name == "amp");
+        REQUIRE(vars[4].html_escaped == false);
+
+        REQUIRE(CollectMustacheVariables("{{unclosed").empty());
+        REQUIRE(CollectMustacheVariables("{{}}").empty());
+    }
+}
