@@ -176,10 +176,12 @@ def sm_env(endpoint, var="AWS_ENDPOINT_URL_SECRETS_MANAGER", **extra):
     return env
 
 
-def sm_block(secret_key=SECRET_KEY, indent="  ", with_keys=True, init=None, region=REGION, secret_table=None):
+def sm_block(secret_key=SECRET_KEY, indent="  ", with_keys=True, init=None, region=REGION, secret_table=None, refresh=None):
     lines = ["from-aws-secretmanager:", f"  secret-name: {SECRET_NAME}"]
     if region is not None:
         lines += [f"  region: {region}"]
+    if refresh is not None:
+        lines += [f"  refresh: {json.dumps(refresh)}"]
     if secret_table is not None:
         lines += [f"  secret-table: {secret_table}"]
     if with_keys:
@@ -836,3 +838,286 @@ def test_an_endpoint_auth_init_is_hardened_under_restricted(secretsmanager, work
                 + output()[-2000:])
     finally:
         shutil.rmtree(outside, ignore_errors=True)
+
+
+def test_scheduled_refresh_rotates_users_and_invalidates_pbkdf2_cache(secretsmanager, workdir):
+    """#257: `refresh: 2s` picks up added/removed users and password changes without restart."""
+    write_project(workdir, with_protected=False)
+    protected(workdir, "protected", refresh="2s")
+    proc, port, output = start(workdir, sm_env(secretsmanager))
+    try:
+        # Warm PBKDF2 cache for `bob` and confirm `alice` initially works.
+        assert get(port, "/protected", ("bob", BOB_PASSWORD)).status_code == 200
+        assert get(port, "/protected", ("alice", PASSWORD)).status_code == 200
+        assert get(port, "/protected", ("charlie", "NEWCHARLIE9")).status_code == 401
+
+        # Rotate secret: remove alice, change bob's password, add charlie.
+        FakeSecretsManager.secrets[SECRET_NAME] = json.dumps({
+            "auth": [
+                {"username": "bob", "password": pbkdf2_hash("BOB_ROTATED_2"), "roles": ["reader"]},
+                {"username": "charlie", "password": pbkdf2_hash("NEWCHARLIE9"), "roles": ["reader"]},
+            ]
+        })
+
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if get(port, "/protected", ("charlie", "NEWCHARLIE9")).status_code == 200:
+                break
+            time.sleep(0.25)
+
+        assert get(port, "/protected", ("charlie", "NEWCHARLIE9")).status_code == 200
+        # Removed user and old PBKDF2-cached password MUST fail immediately after rotation.
+        assert get(port, "/protected", ("alice", PASSWORD)).status_code == 401
+        assert get(port, "/protected", ("bob", BOB_PASSWORD)).status_code == 401
+        assert get(port, "/protected", ("bob", "BOB_ROTATED_2")).status_code == 200
+    finally:
+        stop(proc)
+
+
+def test_refresh_outage_preserves_existing_users_and_logs_warning(secretsmanager, workdir):
+    """#257: Transient 500 errors during refresh must keep the last working user list intact."""
+    write_project(workdir, with_protected=False)
+    protected(workdir, "protected", refresh="1s")
+    proc, port, output = start(workdir, sm_env(secretsmanager), extra_args=("--config-service", "--config-service-token", TOKEN))
+    try:
+        assert get(port, "/protected", ("alice", PASSWORD)).status_code == 200
+
+        FakeSecretsManager.error = (500, "InternalServiceError", "simulated AWS outage")
+        r = requests.post(
+            f"http://127.0.0.1:{port}/api/v1/_config/auth/secrets/refresh",
+            headers={"X-Config-Token": TOKEN},
+            timeout=10,
+        )
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["failed"] >= 1, body
+
+        # Users still authenticate using the retained snapshot despite the outage.
+        assert get(port, "/protected", ("alice", PASSWORD)).status_code == 200
+        assert get(port, "/protected", ("bob", BOB_PASSWORD)).status_code == 200
+        log = output()
+        assert "keeping previous user list" in log or "Failed to refresh AWS Secrets Manager" in log, log[-2000:]
+    finally:
+        stop(proc)
+
+
+def test_manual_refresh_endpoint_requires_token_and_applies_rotation_immediately(secretsmanager, workdir):
+    """#257: POST /api/v1/_config/auth/secrets/refresh enforces config token and updates immediately."""
+    write_project(workdir)
+    proc, port, output = start(
+        workdir,
+        sm_env(secretsmanager),
+        extra_args=("--config-service", "--config-service-token", TOKEN),
+    )
+    try:
+        assert get(port, "/protected", ("bob", BOB_PASSWORD)).status_code == 200
+
+        FakeSecretsManager.secrets[SECRET_NAME] = json.dumps({
+            "auth": [
+                {"username": "dave", "password": pbkdf2_hash("DAVE_PASS_1"), "roles": ["reader"]},
+            ]
+        })
+
+        # Unauthenticated manual refresh must be 401.
+        unauth = requests.post(f"http://127.0.0.1:{port}/api/v1/_config/auth/secrets/refresh", timeout=10)
+        assert unauth.status_code == 401
+
+        auth_res = requests.post(
+            f"http://127.0.0.1:{port}/api/v1/_config/auth/secrets/refresh",
+            headers={"X-Config-Token": TOKEN},
+            timeout=10,
+        )
+        assert auth_res.status_code == 200, auth_res.text
+        data = auth_res.json()
+        assert data["refreshed"] >= 1 and data["updated"] >= 1 and data["failed"] == 0, data
+
+        assert get(port, "/protected", ("dave", "DAVE_PASS_1")).status_code == 200
+        assert get(port, "/protected", ("bob", BOB_PASSWORD)).status_code == 401
+    finally:
+        stop(proc)
+
+
+def test_config_service_create_loads_secret_and_rejects_plaintext_credentials(secretsmanager, workdir):
+    """#257: Config Service create/update loads new Secrets Manager users and rejects raw secret-id/key."""
+    second_secret = "flapi/added-users"
+    FakeSecretsManager.secrets[second_secret] = json.dumps({
+        "auth": [{"username": "zoe", "password": pbkdf2_hash("ZOE_SECRET_1"), "roles": ["reader"]}]
+    })
+    write_project(workdir, with_protected=False)
+    proc, port, output = start(
+        workdir,
+        sm_env(secretsmanager),
+        extra_args=("--config-service", "--config-service-token", TOKEN),
+    )
+    try:
+        cfg_headers = {"X-Config-Token": TOKEN, "Content-Type": "application/json"}
+
+        # 1. Plaintext secret-id/secret-key over Config Service MUST be rejected with 400.
+        bad = requests.post(
+            f"http://127.0.0.1:{port}/api/v1/_config/endpoints",
+            headers=cfg_headers,
+            json={
+                "url-path": "/bad-sm",
+                "method": "GET",
+                "template-source": "ok.sql",
+                "connection": ["inmem"],
+                "auth": {
+                    "enabled": True,
+                    "type": "basic",
+                    "from-aws-secretmanager": {
+                        "secret-name": second_secret,
+                        "region": REGION,
+                        "secret-id": ACCESS_KEY_ID,
+                        "secret-key": SECRET_KEY,
+                    },
+                },
+            },
+            timeout=10,
+        )
+        assert bad.status_code == 400, f"expected 400 rejecting plaintext creds, got {bad.status_code}: {bad.text}"
+
+        # 2. Creating via IAM/env-chain (no secret-id/key) succeeds and loads secret immediately.
+        ok_create = requests.post(
+            f"http://127.0.0.1:{port}/api/v1/_config/endpoints",
+            headers=cfg_headers,
+            json={
+                "url-path": "/added-sm",
+                "method": "GET",
+                "template-source": "ok.sql",
+                "connection": ["inmem"],
+                "auth": {
+                    "enabled": True,
+                    "type": "basic",
+                    "from-aws-secretmanager": {
+                        "secret-name": second_secret,
+                        "region": REGION,
+                        "refresh": "10s",
+                    },
+                },
+            },
+            timeout=10,
+        )
+        assert ok_create.status_code == 201, ok_create.text
+
+        # First login works immediately without restart!
+        assert get(port, "/added-sm", ("zoe", "ZOE_SECRET_1")).status_code == 200
+        assert get(port, "/added-sm", ("zoe", "wrong")).status_code == 401
+
+        # Also verify PUT rejecting plaintext credentials
+        bad_put = requests.put(
+            f"http://127.0.0.1:{port}/api/v1/_config/endpoints/-added-sm",
+            headers=cfg_headers,
+            json={
+                "auth": {
+                    "enabled": True,
+                    "type": "basic",
+                    "from-aws-secretmanager": {
+                        "secret-name": second_secret,
+                        "region": REGION,
+                        "secret-id": ACCESS_KEY_ID,
+                        "secret-key": SECRET_KEY,
+                    },
+                }
+            },
+            timeout=10,
+        )
+        assert bad_put.status_code == 400, bad_put.text
+    finally:
+        stop(proc)
+
+
+def test_sigterm_exits_fast_with_long_refresh_timer(secretsmanager, workdir):
+    """#257: Background refresh timer must wake and join immediately on SIGTERM."""
+    write_project(workdir, with_protected=False)
+    protected(workdir, "protected", refresh="1h")
+    proc, port, _ = start(workdir, sm_env(secretsmanager))
+    t0 = time.time()
+    proc.send_signal(signal.SIGTERM)
+    rc = proc.wait(timeout=10)
+    elapsed = time.time() - t0
+    assert rc == 0, f"expected clean exit on SIGTERM, got {rc}"
+    assert elapsed < 5.0, f"SIGTERM took too long ({elapsed:.2f}s) with 1h refresh timer"
+
+
+def test_reload_file_and_env_placeholder_preservation(secretsmanager, workdir):
+    """#257: reload-file loads a new secret without restart, and {{env.*}} refs stay verbatim on disk."""
+    reloaded_secret = "flapi/reloaded-users"
+    FakeSecretsManager.secrets[reloaded_secret] = json.dumps({
+        "auth": [{"username": "ivy", "password": pbkdf2_hash("IVY_PASS_1"), "roles": ["reader"]}]
+    })
+    env_secret = "flapi/envref-users"
+    FakeSecretsManager.secrets[env_secret] = json.dumps({
+        "auth": [{"username": "leo", "password": pbkdf2_hash("LEO_PASS_1"), "roles": ["reader"]}]
+    })
+    write_project(workdir, with_protected=False)
+    put(
+        workdir,
+        "flapi.yaml",
+        "project-name: sm-auth\n"
+        "template:\n"
+        "  path: ./sqls\n"
+        "  environment-whitelist: [TEST_SM_AKID, TEST_SM_SKEY]\n"
+        "connections:\n"
+        "  inmem:\n"
+        "    properties:\n"
+        "      database: ':memory:'\n"
+        "rate_limit:\n"
+        "  enabled: false\n",
+    )
+
+    env = sm_env(secretsmanager, TEST_SM_AKID=ACCESS_KEY_ID, TEST_SM_SKEY=SECRET_KEY)
+    proc, port, output = start(
+        workdir,
+        env,
+        extra_args=("--config-service", "--config-service-token", TOKEN),
+    )
+    try:
+        cfg_headers = {"X-Config-Token": TOKEN, "Content-Type": "application/json"}
+
+        # 1. Config Service POST with verbatim {{env.*}} credentials is accepted and preserves {{env.*}} on disk.
+        r_env = requests.post(
+            f"http://127.0.0.1:{port}/api/v1/_config/endpoints",
+            headers=cfg_headers,
+            json={
+                "url-path": "/envref-sm",
+                "method": "GET",
+                "template-source": "ok.sql",
+                "connection": ["inmem"],
+                "auth": {
+                    "enabled": True,
+                    "type": "basic",
+                    "from-aws-secretmanager": {
+                        "secret-name": env_secret,
+                        "region": REGION,
+                        "secret-id": "{{env.TEST_SM_AKID}}",
+                        "secret-key": "{{env.TEST_SM_SKEY}}",
+                    },
+                },
+            },
+            timeout=10,
+        )
+        assert r_env.status_code == 201, r_env.text
+        written_yaml = open(r_env.json()["file"]).read()
+        assert "{{env.TEST_SM_AKID}}" in written_yaml
+        assert "{{env.TEST_SM_SKEY}}" in written_yaml
+        assert ACCESS_KEY_ID not in written_yaml and SECRET_KEY not in written_yaml
+        assert get(port, "/envref-sm", ("leo", "LEO_PASS_1")).status_code == 200
+
+        # 2. Hand-written YAML loaded via reload-file fetches its new secret immediately.
+        rel_file = os.path.join(workdir, "sqls", "reloaded_ep.yaml")
+        with open(rel_file, "w") as f:
+            f.write(
+                "url-path: /reloaded-sm\nmethod: GET\ntemplate-source: ok.sql\nconnection: [inmem]\n"
+                "auth:\n  enabled: true\n  type: basic\n  from-aws-secretmanager:\n"
+                f"    secret-name: {reloaded_secret}\n    region: {REGION}\n"
+            )
+        r_rel = requests.post(
+            f"http://127.0.0.1:{port}/api/v1/_config/endpoints/reload-file",
+            headers=cfg_headers,
+            json={"file": "sqls/reloaded_ep.yaml"},
+            timeout=10,
+        )
+        assert r_rel.status_code == 200, r_rel.text
+        assert get(port, "/reloaded-sm", ("ivy", "IVY_PASS_1")).status_code == 200
+    finally:
+        stop(proc)
