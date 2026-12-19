@@ -9,9 +9,25 @@ namespace {
 
 using Lines = std::vector<std::string>;
 
+void ForceBlockStyle(YAML::Node node) {
+    if (node.IsMap()) {
+        node.SetStyle(YAML::EmitterStyle::Block);
+        for (auto it = node.begin(); it != node.end(); ++it) {
+            ForceBlockStyle(it->second);
+        }
+    } else if (node.IsSequence()) {
+        node.SetStyle(YAML::EmitterStyle::Block);
+        for (std::size_t i = 0; i < node.size(); ++i) {
+            ForceBlockStyle(node[i]);
+        }
+    }
+}
+
 std::string EmitNode(const YAML::Node& node) {
+    YAML::Node block = YAML::Clone(node);
+    ForceBlockStyle(block);
     YAML::Emitter out;
-    out << node;
+    out << block;
     return std::string(out.c_str());
 }
 

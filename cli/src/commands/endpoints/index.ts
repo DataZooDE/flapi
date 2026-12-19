@@ -10,6 +10,8 @@ import { validateEndpointConfig, reloadEndpointConfig, reloadEndpointFile } from
 import { registerWizardCommand } from './wizard';
 import chalk from 'chalk';
 import * as fs from 'node:fs/promises';
+import * as nodePath from 'node:path';
+import { dump as dumpYaml } from 'js-yaml';
 
 export function registerEndpointCommands(program: Command, ctx: CliContext) {
   const endpoints = program
@@ -106,13 +108,39 @@ export function registerEndpointCommands(program: Command, ctx: CliContext) {
     endpoints
       .command('create')
       .description('Create a new endpoint')
+      .option('--allow-missing-template', 'Create endpoint even if its SQL template file does not exist yet')
   )
-    .action(async (options: { file?: string; stdin?: boolean }) => {
+    .action(async (options: { file?: string; stdin?: boolean; allowMissingTemplate?: boolean }) => {
       const spinner = Console.spinner('Creating endpoint...');
       try {
         const payload = await resolvePayload(options);
-        await ctx.client.post('/api/v1/_config/endpoints', payload);
+        let requestBody: unknown = payload;
+        let headers: Record<string, string> | undefined;
+        if (options.file && ['.yaml', '.yml'].includes(nodePath.extname(options.file).toLowerCase())) {
+          requestBody = await fs.readFile(nodePath.resolve(options.file), 'utf-8');
+          headers = { 'Content-Type': 'application/yaml' };
+        }
+        const response = await ctx.client.post('/api/v1/_config/endpoints', requestBody, headers ? { headers } : undefined);
+        const warnings: string[] = Array.isArray(response.data?.warnings) ? response.data.warnings : [];
+        const missingWarning = warnings.find((w) => w.includes('Template file does not exist'));
+        if (missingWarning && !options.allowMissingTemplate) {
+          const createdPath = response.data?.['url-path'] ?? response.data?.slug ?? response.data?.endpoint;
+          const createdMethod = typeof (payload as Record<string, unknown>)?.method === 'string'
+            ? String((payload as Record<string, unknown>).method)
+            : undefined;
+          if (createdPath) {
+            try {
+              await ctx.client.delete(buildEndpointUrl(String(createdPath), '', createdMethod));
+            } catch {
+              // Best-effort rollback of broken endpoint
+            }
+          }
+          throw new Error(missingWarning);
+        }
         spinner.succeed(chalk.green('✓ Endpoint created successfully'));
+        if (warnings.length > 0) {
+          warnings.forEach((w) => Console.warn(w));
+        }
       } catch (error) {
         spinner.fail(chalk.red('✗ Failed to create endpoint'));
         handleError(error, ctx.config);
@@ -147,7 +175,7 @@ export function registerEndpointCommands(program: Command, ctx: CliContext) {
     .option('--force', 'Skip confirmation prompt')
     .action(async (path: string, options: { method?: string; force?: boolean }) => {
       if (!options.force && !ctx.config.yes) {
-        Console.warn(`Use --force or --yes to delete endpoint ${path}`);
+        Console.error(`Use --force or --yes to delete endpoint ${path}`);
         process.exitCode = 1;
         return;
       }
@@ -175,16 +203,21 @@ export function registerEndpointCommands(program: Command, ctx: CliContext) {
       try {
         let yamlContent: string;
         
-        if (options.file) {
+        if (options.file && options.file !== '-') {
           // Read YAML content from file
           yamlContent = await fs.readFile(options.file, 'utf-8');
-        } else {
-          // Read from stdin
+        } else if (options.file === '-' || !process.stdin.isTTY) {
+          // Read from stdin only when explicitly requested (`-`) or piped/non-TTY
           yamlContent = await new Promise((resolve) => {
             const chunks: Buffer[] = [];
             process.stdin.on('data', (chunk) => chunks.push(chunk));
             process.stdin.on('end', () => resolve(Buffer.concat(chunks).toString('utf-8')));
           });
+        } else {
+          // Interactive TTY without --file: fetch the live endpoint configuration and validate it
+          const endpointUrl = buildEndpointUrl(path, '', options.method);
+          const epRes = await ctx.client.get(endpointUrl);
+          yamlContent = dumpYaml(epRes.data);
         }
 
         if (yamlContent.trim().length === 0) {

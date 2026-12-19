@@ -360,9 +360,9 @@ export function renderCacheTable(caches: Record<string, any>) {
     head: [
       chalk.bold.cyan('Path'),
       chalk.bold.green('Enabled'),
-      chalk.bold.yellow('Refresh Time'),
+      chalk.bold.yellow('Schedule'),
       chalk.bold.blue('Cache Table'),
-      chalk.bold.red('Cache Source')
+      chalk.bold.red('Template File')
     ],
     colWidths: [20, 10, 15, 20, 35],
     style: {
@@ -379,18 +379,19 @@ export function renderCacheTable(caches: Record<string, any>) {
     }
 
     const enabled = cache?.enabled === true ? '✓' : '✗';
-    const refreshTime = cache?.refreshTime || 'N/A';
-    const cacheTable = cache?.cacheTable || 'N/A';
-    const cacheSource = cache?.cacheSource ? 
-      (cache.cacheSource.length > 30 ? '...' + cache.cacheSource.slice(-27) : cache.cacheSource) : 
-      'N/A';
+    const schedule = cache?.schedule ?? cache?.refreshTime ?? 'N/A';
+    const cacheTable = cache?.table ?? cache?.cacheTable ?? 'N/A';
+    const rawTemplate = cache?.templateFile ?? cache?.['template-file'] ?? cache?.cacheSource;
+    const templateFile = rawTemplate
+      ? (String(rawTemplate).length > 30 ? '...' + String(rawTemplate).slice(-27) : String(rawTemplate))
+      : 'N/A';
 
     table.push([
       chalk.cyan(path),
       cache?.enabled === true ? chalk.green(enabled) : chalk.red(enabled),
-      chalk.yellow(String(refreshTime)),
+      chalk.yellow(String(schedule)),
       chalk.blue(String(cacheTable)),
-      chalk.gray(String(cacheSource))
+      chalk.gray(String(templateFile))
     ]);
   }
 

@@ -155,8 +155,8 @@ ORDER BY nation
 |---|---|
 | (top) | `ping` (GET project), `health` (GET `_config/health`), `metrics [-e, --endpoint <path>]` |
 | `config` | `show`, `validate [-f file] [-d dir]` (client-side check of YAML files; prefer `flapi --validate-config`), `env` (whitelisted env vars), `filesystem`, `log-level get\|set <level>\|list` |
-| `project` | `get`, `init [name] [--force] [--skip-validation] [--no-examples] [--advanced] [--ai]` (local scaffold, see `flapi-setup`) |
-| `endpoints` | `list`, `get <path>`, `parameters <path>`, `create -f <file>\|--stdin`, `update <path> -f <file>\|--stdin`, `delete <path> [--force]`, `validate <path> -f <file>`, `reload <path>`, `wizard [--ai] [--output-file f] [--dry-run] [--skip-validation]` |
+| `project` | `get`, `init [name] [--force] [--skip-validation] [--no-examples]` (local scaffold, see `flapi-setup`) |
+| `endpoints` | `list`, `get <path>`, `parameters <path>`, `create -f <file>\|--stdin [--allow-missing-template]`, `update <path> -f <file>\|--stdin`, `delete <path> [--force]`, `validate <path> [-f <file>]`, `reload <path>`, `wizard [--ai] [--output-file f] [--dry-run] [--skip-validation]` |
 | `templates` | `list`, `get <path>`, `update <path> -f <file>\|--stdin`, `expand <path> -p '<json>'\|--params-file f`, `test <path> -p '<json>'` (runs it, 10 rows) |
 | `cache` | `list`, `get <path>`, `update <path> [--enabled] [--schedule 5m] [--table] [--schema] [-f file]`, `template <path>`, `update-template <path> -f <file>`, `refresh <path> [--full]`, `gc <path>`, `audit [path] [-o table]` |
 | `schema` | `get [--connection c] [--table t] [--database d]`, `refresh [--connection c] [--force]`, `connections` (configured connections), `tables [--connection c]` (tables only, no views) |
@@ -258,7 +258,7 @@ Keep `flapi` on `PATH` so step 1 catches invalid YAML before the server sees it.
 ## Schema introspection
 
 ```bash
-flapii schema get                       # every attached database: tables, columns, types
+flapii schema get [--connection c] [--table t] [--database d]
 flapii schema refresh
 curl -s -H "X-Config-Token: $FLAPI_CONFIG_SERVICE_TOKEN" http://localhost:8080/api/v1/_config/schema
 ```

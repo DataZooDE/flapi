@@ -441,8 +441,8 @@ connection: [customers-db]
 
 An empty body gives `400` with `"No YAML given: send the endpoint YAML as the request body"`.
 
-**CLI:** `flapii endpoints validate /customers -f endpoint.yaml` (or pipe the YAML on stdin; with
-neither, flapii stops with `No YAML given: pass --file <path> or pipe the YAML on stdin`)
+**CLI:** `flapii endpoints validate /customers -f endpoint.yaml` (or pipe YAML via stdin / `--file -`;
+without `--file` on an interactive TTY, flapii fetches and validates the live endpoint configuration)
 
 ---
 
@@ -1293,8 +1293,10 @@ Authorization: Bearer <token>
 **Response (200):**
 ```json
 {
-  "success": true,
-  "message": "Schema refreshed"
+  "status": "refreshed",
+  "message": "Schema refreshed successfully",
+  "connections_refreshed": 2,
+  "tables_discovered": 4
 }
 ```
 
@@ -1696,8 +1698,6 @@ flapii project init --force
 | `--force` | Overwrite existing files |
 | `--skip-validation` | Skip config validation after setup |
 | `--no-examples` | Create minimal structure |
-| `--advanced` | Include additional templates |
-| `--ai` | Use AI assistance (requires Gemini API key) |
 
 **Creates:**
 ```
@@ -1756,6 +1756,7 @@ cat endpoint.json | flapii endpoints create --stdin
 |--------|-------|-------------|
 | `--file` | `-f` | JSON/YAML file with endpoint config |
 | `--stdin` | - | Read config from stdin |
+| `--allow-missing-template` | - | Allow creation when `template-source` does not exist yet |
 
 ---
 

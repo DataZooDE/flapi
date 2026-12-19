@@ -44,12 +44,15 @@ struct Outcome {
     std::string error;         // why, when !ok
     EndpointConfig config;     // the parsed endpoint, when ok
     std::string file;          // the YAML written
+    std::vector<std::string> warnings;  // non-blocking warnings (e.g. missing template-source)
 };
 
 /// Create: `doc` is the endpoint document (the YAML file's content). Written to
 /// <template dir>/<slug>.yaml, parsed, validated and added; the file is removed
 /// again on any failure. 409 when the endpoint or the file already exists.
-Outcome CreateFromDocument(ConfigManager& cm, const YAML::Node& doc);
+/// When `raw_yaml_text` is non-empty YAML (not JSON), preserves comments/layout.
+Outcome CreateFromDocument(ConfigManager& cm, const YAML::Node& doc,
+                           const std::string& raw_yaml_text = "");
 
 /// Update: `patch` is deep-merged onto the endpoint's YAML (maps merge,
 /// everything else is replaced), written, re-parsed and swapped in; the old
@@ -58,8 +61,10 @@ Outcome CreateFromDocument(ConfigManager& cm, const YAML::Node& doc);
 Outcome UpdateFromPatch(ConfigManager& cm, const EndpointConfig& existing, const YAML::Node& patch);
 
 /// Remove a deleted endpoint's YAML, only when it lies inside the templates
-/// directory. The SQL template is left alone. Returns "" or a warning.
-std::string RemoveEndpointFile(const ConfigManager& cm, const std::string& file);
+/// directory, and remove its local SQL template file if no remaining endpoint
+/// references it. Returns "" or a warning.
+std::string RemoveEndpointFile(const ConfigManager& cm, const std::string& file,
+                               const std::string& deleted_template_source = "");
 
 /// Why reloadEndpointConfig() failed for an endpoint that exists: the missing
 /// file, the parse error or the validation errors.

@@ -412,7 +412,7 @@ const std::vector<std::string>& ConfigManager::KnownTopLevelKeys() {
         "log-level", "stall-timeout-s", "log-format", "log-http-requests", "cache-schema", "telemetry",
         "template", "duckdb", "ducklake", "audit", "tracing", "storage", "mcp",
         "heartbeat", "connections", "rate_limit", "cors", "enforce-https", "auth",
-        "version", "environment-whitelist", "server", "duckdb-hardening",
+        "cli", "version", "environment-whitelist", "server", "duckdb-hardening",
         "max-request-body-bytes"};
     return keys;
 }

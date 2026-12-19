@@ -50,10 +50,10 @@ needs no server.
 |---|---|
 | `-f`, `--force` | Overwrite existing files. Without it, existing files are skipped (`flapi.yaml already exists, skipping`), so rerunning is safe. |
 | `--skip-validation` | Skip the check at the end |
-| `--no-examples`, `--advanced`, `--ai` | Listed by `--help`, **not implemented** in 26.6.13: the output is the same as without them |
+| `--no-examples` | Omit the sample endpoint, CSV, and `common/` files for a minimal project |
 
-It exits `0` on success, `2` on a permission error and `1` on anything else,
-including an invalid project name.
+It exits `0` on success, `2` on a permission error, `3` on an invalid project
+name, and `1` on anything else.
 
 To show the cache commands later, give the project a DuckLake catalog and one
 cached endpoint. Add the `ducklake:` block to `demo/flapi.yaml`, which then
@@ -294,11 +294,13 @@ flapii endpoints validate /by-category --file ../drafts/by-category.yaml
 }
 ```
 
-The warning is expected: the server looks for the template in its own
-`template.path`. Create the endpoint, then upload the template:
+Unless `--allow-missing-template` is passed, `flapii endpoints create` rejects a
+missing template on disk (rolling back the created endpoint). Create the SQL
+file first (or pass `--allow-missing-template` when uploading the template
+immediately afterward):
 
 ```bash
-flapii endpoints create --file ../drafts/by-category.yaml
+flapii endpoints create --file ../drafts/by-category.yaml --allow-missing-template
 flapii templates update /by-category --file ../drafts/by_category.sql
 curl 'http://localhost:8080/by-category?category=toys'
 ```
@@ -308,9 +310,9 @@ curl 'http://localhost:8080/by-category?category=toys'
 ```
 
 `create` writes `sqls/by-category.yaml` on the server's disk and registers the
-endpoint at once; `templates update` writes `sqls/by_category.sql`. Between the
-two, requests to the new endpoint fail with `500`. `--file` takes YAML or JSON;
-`--stdin` reads the payload from a pipe.
+endpoint at once; `templates update` writes `sqls/by_category.sql`. `--file`
+takes YAML or JSON (YAML files keep their comments in block style); `--stdin`
+reads the payload from a pipe.
 
 ### Update
 
@@ -326,10 +328,9 @@ curl 'http://localhost:8080/by-category?category=misc'
 {"errors":[{"message":"Invalid enum value","field":"category"}]}
 ```
 
-`update` replaces the endpoint's whole config and writes its YAML file. It
-patches the file in place where it can, keeping comments; a file it cannot
-patch, and every file `create` writes, comes out in flow style
-(`{url-path: /by-category, method: GET, request: [...]}`) with no comments.
+`update` replaces the endpoint's whole config and writes its YAML file in block
+style, patching in place where it can to keep comments. `create` from a `.yaml`
+file also preserves comments and writes block style.
 
 ### Hand edits and reload
 
@@ -389,7 +390,8 @@ flapii endpoints delete /cheap --force
 
 Without `--force` (or the global `--yes`) it stops with
 `Use --force or --yes to delete endpoint /cheap` and exit code `1`. Delete
-unregisters the endpoint and removes `cheap.yaml`; `cheap.sql` stays on disk.
+unregisters the endpoint, removes `cheap.yaml`, and removes `cheap.sql` if no
+other endpoint uses it (shared templates stay on disk).
 
 `flapii endpoints wizard` creates an endpoint interactively (`--ai` asks
 Gemini to draft it; `--output-file` writes the YAML instead). Not for scripts.
@@ -461,8 +463,8 @@ flapii cache get /sample-cached
 ```
 
 `flapii cache list` returns the same for every endpoint, uncached ones
-included (`"enabled": false`). Use its JSON: the table view shows `N/A` for
-the schedule and table.
+included (`"enabled": false`); `-o table` displays `Endpoint`, `Enabled`,
+`Schedule`, `Table`, and `Template`.
 
 **Refresh now**, or rebuild from scratch with `--full` (drops the table and
 erases the incremental watermark):
@@ -547,12 +549,12 @@ flapii schema tables --connection cache
 (`cache`) or a database a connection's `init` attaches. A connection that only
 holds a file path, like `sample-data`, attaches nothing and lists no tables.
 
-`flapii schema get` returns every database, table and column. Its
-`--connection`, `--table` and `-d`, `--database` options filter nothing in
-26.11.25; filter with `jq`:
+`flapii schema get` returns attached databases, tables, and columns, and
+supports `--connection`, `--table`, and `-d`/`--database` filters (as well as
+`-o table`):
 
 ```bash
-flapii schema get | jq '.cache.tables.sample_cache.columns | keys'
+flapii schema get --connection cache --table sample_cache
 ```
 
 ```json
@@ -836,17 +838,17 @@ Add `&target=cache` to check a cache's populate template the same way.
 | `[404] Not Found` with "The config service may be disabled" | Server started without `--config-service` | Restart with `--config-service --config-service-token <t>` |
 | `No token was sent (HTTP 401)` | flapii has no token | Export `FLAPI_CONFIG_SERVICE_TOKEN`, or pass `-t` |
 | `rejected the token flapii sent` | Token differs from the server's | Use the token from the server's command line or banner |
-| `--auth-token` seems ignored | `FLAPI_CONFIG_SERVICE_TOKEN` is exported and wins | Pass `-t <token>` |
+| `--auth-token` vs `FLAPI_CONFIG_SERVICE_TOKEN` | Explicit `--auth-token` / `-t` overrides `FLAPI_CONFIG_SERVICE_TOKEN` | Pass `-t <token>` or `--auth-token <token>` |
 | `Cannot reach flAPI at http://localhost:8080` | Wrong port or host | `-u http://host:port` or `FLAPI_BASE_URL` |
-| `endpoints validate` hangs | No `--file`, so it waits for YAML on stdin | Pass `--file <yaml>` |
-| A new endpoint answers `500` | Created, template not uploaded yet | `flapii templates update <path> --file <sql>` |
+| `endpoints validate` without `--file` | On an interactive TTY, it validates the live endpoint config; on piped stdin, it reads stdin | Pass `--file <yaml>` (or `--file -` for stdin) |
+| A new endpoint answers `500` | Created with `--allow-missing-template`, template not uploaded yet | `flapii templates update <path> --file <sql>` |
 | A YAML edit has no effect | Endpoint YAML is read only at startup and on reload | `flapii endpoints reload <path>`; new files: `--file` |
 | `reload /x` → `404 Endpoint not found` | The server never loaded that file | `flapii endpoints reload --file sqls/x.yaml` |
 | `error: unknown option '--endpoint'` from flapii | `--endpoint` belongs to the server's one-shot `flapi cache refresh` | flapii takes the path as an argument: `flapii cache refresh <path>` |
 | `flapi cache refresh` → `holds the DuckLake catalog lock` | A server has the file catalog open | Refresh through it: `flapii cache refresh <path>` |
 | `log-level get` says `info` on a `warning` server | `get` reports the last `set` | `set` once to align |
-| `[DEP0169] DeprecationWarning: url.parse()` on stderr | Printed by a library inside the pip-installed flapii | Harmless; ignore it |
-| `flapii --version` prints `26.6.13`, not the server's version | It is the CLI's own version | `flapii health` shows `server.version` |
+| `[DEP0169] DeprecationWarning: url.parse()` on stderr | Printed by older Node/CLI builds (`26.6.13`) | Upgrade to `26.11.26` |
+| `flapii --version` prints `26.11.26`, not the server's version | It is the CLI's own version | `flapii health` shows `server.version` |
 
 ## Next
 
