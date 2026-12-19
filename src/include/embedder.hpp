@@ -88,6 +88,25 @@ public:
         /// covered: a host that must decide every query should set mcp_only.
         /// Empty: flAPI decides alone.
         McpCallAuthorizer authorize_mcp_call;
+        /// Notified once per MCP call that authorize_mcp_call allowed (and for
+        /// non-listing/non-negotiation methods when authorize_mcp_call is
+        /// unset), after the response is built, carrying the McpCall, outcome
+        /// (Ok or Error), any error text, the row count and the elapsed
+        /// duration in milliseconds (>= 0). Does not fire when
+        /// authorize_mcp_call refused or threw, or on HTTP 401 auth failure.
+        /// For `async` tool calls that return a task handle, fires once when
+        /// the submission response is built (rows = 0); for `async-after-ms`
+        /// that finishes inline, reports the inline result; subsequent
+        /// `tasks/get` and `tasks/cancel` calls each fire if allowed.
+        /// Exceptions are caught and logged and never break the response.
+        McpCallFinished mcp_call_finished;
+        /// Notified when MCP authentication rejects a request with HTTP 401
+        /// (on `initialize` or any authenticated MCP method), carrying the
+        /// HTTP request, failure reason and best-effort issuer (`iss` claim
+        /// from an unverified JWT if present, else the configured OIDC issuer
+        /// URL, else empty). Exceptions are caught and logged and never break
+        /// the 401 response.
+        McpAuthFailed mcp_auth_failed;
         /// Make authorize_mcp_call the only authorization of MCP calls: flAPI
         /// then skips its own per-endpoint role checks on MCP - an mcp-tool's,
         /// mcp-resource's or mcp-prompt's `allowed-roles`, including the refusal

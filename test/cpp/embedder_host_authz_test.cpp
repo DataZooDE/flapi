@@ -143,7 +143,7 @@ struct Served {
         server = std::thread([this] { embedder->serve(); });
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
         while (std::chrono::steady_clock::now() < deadline) {
-            if (auto r = HTTPClient::post_json(base + "/mcp/jsonrpc", R"({"jsonrpc":"2.0","id":0,"method":"ping"})", kAlice);
+            if (auto r = HTTPClient::get(base + "/health");
                 r && r->status_code == 200) {
                 return;
             }

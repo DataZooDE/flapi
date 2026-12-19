@@ -84,6 +84,10 @@ public:
      * flAPI's per-endpoint allowed-roles checks, the authorizer decides alone.
      */
     void setCallAuthorizer(McpCallAuthorizer authorizer, bool only_authorization = false);
+    // Embedder::Options::mcp_call_finished. Set once, before the server starts serving.
+    void setCallFinished(McpCallFinished callback);
+    // Embedder::Options::mcp_auth_failed. Set once, before the server starts serving.
+    void setAuthFailed(McpAuthFailed callback);
     // Embedder::Options::public_tool_error, handed to the tool handler.
     void setPublicToolError(std::function<std::string(const std::string&, const std::string&)> publisher);
     // Embedder::Options::mcp_task_hooks. Set once, before the server starts serving.
@@ -108,7 +112,30 @@ private:
     // The host's answer for a call that runs something, or nullopt to go on.
     /// A JSON-RPC error object; `message` is escaped.
     static std::string jsonRpcError(int code, const std::string& message);
-    std::optional<MCPResponse> askHostAboutCall(const MCPRequest& request, const crow::request& http_req) const;
+    // Owns the parsed params/principal so McpCall stays valid through execution and mcp_call_finished.
+    struct PreparedHostCall {
+        std::string method;
+        std::string name;
+        McpPrincipal principal;
+        crow::json::rvalue params_storage;
+        bool has_arguments = false;
+        const EndpointConfig* endpoint = nullptr;
+
+        McpCall view(const crow::request& http_req) const {
+            const crow::json::rvalue* args =
+                (has_arguments && params_storage && params_storage.t() == crow::json::type::Object &&
+                 params_storage.has("arguments"))
+                    ? &params_storage["arguments"]
+                    : nullptr;
+            return McpCall{method, name, http_req, principal, args, endpoint};
+        }
+    };
+    PreparedHostCall prepareHostCall(const MCPRequest& request, const crow::request& http_req) const;
+    std::optional<MCPResponse> askHostAboutPreparedCall(const MCPRequest& request,
+                                                        const PreparedHostCall& prepared,
+                                                        const crow::request& http_req) const;
+    void notifyCallFinished(const McpCall& call, const MCPResponse& response, std::int64_t duration_ms) const;
+    void notifyAuthFailed(const crow::request& http_req) const;
     // The caller as flAPI's MCP authentication finds it (McpCall::principal).
     McpPrincipal principalOf(const crow::request& http_req) const;
     // The host's listing filter's answer for one item; an exception is false.
@@ -300,6 +327,8 @@ private:
     std::unique_ptr<MCPAuthHandler> auth_handler_;
     std::unique_ptr<ConfigToolAdapter> config_tool_adapter_;
     McpCallAuthorizer call_authorizer_;
+    McpCallFinished call_finished_;
+    McpAuthFailed auth_failed_;
     // The host's authorizer replaces flAPI's per-endpoint role checks.
     bool host_authorizes_calls_ = false;
     // Which items a listing shows to a caller (Embedder::Options::mcp_list_filter).

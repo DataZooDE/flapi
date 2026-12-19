@@ -85,6 +85,14 @@ void MCPRouteHandlers::setCallAuthorizer(McpCallAuthorizer authorizer, bool only
     }
 }
 
+void MCPRouteHandlers::setCallFinished(McpCallFinished callback) {
+    call_finished_ = std::move(callback);
+}
+
+void MCPRouteHandlers::setAuthFailed(McpAuthFailed callback) {
+    auth_failed_ = std::move(callback);
+}
+
 void MCPRouteHandlers::setPublicToolError(
     std::function<std::string(const std::string&, const std::string&)> publisher) {
     if (tool_handler_) {
@@ -641,6 +649,7 @@ void MCPRouteHandlers::registerRoutes(flapi::FlapiApp& app, int port, bool servi
                         if (mcp_request->method == "initialize"
                             && auth_handler_->methodRequiresAuth("initialize") && !auth_context) {
                             CROW_LOG_WARNING << "MCP initialize: authentication required but failed";
+                            notifyAuthFailed(req);
                             MCPResponse mcp_response;
                             mcp_response.id = mcp_request->id;
                             mcp_response.error = mcpAuthFailureError(req, "initialize");
@@ -650,6 +659,7 @@ void MCPRouteHandlers::registerRoutes(flapi::FlapiApp& app, int port, bool servi
                         }
                     } else if (!auth_handler_->authorizeMethod(mcp_request->method, auth_context)) {
                         CROW_LOG_WARNING << "MCP method " << mcp_request->method << " requires authentication";
+                        notifyAuthFailed(req);
                         MCPResponse mcp_response;
                         mcp_response.id = mcp_request->id;
                         mcp_response.error = mcpAuthFailureError(req, "method: " + mcp_request->method);
@@ -1461,62 +1471,204 @@ bool MCPRouteHandlers::hostListsItem(const McpListItem& item) const {
     return false;
 }
 
-std::optional<MCPResponse> MCPRouteHandlers::askHostAboutCall(const MCPRequest& request,
-                                                               const crow::request& http_req) const {
-    if (!call_authorizer_ || mcpMethodSkipsHost(request.method)) {
-        return std::nullopt;
+namespace {
+
+void summarizeMcpResponse(const MCPResponse& response,
+                          McpCallOutcome& out_outcome,
+                          std::string& out_error,
+                          std::int64_t& out_rows) {
+    out_outcome = McpCallOutcome::Ok;
+    out_error.clear();
+    out_rows = 0;
+
+    if (!response.error.empty()) {
+        out_outcome = McpCallOutcome::Error;
+        auto err = crow::json::load(response.error);
+        if (err && err.t() == crow::json::type::Object && err.has("message") &&
+            err["message"].t() == crow::json::type::String) {
+            out_error = err["message"].s();
+        } else {
+            out_error = response.error;
+        }
+        return;
     }
-    // What the call names, as the client sent it; anything but a string is ""
-    // (the host still decides: a malformed call is refused or left to flAPI).
-    auto params = crow::json::load(request.params.dump());
-    const bool has_params = params && params.t() == crow::json::type::Object;
-    std::string name;
-    const crow::json::rvalue* arguments = nullptr;
-    const EndpointConfig* endpoint = nullptr;
+
+    if (response.result.empty()) {
+        return;
+    }
+
+    auto res = crow::json::load(response.result);
+    if (!res || res.t() != crow::json::type::Object) {
+        return;
+    }
+
+    if (res.has("isError") && res["isError"].t() == crow::json::type::True) {
+        out_outcome = McpCallOutcome::Error;
+        if (res.has("content") && res["content"].t() == crow::json::type::List && res["content"].size() > 0) {
+            const auto& first = res["content"][0];
+            if (first.t() == crow::json::type::Object && first.has("text") &&
+                first["text"].t() == crow::json::type::String) {
+                out_error = first["text"].s();
+            }
+        }
+        if (out_error.empty()) {
+            out_error = response.result;
+        }
+        return;
+    }
+
+    if (res.has("structuredContent") && res["structuredContent"].t() == crow::json::type::Object) {
+        const auto& sc = res["structuredContent"];
+        if (sc.has("row_count") && sc["row_count"].t() == crow::json::type::Number) {
+            out_rows = sc["row_count"].i();
+            return;
+        }
+        if (sc.has("rows") && sc["rows"].t() == crow::json::type::Object) {
+            const auto& rows_obj = sc["rows"];
+            if (rows_obj.has("row_count") && rows_obj["row_count"].t() == crow::json::type::Number) {
+                out_rows = rows_obj["row_count"].i();
+                return;
+            }
+            if (rows_obj.has("data") && rows_obj["data"].t() == crow::json::type::List &&
+                rows_obj["data"].size() > 0) {
+                out_rows = static_cast<std::int64_t>(rows_obj["data"].size());
+                return;
+            }
+            if (rows_obj.has("rows_affected") && rows_obj["rows_affected"].t() == crow::json::type::Number) {
+                out_rows = rows_obj["rows_affected"].i();
+                return;
+            }
+        }
+        return;
+    }
+
+    if (res.has("contents") && res["contents"].t() == crow::json::type::List && res["contents"].size() > 0) {
+        const auto& first = res["contents"][0];
+        if (first.t() == crow::json::type::Object && first.has("text") &&
+            first["text"].t() == crow::json::type::String) {
+            auto rows = crow::json::load(first["text"].s());
+            if (rows && rows.t() == crow::json::type::List) {
+                out_rows = static_cast<std::int64_t>(rows.size());
+            }
+        }
+    }
+}
+
+void classifyAuthFailure(const crow::request& http_req,
+                         const MCPAuthConfig& auth,
+                         std::string& out_reason,
+                         std::string& out_issuer) {
+    out_reason.clear();
+    out_issuer.clear();
+
+    const std::string header = http_req.get_header_value("Authorization");
+    const auto space = header.find(' ');
+    const bool empty_or_scheme_only =
+        header.empty() ||
+        (space != std::string::npos && header.find_first_not_of(' ', space) == std::string::npos);
+
+    if (empty_or_scheme_only) {
+        out_reason = "missing_token";
+    } else if (auth.type == "basic") {
+        out_reason = "invalid_credentials";
+    } else if (header.rfind("Bearer ", 0) != 0) {
+        out_reason = "invalid_token";
+    } else {
+        const std::string token = header.substr(7);
+        auto decoded = DecodedJWT::Decode(token);
+        if (!decoded) {
+            out_reason = "invalid_token";
+        } else {
+            const auto& payload = decoded->payload();
+            if (payload.has("iss") && payload["iss"].t() == crow::json::type::String) {
+                out_issuer = payload["iss"].s();
+            }
+
+            const std::string expected_issuer =
+                (auth.type == "oidc" && auth.oidc) ? auth.oidc->issuer_url : auth.jwt_issuer;
+            if (!expected_issuer.empty() && !out_issuer.empty() && out_issuer != expected_issuer) {
+                out_reason = "unknown_issuer";
+            } else if (payload.has("exp") && payload["exp"].t() == crow::json::type::Number) {
+                const auto now_sec = std::chrono::duration_cast<std::chrono::seconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count();
+                const std::int64_t exp_sec = payload["exp"].i();
+                const bool expired = (auth.type == "oidc" && auth.oidc)
+                    ? (now_sec > exp_sec + static_cast<std::int64_t>(auth.oidc->clock_skew_seconds))
+                    : (now_sec >= exp_sec);
+                out_reason = expired ? "token_expired" : "invalid_token";
+            } else {
+                out_reason = "invalid_token";
+            }
+        }
+    }
+
+    if (out_issuer.empty() && auth.type == "oidc" && auth.oidc && !auth.oidc->issuer_url.empty()) {
+        out_issuer = auth.oidc->issuer_url;
+    }
+}
+
+}  // namespace
+
+MCPRouteHandlers::PreparedHostCall MCPRouteHandlers::prepareHostCall(const MCPRequest& request,
+                                                                     const crow::request& http_req) const {
+    PreparedHostCall prepared;
+    prepared.method = request.method;
+    prepared.params_storage = crow::json::load(request.params.dump());
+    const bool has_params = prepared.params_storage &&
+                            prepared.params_storage.t() == crow::json::type::Object;
     if (has_params) {
         const auto& m = request.method;
         if (m == "tools/call" || m == "prompts/get") {
-            name = stringMember(params, "name");
-            if (params.has("arguments")) {
-                arguments = &params["arguments"];
-            }
+            prepared.name = stringMember(prepared.params_storage, "name");
+            prepared.has_arguments = prepared.params_storage.has("arguments");
         } else if (m == "resources/read") {
-            name = stringMember(params, "uri");
+            prepared.name = stringMember(prepared.params_storage, "uri");
         } else if (m == "completion/complete") {
             // flAPI's own form names the tool or prompt in `ref`; the spec's is
             // {"type": "ref/prompt", "name": ...} or {"type": "ref/resource", "uri": ...}.
-            name = stringMember(params, "ref");
-            if (name.empty() && params.has("ref")) {
-                name = stringMember(params["ref"], "name");
-                if (name.empty()) {
-                    name = stringMember(params["ref"], "uri");
+            prepared.name = stringMember(prepared.params_storage, "ref");
+            if (prepared.name.empty() && prepared.params_storage.has("ref")) {
+                prepared.name = stringMember(prepared.params_storage["ref"], "name");
+                if (prepared.name.empty()) {
+                    prepared.name = stringMember(prepared.params_storage["ref"], "uri");
                 }
             }
         } else if (m == "logging/setLevel") {
-            name = stringMember(params, "level");
+            prepared.name = stringMember(prepared.params_storage, "level");
         } else if (m.rfind("tasks/", 0) == 0) {
-            name = stringMember(params, "taskId");
+            prepared.name = stringMember(prepared.params_storage, "taskId");
         }
-        if (!name.empty()) {
+        if (!prepared.name.empty()) {
             const std::string resource_name =
-                name.rfind("flapi://", 0) == 0 ? name.substr(std::string("flapi://").size()) : std::string();
+                prepared.name.rfind("flapi://", 0) == 0
+                    ? prepared.name.substr(std::string("flapi://").size())
+                    : std::string();
             const auto endpoint_table = config_manager_->getEndpoints();
             for (const auto& e : *endpoint_table) {
-                if ((m == "tools/call" && e.isMCPTool() && e.mcp_tool->name == name)
-                    || (m == "prompts/get" && e.isMCPPrompt() && e.mcp_prompt->name == name)
+                if ((m == "tools/call" && e.isMCPTool() && e.mcp_tool->name == prepared.name)
+                    || (m == "prompts/get" && e.isMCPPrompt() && e.mcp_prompt->name == prepared.name)
                     || (m == "resources/read" && e.isMCPResource() && e.mcp_resource->name == resource_name)) {
-                    endpoint = &e;
+                    prepared.endpoint = &e;
                     break;
                 }
             }
         }
     }
-    const McpPrincipal principal = principalOf(http_req);
+    prepared.principal = principalOf(http_req);
+    return prepared;
+}
+
+std::optional<MCPResponse> MCPRouteHandlers::askHostAboutPreparedCall(const MCPRequest& request,
+                                                                      const PreparedHostCall& prepared,
+                                                                      const crow::request& http_req) const {
+    if (!call_authorizer_ || mcpMethodSkipsHost(request.method)) {
+        return std::nullopt;
+    }
 
     std::optional<McpCallRefusal> refusal;
     bool failed = false;
     try {
-        refusal = call_authorizer_(McpCall{request.method, name, http_req, principal, arguments, endpoint});
+        refusal = call_authorizer_(prepared.view(http_req));
     } catch (const std::exception& e) {
         CROW_LOG_ERROR << "the host's MCP call authorizer failed on " << clientText(request.method) << ": " << e.what();
         failed = true;
@@ -1549,6 +1701,44 @@ std::optional<MCPResponse> MCPRouteHandlers::askHostAboutCall(const MCPRequest& 
     return response;
 }
 
+void MCPRouteHandlers::notifyCallFinished(const McpCall& call,
+                                          const MCPResponse& response,
+                                          std::int64_t duration_ms) const {
+    if (!call_finished_) {
+        return;
+    }
+    McpCallOutcome outcome = McpCallOutcome::Ok;
+    std::string error_text;
+    std::int64_t rows = 0;
+    summarizeMcpResponse(response, outcome, error_text, rows);
+    try {
+        call_finished_(call, outcome, error_text, rows, duration_ms);
+    } catch (const std::exception& e) {
+        CROW_LOG_ERROR << "the host's MCP call-finished hook failed on " << clientText(call.method)
+                       << " " << clientText(call.name) << ": " << e.what();
+    } catch (...) {
+        CROW_LOG_ERROR << "the host's MCP call-finished hook failed on " << clientText(call.method)
+                       << " " << clientText(call.name);
+    }
+}
+
+void MCPRouteHandlers::notifyAuthFailed(const crow::request& http_req) const {
+    if (!auth_failed_) {
+        return;
+    }
+    std::string reason;
+    std::string issuer;
+    const auto& mcp_auth = config_manager_->getMCPConfig().auth;
+    classifyAuthFailure(http_req, mcp_auth, reason, issuer);
+    try {
+        auth_failed_(http_req, reason, issuer);
+    } catch (const std::exception& e) {
+        CROW_LOG_ERROR << "the host's MCP auth-failed hook failed: " << e.what();
+    } catch (...) {
+        CROW_LOG_ERROR << "the host's MCP auth-failed hook failed";
+    }
+}
+
 // JSON-RPC message handling methods
 MCPResponse MCPRouteHandlers::handleMessage(const MCPRequest& request, const crow::request& http_req) const {
     // One endpoint table for the whole message: the host's authorizer, flAPI's
@@ -1559,8 +1749,15 @@ MCPResponse MCPRouteHandlers::handleMessage(const MCPRequest& request, const cro
     // The embedding host decides first whether a call that runs something may go
     // ahead (flapi::Embedder::Options::authorize_mcp_call).
     const auto authorized_table = config_manager_->getEndpoints();
-    if (auto refused = askHostAboutCall(request, http_req)) {
-        return *refused;
+    const bool skips_host = mcpMethodSkipsHost(request.method);
+    std::optional<PreparedHostCall> prepared_call;
+    if (!skips_host && (call_authorizer_ || call_finished_)) {
+        prepared_call.emplace(prepareHostCall(request, http_req));
+    }
+    if (call_authorizer_ && prepared_call) {
+        if (auto refused = askHostAboutPreparedCall(request, *prepared_call, http_req)) {
+            return *refused;
+        }
     }
     // The authorizer may reload (or otherwise change) the endpoint table on
     // this thread, which moves the pin to the new table. The call it allowed
@@ -1570,6 +1767,7 @@ MCPResponse MCPRouteHandlers::handleMessage(const MCPRequest& request, const cro
         authorized_pin.emplace(*config_manager_, authorized_table);
     }
 
+    const auto started_at = std::chrono::steady_clock::now();
     MCPResponse response;
     response.id = request.id;
 
@@ -1624,6 +1822,13 @@ MCPResponse MCPRouteHandlers::handleMessage(const MCPRequest& request, const cro
     } catch (const std::exception& e) {
         CROW_LOG_ERROR << "Error handling MCP method '" << request.method << "': " << e.what();
         response.error = jsonRpcError(-32603, "Internal error: " + std::string(e.what()));
+    }
+
+    if (call_finished_ && prepared_call) {
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - started_at).count();
+        notifyCallFinished(prepared_call->view(http_req), response,
+                           elapsed_ms < 0 ? std::int64_t{0} : static_cast<std::int64_t>(elapsed_ms));
     }
 
     return response;
@@ -1785,6 +1990,7 @@ MCPResponse MCPRouteHandlers::handleInitializeRequest(const MCPRequest& request,
         auth_context = auth_handler_->authenticate(http_req);
         if (!auth_context) {
             CROW_LOG_WARNING << "MCP initialize: authentication required but failed";
+            notifyAuthFailed(http_req);
             response.error = mcpAuthFailureError(http_req, "initialize");
             response.http_status = 401;
             response.www_authenticate = buildWwwAuthenticate(http_req, /*insufficient_scope=*/false);
