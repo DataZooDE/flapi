@@ -23,39 +23,226 @@ std::string toLowerAscii(std::string s) {
     return s;
 }
 
-bool isBlockedTagName(const std::string& lower_tag) {
+std::string localNameOf(const std::string& lower_name) {
+    const auto colon = lower_name.rfind(':');
+    return (colon == std::string::npos) ? lower_name : lower_name.substr(colon + 1);
+}
+
+std::string decodeXmlEntitiesOnce(const std::string& raw) {
+    std::string out;
+    out.reserve(raw.size());
+    const std::size_t n = raw.size();
+    std::size_t i = 0;
+    while (i < n) {
+        if (raw[i] != '&') {
+            out.push_back(raw[i++]);
+            continue;
+        }
+        if (i + 1 < n && raw[i + 1] == '#') {
+            std::size_t p = i + 2;
+            bool is_hex = false;
+            if (p < n && (raw[p] == 'x' || raw[p] == 'X')) {
+                is_hex = true;
+                ++p;
+            }
+            const std::size_t d_start = p;
+            unsigned long cp = 0;
+            std::size_t digits = 0;
+            while (p < n && digits < 16) {
+                unsigned char ch = static_cast<unsigned char>(raw[p]);
+                int val = -1;
+                if (is_hex && std::isxdigit(ch)) {
+                    if (ch >= '0' && ch <= '9') {
+                        val = ch - '0';
+                    } else if (ch >= 'a' && ch <= 'f') {
+                        val = 10 + (ch - 'a');
+                    } else {
+                        val = 10 + (ch - 'A');
+                    }
+                } else if (!is_hex && std::isdigit(ch)) {
+                    val = ch - '0';
+                } else {
+                    break;
+                }
+                if (cp <= 0x10FFFFUL) {
+                    cp = cp * (is_hex ? 16UL : 10UL) + static_cast<unsigned long>(val);
+                }
+                ++digits;
+                ++p;
+            }
+            if (digits > 0 && d_start < p) {
+                if (p < n && raw[p] == ';') {
+                    ++p;
+                }
+                if (cp >= 0x20 && cp <= 0x7E) {
+                    out.push_back(static_cast<char>(cp));
+                }
+                i = p;
+                continue;
+            }
+        } else {
+            const auto semi = raw.find(';', i + 1);
+            if (semi != std::string::npos && semi - i <= 12) {
+                const std::string ent = toLowerAscii(raw.substr(i + 1, semi - (i + 1)));
+                char decoded = '\0';
+                if (ent == "colon") decoded = ':';
+                else if (ent == "tab") decoded = '\t';
+                else if (ent == "newline") decoded = '\n';
+                else if (ent == "amp") decoded = '&';
+                else if (ent == "lt") decoded = '<';
+                else if (ent == "gt") decoded = '>';
+                else if (ent == "quot") decoded = '"';
+                else if (ent == "apos") decoded = '\'';
+                else if (ent == "nbsp") decoded = ' ';
+                if (decoded != '\0') {
+                    out.push_back(decoded);
+                    i = semi + 1;
+                    continue;
+                }
+            }
+        }
+        out.push_back(raw[i++]);
+    }
+    return out;
+}
+
+std::string decodeXmlEntities(const std::string& raw) {
+    std::string cur = raw;
+    for (int pass = 0; pass < 4; ++pass) {
+        std::string next = decodeXmlEntitiesOnce(cur);
+        if (next == cur) {
+            break;
+        }
+        cur = std::move(next);
+    }
+    return cur;
+}
+
+std::string compactForPolicyCheck(const std::string& raw, bool decode_css_escapes) {
+    std::string text = decodeXmlEntities(raw);
+    if (decode_css_escapes) {
+        // Strip CSS /* ... */ comments and decode CSS \hex escapes.
+        std::string css;
+        css.reserve(text.size());
+        const std::size_t n = text.size();
+        for (std::size_t i = 0; i < n;) {
+            if (text[i] == '/' && i + 1 < n && text[i + 1] == '*') {
+                const auto end = text.find("*/", i + 2);
+                i = (end == std::string::npos) ? n : (end + 2);
+                continue;
+            }
+            if (text[i] == '\\' && i + 1 < n) {
+                std::size_t p = i + 1;
+                unsigned long cp = 0;
+                std::size_t digits = 0;
+                while (p < n && digits < 6 && std::isxdigit(static_cast<unsigned char>(text[p]))) {
+                    unsigned char ch = static_cast<unsigned char>(text[p]);
+                    int val = (ch >= '0' && ch <= '9') ? (ch - '0')
+                                                       : ((ch >= 'a' && ch <= 'f') ? (10 + ch - 'a') : (10 + ch - 'A'));
+                    cp = cp * 16UL + static_cast<unsigned long>(val);
+                    ++digits;
+                    ++p;
+                }
+                if (digits > 0) {
+                    if (p < n && std::isspace(static_cast<unsigned char>(text[p]))) {
+                        ++p;
+                    }
+                    if (cp >= 0x20 && cp <= 0x7E) {
+                        css.push_back(static_cast<char>(cp));
+                    }
+                    i = p;
+                    continue;
+                }
+                css.push_back(text[i + 1]);
+                i += 2;
+                continue;
+            }
+            css.push_back(text[i++]);
+        }
+        text = std::move(css);
+    }
+
+    std::string compact;
+    compact.reserve(text.size());
+    for (unsigned char c : text) {
+        if (c > 0x20 && !std::isspace(c)) {
+            compact.push_back(static_cast<char>(std::tolower(c)));
+        }
+    }
+    return compact;
+}
+
+bool hasDangerousCssPayload(const std::string& css_text) {
+    const std::string compact = compactForPolicyCheck(css_text, /*decode_css_escapes=*/true);
+    return compact.find("@import") != std::string::npos ||
+           compact.find("expression(") != std::string::npos ||
+           compact.find("javascript:") != std::string::npos ||
+           compact.find("vbscript:") != std::string::npos ||
+           compact.find("data:text/html") != std::string::npos ||
+           compact.find("data:image/svg+xml") != std::string::npos ||
+           compact.find("behavior:") != std::string::npos ||
+           compact.find("-moz-binding") != std::string::npos;
+}
+
+bool isBlockedTagName(const std::string& lower_local_tag) {
     static const std::set<std::string> kBlockedTags = {
         "script", "iframe", "foreignobject", "object", "embed",
         "applet", "link",   "meta",          "base",   "form",
         "frame",  "frameset", "noscript"
     };
-    return kBlockedTags.find(lower_tag) != kBlockedTags.end();
+    return kBlockedTags.find(lower_local_tag) != kBlockedTags.end();
 }
 
-bool isDangerousUriOrHandler(const std::string& lower_name, const std::string& raw_val) {
-    if (lower_name.rfind("on", 0) == 0 && lower_name.size() > 2) {
+bool isDangerousUriOrHandler(const std::string& lower_local_name, const std::string& raw_val) {
+    if (lower_local_name.rfind("on", 0) == 0 && lower_local_name.size() > 2) {
         return true;
     }
-    // Strip ASCII whitespace and control characters to catch "java\tscript:" obfuscation.
-    std::string compact;
-    compact.reserve(raw_val.size());
-    for (unsigned char c : raw_val) {
-        if (c > 0x20 && !std::isspace(c)) {
-            compact.push_back(static_cast<char>(std::tolower(c)));
-        }
-    }
+    const std::string compact = compactForPolicyCheck(raw_val, /*decode_css_escapes=*/false);
     if (compact.find("javascript:") != std::string::npos ||
         compact.find("vbscript:") != std::string::npos ||
         compact.find("data:text/html") != std::string::npos ||
         compact.find("data:image/svg+xml") != std::string::npos) {
         return true;
     }
-    if (lower_name == "style" &&
-        (compact.find("expression(") != std::string::npos ||
-         compact.find("@import") != std::string::npos)) {
+    if (lower_local_name == "style" && hasDangerousCssPayload(raw_val)) {
         return true;
     }
     return false;
+}
+
+// Locate closing `</prefix:local_tag>` (or `</local_tag>`), returning {inner_end, after_gt}.
+std::pair<std::size_t, std::size_t> findClosingTag(const std::string& input,
+                                                   std::size_t start_pos,
+                                                   const std::string& lower_local_tag) {
+    const std::size_t n = input.size();
+    std::size_t pos = start_pos;
+    while (pos < n) {
+        const auto lt = input.find('<', pos);
+        if (lt == std::string::npos || lt + 1 >= n) {
+            return {n, n};
+        }
+        if (input[lt + 1] != '/') {
+            pos = lt + 1;
+            continue;
+        }
+        std::size_t q = lt + 2;
+        while (q < n && std::isspace(static_cast<unsigned char>(input[q]))) {
+            ++q;
+        }
+        const std::size_t name_start = q;
+        while (q < n &&
+               (std::isalnum(static_cast<unsigned char>(input[q])) || input[q] == '-' ||
+                input[q] == '_' || input[q] == ':')) {
+            ++q;
+        }
+        const std::string close_local = localNameOf(toLowerAscii(input.substr(name_start, q - name_start)));
+        if (close_local == lower_local_tag) {
+            const auto gt = input.find('>', q);
+            return {lt, (gt == std::string::npos) ? n : (gt + 1)};
+        }
+        pos = lt + 1;
+    }
+    return {n, n};
 }
 
 std::string sanitizeSvgPass(const std::string& input) {
@@ -218,22 +405,45 @@ std::string sanitizeSvgPass(const std::string& input) {
             continue;
         }
 
-        if (isBlockedTagName(lower_tag)) {
+        const std::string local_tag = localNameOf(lower_tag);
+
+        if (isBlockedTagName(local_tag)) {
             if (!is_closing && !self_closing) {
-                const std::string close_needle = "</" + lower_tag;
-                const std::string lower_rest = toLowerAscii(input.substr(p));
-                const auto close_pos = lower_rest.find(close_needle);
-                if (close_pos != std::string::npos) {
-                    const auto gt = input.find('>', p + close_pos + close_needle.size());
-                    i = (gt == std::string::npos) ? n : (gt + 1);
-                    continue;
-                }
+                const auto [inner_end, after_gt] = findClosingTag(input, p, local_tag);
+                (void)inner_end;
+                i = after_gt;
+                continue;
             }
             i = p;
             continue;
         }
 
-        // Re-emit safe tag + safe attributes. For <style>, keep only non-script CSS text.
+        if (local_tag == "style" && !is_closing && !self_closing) {
+            const auto [inner_end, after_gt] = findClosingTag(input, p, "style");
+            const std::string css_body = input.substr(p, inner_end - p);
+            if (hasDangerousCssPayload(css_body)) {
+                i = after_gt;
+                continue;
+            }
+            out += '<';
+            out += tag_name;
+            for (const auto& attr : attrs) {
+                if (isDangerousUriOrHandler(localNameOf(attr.name), attr.unquoted_value)) {
+                    continue;
+                }
+                out += ' ';
+                out += attr.raw_token;
+            }
+            out += '>';
+            out += css_body;
+            out += "</";
+            out += tag_name;
+            out += '>';
+            i = after_gt;
+            continue;
+        }
+
+        // Re-emit safe tag + safe attributes.
         out += '<';
         if (is_closing) {
             out += '/';
@@ -241,13 +451,18 @@ std::string sanitizeSvgPass(const std::string& input) {
         out += tag_name;
         if (!is_closing) {
             for (const auto& attr : attrs) {
-                if (isDangerousUriOrHandler(attr.name, attr.unquoted_value)) {
+                const std::string local_attr = localNameOf(attr.name);
+                if (isDangerousUriOrHandler(local_attr, attr.unquoted_value)) {
                     continue;
                 }
-                if ((lower_tag == "set" || lower_tag == "animate") && attr.name == "attributename") {
-                    const std::string target_attr = toLowerAscii(attr.unquoted_value);
-                    if (target_attr.rfind("on", 0) == 0 || target_attr == "href" ||
-                        target_attr == "xlink:href") {
+                if ((local_tag == "set" || local_tag == "animate" ||
+                     local_tag == "animatetransform" || local_tag == "animatemotion") &&
+                    local_attr == "attributename") {
+                    const std::string decoded_target = localNameOf(
+                        compactForPolicyCheck(attr.unquoted_value, /*decode_css_escapes=*/false));
+                    if (decoded_target.rfind("on", 0) == 0 || decoded_target == "href" ||
+                        decoded_target == "src" || decoded_target == "action" ||
+                        decoded_target == "formaction") {
                         continue;
                     }
                 }

@@ -104,6 +104,56 @@ TEST_CASE("DashboardFallback: sanitizeSvg strips XSS vectors while keeping safe 
     REQUIRE(clean.find("onmouseover") == std::string::npos);
     REQUIRE(clean.find("javascript:") == std::string::npos);
     REQUIRE(clean.find("data:text/html") == std::string::npos);
+
+    SECTION("strips namespaced script/iframe/foreignObject/on* and animate attributeName vectors") {
+        const std::string ns_xss =
+            "<svg xmlns:svg=\"http://www.w3.org/2000/svg\" xmlns:xhtml=\"http://www.w3.org/1999/xhtml\">"
+            "<svg:script>alert(1)</svg:script>"
+            "<xhtml:iframe src=\"https://evil.example\"/>"
+            "<xhtml:foreignObject><body><img src=x onerror=alert(2)></body></xhtml:foreignObject>"
+            "<svg:rect x=\"0\" y=\"0\" width=\"20\" height=\"20\" svg:onclick=\"alert(3)\"/>"
+            "<svg:set attributeName=\"xlink:href\" to=\"javascript:alert(4)\"/>"
+            "<text x=\"5\" y=\"15\">SafeLabel</text>"
+            "</svg>";
+        const std::string ns_clean = DashboardFallback::sanitizeSvg(ns_xss);
+        REQUIRE(ns_clean.find("SafeLabel") != std::string::npos);
+        REQUIRE(ns_clean.find("script") == std::string::npos);
+        REQUIRE(ns_clean.find("iframe") == std::string::npos);
+        REQUIRE(ns_clean.find("foreignObject") == std::string::npos);
+        REQUIRE(ns_clean.find("onclick") == std::string::npos);
+        REQUIRE(ns_clean.find("attributeName") == std::string::npos);
+    }
+
+    SECTION("strips XML entity-encoded javascript/vbscript URIs and animate attributeNames") {
+        const std::string ent_xss =
+            "<svg xmlns=\"http://www.w3.org/2000/svg\">"
+            "<a href=\"&#x6a;avascript:alert(1)\"><text>a1</text></a>"
+            "<a href=\"&#106;avascript:alert(2)\"><text>a2</text></a>"
+            "<a xlink:href=\"javascript&#x3a;alert(3)\"><text>a3</text></a>"
+            "<set attributeName=\"&#x68;ref\" to=\"javascript:alert(4)\"/>"
+            "<animateTransform attributeName=\"on&#x6c;oad\" to=\"alert(5)\"/>"
+            "</svg>";
+        const std::string ent_clean = DashboardFallback::sanitizeSvg(ent_xss);
+        REQUIRE(ent_clean.find("a1") != std::string::npos);
+        REQUIRE(ent_clean.find("href=") == std::string::npos);
+        REQUIRE(ent_clean.find("attributeName=") == std::string::npos);
+    }
+
+    SECTION("strips malicious <style> payloads while keeping safe <style> rules") {
+        const std::string style_xss =
+            "<svg xmlns=\"http://www.w3.org/2000/svg\">"
+            "<style>.bar { fill: #2563eb; }</style>"
+            "<style>@import url(https://evil.example/x.css);</style>"
+            "<style>.x { width: expression(alert(1)); }</style>"
+            "<style>.y { background: url(\\6a avascript:alert(2)); }</style>"
+            "<rect class=\"bar\" width=\"10\" height=\"10\"/>"
+            "</svg>";
+        const std::string style_clean = DashboardFallback::sanitizeSvg(style_xss);
+        REQUIRE(style_clean.find("fill: #2563eb") != std::string::npos);
+        REQUIRE(style_clean.find("@import") == std::string::npos);
+        REQUIRE(style_clean.find("expression(") == std::string::npos);
+        REQUIRE(style_clean.find("avascript:") == std::string::npos);
+    }
 }
 
 TEST_CASE("DashboardFallback: renderView enforces RBAC, view validation, and restricted SQL policy",

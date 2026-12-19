@@ -156,6 +156,7 @@ function makeElement(tag) {
           if (selector === 'button[data-tab-id]' && c.tagName === 'BUTTON' && c.dataset.tabId !== undefined) out.push(c);
           if (selector === 'select[data-var-name]' && c.tagName === 'SELECT' && c.dataset.varName !== undefined) out.push(c);
           if (selector === 'table' && c.tagName === 'TABLE') out.push(c);
+          if (selector === 'tbody tr' && c.tagName === 'TR' && node.tagName === 'TBODY') out.push(c);
           walk(c);
         }
       };
@@ -202,6 +203,7 @@ rootEl.appendChild = (c) => { const r = origAppend(c); registerTree(c); return r
 const messageListeners = [];
 const modelContexts = [];
 const toolCallsFromFrame = [];
+const toolErrorsFromFrame = [];
 const renderedPanels = [];
 
 const sandboxWindow = {
@@ -227,6 +229,7 @@ const sandboxWindow = {
       if (msg && msg.method === 'tools/call') {
         toolCallsFromFrame.push(msg.params.name);
         mcpCall('tools/call', msg.params).then(({ json }) => {
+          if (json.error) toolErrorsFromFrame.push(json.error);
           const payload = json.error
             ? { jsonrpc: '2.0', id: msg.id, error: json.error }
             : { jsonrpc: '2.0', id: msg.id, result: json.result };
@@ -302,6 +305,13 @@ vm.runInNewContext(inlineAppScript[1], sandbox);
     const tablesBefore = rootEl.querySelectorAll('table');
     const initialSvg = svgEl ? svgEl.innerHTML : '';
 
+    // Click a table row BEFORE changing var controls to verify schema-valid selection survives set_dashboard_view!
+    const rowsBefore = tablesBefore[0] ? tablesBefore[0].querySelectorAll('tbody tr') : [];
+    if (rowsBefore[0]) {
+      await rowsBefore[0].dispatchEvent({ type: 'click' });
+    }
+    const selectionAfterRowClick = JSON.parse(JSON.stringify(app.state.view.selection || {}));
+
     // Change select control -> view -> chat (set_dashboard_view + render_dashboard_view + model context)
     const routeSelect = varSelects.find(s => s.dataset.varName === 'route');
     if (routeSelect) {
@@ -333,6 +343,8 @@ vm.runInNewContext(inlineAppScript[1], sandbox);
       tabButtons: tabBtns.map(b => b.dataset.tabId),
       varSelectNames: varSelects.map(s => s.dataset.varName),
       toolCallsFromFrame,
+      toolErrorsFromFrame,
+      selectionAfterRowClick,
       initialSvg,
       afterControlSvg,
       afterChatSvg,
@@ -540,6 +552,11 @@ def _assert_conformance_and_security(base_url: str):
     # Check 5: Wasm-blocked fallback mode conformance
     fallback = _run_node_harness(base_url, sid, planner_tok, html, force_wasm_blocked=True)
     assert fallback["wasmBlocked"] is True
+    assert fallback["toolErrorsFromFrame"] == [], fallback["toolErrorsFromFrame"]
+    assert fallback["selectionAfterRowClick"]["panel"] == "carrier_table"
+    assert fallback["selectionAfterRowClick"]["column"] == "carrier"
+    assert fallback["selectionAfterRowClick"]["values"] == ["NordicAir"]
+    assert "rowIndex" not in fallback["selectionAfterRowClick"]
     assert set(fallback["tabButtons"]) == {"decision", "trends"}
     assert set(fallback["varSelectNames"]) == {"route", "strategy"}
     assert "render_dashboard_view" in fallback["toolCallsFromFrame"]
