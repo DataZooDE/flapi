@@ -625,6 +625,7 @@ connection:
 cache:
   enabled: true
   table: test_cache
+  template-file: test_cache.sql
   invalidate-on-write: true
   refresh-on-write: true
 )";
@@ -641,6 +642,34 @@ cache:
     REQUIRE(result.config.cache.invalidate_on_write == true);
     REQUIRE(result.config.cache.refresh_on_write == true);
     
+    fs::remove(yaml_file);
+    fs::remove(config_file);
+}
+
+TEST_CASE("EndpointConfigParser: Reject write endpoint cache without template-file (#276)", "[endpoint_parser]") {
+    std::string yaml_content = R"(
+url-path: /items
+method: POST
+template-source: items.sql
+connection:
+  - test_db
+cache:
+  enabled: true
+  table: items_cache
+  invalidate-on-write: true
+)";
+
+    std::string yaml_file = createTempYamlFile(yaml_content, "endpoint_cache_write_missing_tmpl.yaml");
+    std::string config_file = createMinimalFlapiConfig();
+
+    ConfigManager manager{fs::path(config_file)};
+    EndpointConfigParser parser(manager.getYamlParser(), &manager);
+    auto result = parser.parseFromFile(yaml_file);
+
+    REQUIRE(result.success == false);
+    REQUIRE(result.error_message.find("/items") != std::string::npos);
+    REQUIRE(result.error_message.find("cache.template-file") != std::string::npos);
+
     fs::remove(yaml_file);
     fs::remove(config_file);
 }

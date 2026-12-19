@@ -710,6 +710,13 @@ std::string CacheManager::renderRefreshTemplate(std::shared_ptr<ConfigManager> c
 
 void CacheManager::refreshDuckLakeCache(std::shared_ptr<ConfigManager> config_manager, const EndpointConfig& endpoint, std::map<std::string, std::string> params, const RefreshOptions& options) {
     const auto& cacheConfig = endpoint.cache;
+    if (endpoint.operation.type == OperationConfig::Write &&
+        (!cacheConfig.template_file || cacheConfig.template_file->empty())) {
+        const std::string endpoint_name = !endpoint.urlPath.empty() ? endpoint.urlPath : endpoint.getIdentifier();
+        throw std::runtime_error(
+            "Refusing to refresh cache for write endpoint '" + endpoint_name +
+            "' without cache.template-file");
+    }
     const auto& ducklakeConfig = config_manager->getDuckLakeConfig();
     const std::string catalog = ducklakeConfig.alias;
     const std::string schema = cacheConfig.schema.empty() ? "main" : cacheConfig.schema;

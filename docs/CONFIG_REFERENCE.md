@@ -2322,28 +2322,28 @@ Specifies how database operations are executed.
 
 ### 8.1 Read Operations
 
-Read operations (queries) are the default for `GET`, `HEAD`, and `OPTIONS` methods.
+Read operations (queries) are the default for `GET`, `HEAD`, and `OPTIONS` methods. Setting `operation.type: Read` explicitly on a `POST`, `PUT`, `PATCH`, or `DELETE` endpoint also runs the read path: `field-in: body` JSON parameters are extracted alongside query/path/header parameters, validators and pagination apply as usual, and no write transaction or write-cache maintenance runs.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `operation.type` | string | `Read` | Operation type (auto-detected) |
+| `operation.type` | string | `Read` | Operation type (auto-detected from method; set `Read` on `POST` etc. for JSON-body reads) |
 
 ### 8.2 Write Operations
 
-Write operations are auto-detected for `POST`, `PUT`, `PATCH`, and `DELETE` methods. All four run the
+Write operations are auto-detected for `POST`, `PUT`, `PATCH`, and `DELETE` methods unless `operation.type: Read` is set. All four run the
 write path: parameters are extracted and validated, the template is rendered and executed, and the
 response is `{"rows_affected": n}` with status `201` for `POST` and `200` for `PUT`/`PATCH`/`DELETE`; rows a
-`RETURNING` sends back come under `data` (`returns-data: true` makes `data` present, `[]`, even when there are none). `n` is the number
+`RETURNING` clause or a single/trailing `SELECT` (including `WITH ... SELECT`) sends back come under `data` (`returns-data: true` returns `data` for single-statement `SELECT` templates and keeps `"data": []` even when no rows matched). `n` is the number
 of rows changed - DuckDB's count, summed over the template's statements; for a `RETURNING` statement, the rows
 it returned - so an `UPDATE` of five rows answers 5 and a `DELETE` that matched nothing answers 0. A `DELETE`
 endpoint is no different — its template is the `DELETE FROM …` statement, and as an MCP tool it is a write
 too (cache maintenance after it, write result). With `returns-data: true` the body always has `data`:
-`[]` when the `RETURNING` matched no row.
+`[]` when the query matched no row.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `operation.type` | string | `Write` | Operation type |
-| `operation.returns-data` | boolean | `false` | Whether operation returns results (RETURNING clause) |
+| `operation.returns-data` | boolean | `false` | Whether operation returns results (`RETURNING` clause or single/trailing `SELECT`) |
 | `operation.transaction` | boolean | `true` | Wrap in transaction |
 | `operation.validate-before-write` | boolean | `true` | Apply strict validation |
 
@@ -2360,7 +2360,8 @@ operation:
   validate-before-write: true
 
 # The cache this write refreshes: name the read endpoint's table and populate template.
-# A write refreshes only the cache its OWN block names; without `table` nothing is refreshed.
+# A write endpoint with `cache.enabled: true` MUST declare `cache.template-file` (startup
+# and `--validate-config` reject configs missing it). Without `table` nothing is refreshed.
 cache:
   enabled: true
   table: products_cache
