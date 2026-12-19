@@ -1119,11 +1119,19 @@ class TestWriteLogSpoofing:
             "\"response\":{\"status\":\"OK_200\"}}', log_type := 'HTTP')")
         put(workdir, "sqls/spoof_plain.yaml", endpoint("/spoof_plain", "spoof_plain.sql", paginated=False))
         put(workdir, "sqls/spoof_plain.sql", "SELECT write_log('GET https://evil.test 200', log_type := 'HTTP')")
+        put(workdir, "sqls/spoof_setvar.yaml", endpoint("/spoof_setvar", "spoof_setvar.sql", paginated=False))
+        put(workdir, "sqls/spoof_setvar.sql",
+            "SET VARIABLE x = write_log('GET https://evil.test 200', log_type := 'HTTP'); SELECT getvariable('x')")
+        put(workdir, "sqls/spoof_exec.yaml", endpoint("/spoof_exec", "spoof_exec.sql", paginated=False))
+        put(workdir, "sqls/spoof_exec.sql",
+            "PREPARE p AS SELECT $1; EXECUTE p(write_log('GET https://evil.test 200', log_type := 'HTTP'))")
         s = start_server("flapi.yaml", workdir)
         try:
             assert_policy_line_once(s.output(), "restricted")
             assert_refused(s, "/spoof_struct", "SELECT write_log(..., log_type := 'HTTP') with structured payload")
             assert_refused(s, "/spoof_plain", "SELECT write_log(..., log_type := 'HTTP') with plain payload")
+            assert_refused(s, "/spoof_setvar", "SET VARIABLE x = write_log(..., log_type := 'HTTP')")
+            assert_refused(s, "/spoof_exec", "EXECUTE p(write_log(..., log_type := 'HTTP'))")
             log = s.output()
             spoofed = [ln for ln in log.splitlines()
                        if "duckdb http" in ln and ("evil.test" in ln or "<unparsed>" in ln)]

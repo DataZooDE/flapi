@@ -388,6 +388,9 @@ TEST_CASE("RefusedTemplateStatement refuses write_log in restricted templates (#
              "WITH c AS (SELECT write_log('spoof', log_type := 'HTTP')) SELECT * FROM c",
              "SELECT (SELECT write_log('spoof', log_type := 'HTTP'))",
              "CREATE TABLE t AS SELECT write_log('spoof', log_type := 'HTTP')",
+             "SET VARIABLE x = write_log('GET https://evil.test 200', log_type := 'HTTP'); SELECT getvariable('x')",
+             "SET SESSION schema = write_log('GET https://evil.test 200', log_type := 'HTTP')",
+             "PREPARE p AS SELECT $1; EXECUTE p(write_log('GET https://evil.test 200', log_type := 'HTTP'))",
          }) {
         INFO(sql);
         const auto refused = RefusedTemplateStatement(sql);

@@ -31,6 +31,7 @@
 #include "duckdb/parser/statement/create_statement.hpp"
 #include "duckdb/parser/statement/delete_statement.hpp"
 #include "duckdb/parser/statement/drop_statement.hpp"
+#include "duckdb/parser/statement/execute_statement.hpp"
 #include "duckdb/parser/statement/explain_statement.hpp"
 #include "duckdb/parser/statement/insert_statement.hpp"
 #include "duckdb/parser/statement/load_statement.hpp"
@@ -232,6 +233,26 @@ std::optional<std::string> RefusedExpressionCallsInStatement(duckdb::SQLStatemen
             }
             return std::nullopt;
         }
+        case StatementType::SET_STATEMENT:
+        case StatementType::VARIABLE_SET_STATEMENT: {
+            auto& set = statement.Cast<duckdb::SetStatement>();
+            if (set.set_type == duckdb::SetType::SET) {
+                auto& set_var = static_cast<duckdb::SetVariableStatement&>(set);
+                if (set_var.value && ExpressionContainsRefusedCall(*set_var.value)) {
+                    return std::string("write_log");
+                }
+            }
+            return std::nullopt;
+        }
+        case StatementType::EXECUTE_STATEMENT: {
+            auto& exec = statement.Cast<duckdb::ExecuteStatement>();
+            for (auto& kv : exec.named_values) {
+                if (kv.second && ExpressionContainsRefusedCall(*kv.second)) {
+                    return std::string("write_log");
+                }
+            }
+            return std::nullopt;
+        }
         case StatementType::CREATE_STATEMENT: {
             auto& create = statement.Cast<duckdb::CreateStatement>();
             if (!create.info) {
@@ -285,11 +306,11 @@ std::optional<std::string> RefusedStatement(duckdb::SQLStatement& statement) {
         case StatementType::MERGE_INTO_STATEMENT:
         case StatementType::COPY_STATEMENT:  // file access is DuckDB's allowed_directories
         case StatementType::CALL_STATEMENT:  // table functions only; CHECKPOINT parses to CALL
+        case StatementType::EXECUTE_STATEMENT:  // runs a PREPARE that was itself checked, plus named_values
             return RefusedExpressionCallsInStatement(statement);
         case StatementType::TRANSACTION_STATEMENT:
         case StatementType::VACUUM_STATEMENT:
         case StatementType::ANALYZE_STATEMENT:
-        case StatementType::EXECUTE_STATEMENT:  // runs a PREPARE that was itself checked
         case StatementType::CREATE_FUNC_STATEMENT:
             return std::nullopt;
         case StatementType::CREATE_STATEMENT: {
@@ -321,8 +342,12 @@ std::optional<std::string> RefusedStatement(duckdb::SQLStatement& statement) {
             return std::string("ALTER of this object type");
         }
         case StatementType::SET_STATEMENT:
-        case StatementType::VARIABLE_SET_STATEMENT:
-            return RefusedSet(statement.Cast<duckdb::SetStatement>());
+        case StatementType::VARIABLE_SET_STATEMENT: {
+            if (auto refused = RefusedSet(statement.Cast<duckdb::SetStatement>())) {
+                return refused;
+            }
+            return RefusedExpressionCallsInStatement(statement);
+        }
         case StatementType::EXPLAIN_STATEMENT: {
             const auto& explain = statement.Cast<duckdb::ExplainStatement>();
             if (!explain.stmt) {
