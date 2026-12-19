@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <crow/json.h>
+#include <cstddef>
 #include <string>
 #include <vector>
 
@@ -15,6 +16,8 @@ class DatabaseManager;
 /// Server-rendered SVG fallback for Wasm-blocked MCP App hosts (#311).
 class DashboardFallback {
 public:
+    static constexpr std::size_t kMaxSvgBytes = 2 * 1024 * 1024;
+
     /// Strip active/scripting elements, event handlers, and dangerous URIs from SVG markup.
     static std::string sanitizeSvg(const std::string& raw_svg);
 
@@ -29,7 +32,7 @@ public:
         const std::vector<std::string>& user_roles,
         bool mcp_auth_enabled,
         DatabaseManager& db_manager,
-        std::chrono::milliseconds timeout = std::chrono::seconds(30));
+        std::chrono::milliseconds timeout = std::chrono::milliseconds(-1));
 };
 
 }  // namespace flapi

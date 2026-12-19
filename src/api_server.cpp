@@ -313,6 +313,7 @@ void APIServer::setupRoutes(const std::function<void(FlapiApp&)>& host_routes, b
             res.set_header("Content-Type", asset.content_type);
             res.set_header("Cache-Control", "public, max-age=31536000, immutable");
             res.set_header("X-Content-Type-Options", "nosniff");
+            res.set_header("Content-Security-Policy", "default-src 'none'; sandbox");
             res.body = std::move(asset.body);
             return res;
         });

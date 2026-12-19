@@ -649,6 +649,9 @@ struct DashboardsGlobalConfig {
     std::string ui_assets_dir;
     bool ui_assets_dir_explicit = false;
     std::string ui_assets_version;
+    std::string ui_assets_entry = "app.js";
+    std::string extension_version;
+    std::string public_origin;
 };
 
 // W1.2: CORS allowlist configuration. Empty fields preserve the historic
@@ -1191,6 +1194,9 @@ protected:
         std::make_shared<const std::vector<DashboardConfig>>()};
     std::function<void(DashboardConfig&)> dashboard_planner_;
     std::vector<std::string> dashboardFilesToScan() const;
+    DashboardConfig loadDashboardCandidate(const std::string& config_file,
+                                           ExtendedYamlParser& yaml,
+                                           const std::function<void(DashboardConfig&)>& planner) const;
     // std::mutex is not movable, but ConfigManager is (config_manager_test.cpp
     // move-assigns one). Moving must not carry lock state: a freshly constructed
     // mutex is the correct result, because moving an object other threads are

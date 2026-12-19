@@ -359,5 +359,21 @@ TEST_CASE("DashboardAppHandler enforces strict origin CSP, asset traversal prote
         req.headers.emplace("Host", "evil.example:9999");
         req.headers.emplace("X-Forwarded-Proto", "https");
         REQUIRE(DashboardAppHandler::buildSelfOriginFromRequest(req, 8080, false) == "http://127.0.0.1:8080");
+
+        TrustedProxyRule rule;
+        REQUIRE(ParseTrustedProxyRule("203.0.113.0/24", rule));
+        REQUIRE(DashboardAppHandler::buildSelfOriginFromRequest(req, 8080, false, {rule}, "") ==
+                "https://evil.example:9999");
+        REQUIRE(DashboardAppHandler::buildSelfOriginFromRequest(
+                    req, 8080, false, {rule}, "https://bi.corp.example:8443/") ==
+                "https://bi.corp.example:8443");
+    }
+
+    SECTION("V-17: renderUiShellHtml honors custom manifest entry_asset") {
+        const DashboardConfig dash = makeSampleDashboard();
+        const std::string html =
+            DashboardAppHandler::renderUiShellHtml(dash, "http://127.0.0.1:18080", "0.4.2", "chunks/entry.mjs");
+        REQUIRE(html.find("http://127.0.0.1:18080/ui-assets/0.4.2/chunks/entry.mjs") != std::string::npos);
+        REQUIRE(html.find("/ui-assets/0.4.2/app.js") == std::string::npos);
     }
 }

@@ -17,7 +17,7 @@ flAPI discovers `dashboard:` YAML files from two locations:
 
 Top-level `dashboard:` blocks are routed to `DashboardLoader` and do not require `url-path` or `mcp-tool` keys.
 
-At startup, `--validate-config`, and endpoint reload, flAPI executes three prepared DuckDB planner/linter calls inside the dashboard's configured connection:
+At startup, `--validate-config`, and endpoint reload, flAPI validates that the dashboard's configured `dashboard.connection` entries exist and executes two prepared DuckDB planner/linter calls (holding serialised access when any referenced connection requires it) on the shared DuckDB instance:
 
 - `SELECT anofox_lint_dashboard(?) AS lint_json` — errors (`severity: "error"`) abort startup and `--validate-config`; warnings log without aborting.
 - `SELECT anofox_plan_dashboard(?) AS plan_json` — extracts `version`, `title`, `setup_sql`, `tabs` (with `panels` having `name`, `title`, `subtitle`, optional `kind`/`type`/`viz`, `sql`, `roles`), and `vars` (`name`, `type`, `default`, `options`).
@@ -37,6 +37,7 @@ dashboard:
   allowed-roles: [planner, viewer]      # Optional RBAC allow-list across resources & all 4 dashboard tools
   vars: [route, strategy]               # Optional allow-list restricting exposed dashboard vars
   max-rows: 500                         # Optional per-panel row cap (defaults to 1000)
+  timeout-s: 30                         # Optional per-execution timeout in seconds (1..3600, defaults to 30)
   redact-columns: [margin_secret]       # Optional columns redacted to "<redacted>" in rows
 ```
 
@@ -47,9 +48,10 @@ Point `flapi.yaml` at your renderer bundle (containing `manifest.json` with `{"v
 ```yaml
 dashboards:
   ui-assets-dir: ./ui-assets
+  public-origin: https://dash.example.com  # Optional explicit origin for ui:// CSP & asset URLs
 ```
 
-Assets are served read-only at `GET /ui-assets/<version>/<asset_path>` with path-traversal rejection, `Cache-Control: public, max-age=31536000, immutable`, and `X-Content-Type-Options: nosniff`.
+Assets are served read-only at `GET /ui-assets/<version>/<asset_path>` with path-traversal rejection, `Cache-Control: public, max-age=31536000, immutable`, `X-Content-Type-Options: nosniff`, and `Content-Security-Policy: default-src 'none'; sandbox`. Forwarded headers (`X-Forwarded-Proto`, `X-Forwarded-Host`) are honored for `ui://` self-origin derivation only when the peer matches `http.trusted-proxies` and `dashboards.public-origin` is unset.
 
 ### Single-Binary Packaging (`flapi pack`)
 
@@ -71,7 +73,7 @@ Assets are served read-only at `GET /ui-assets/<version>/<asset_path>` with path
 **Chat ↔ UI synchronization:**
 
 1. **Chat → View:** When an agent calls `set_dashboard_view`, the host pushes `ui/notifications/tool-result` with `structuredContent.view` into the frame. The shell updates `state.view`, syncs controls, and refreshes active panels.
-2. **View → Chat:** Changing a tab, variable control, or table selection inside the frame calls `set_dashboard_view`, refreshes panels, and emits `ui/update-model-context` constrained to `model_context_schema` (`max_bytes: 4096`).
+2. **View → Chat:** Changing a tab or variable control inside the frame calls `set_dashboard_view`, refreshes panels, and emits `ui/update-model-context` constrained to `model_context_schema` (`max_bytes: 4096` UTF-8 bytes). Clicking a table row updates local `state.view.selection` and emits `ui/update-model-context`.
 
 ---
 
@@ -81,9 +83,9 @@ Some MCP hosts apply strict CSP rules that forbid `WebAssembly.compile`. The `ui
 
 1. If WebAssembly is blocked, the shell switches automatically to **SVG fallback mode** inside `#flapi-dashboard-root`.
 2. It builds plain HTML controls (`button[data-tab-id]` for tabs and `select[data-var-name]` / `input[data-var-name]` for vars).
-3. It calls `render_dashboard_view` over `tools/call`. On the server, flAPI runs `SELECT anofox_render_dashboard_svg(?, ?, ?)` using prepared parameter binding after `setup_sql` and typed `SET VARIABLE`, sanitizes the returned SVG via `DashboardFallback::sanitizeSvg`, and executes any table panels separately via `DashboardExecutor::execute`.
+3. It calls `render_dashboard_view` over `tools/call`. On the server, flAPI opens one configured connection (holding serialised access if needed) with a single shared timeout deadline, runs `setup_sql` and typed `SET VARIABLE`, executes `SELECT anofox_render_dashboard_svg(?, ?, ?)`, sanitizes the returned SVG via `DashboardFallback::sanitizeSvg`, and executes active-tab table panels on the same connection.
 4. Charts render into `#flapi-fallback-svg`; table panels render as selectable plain HTML `<table>` elements in `#flapi-fallback-tables` (never rasterized inside SVG) with `redact-columns` applied.
-5. Control changes, table row selections, and `ui/notifications/tool-result` stay synchronized with `set_dashboard_view` and `ui/update-model-context`.
+5. Control changes and `ui/notifications/tool-result` stay synchronized with `set_dashboard_view` and `ui/update-model-context`, while table row clicks update `state.view.selection` and emit `ui/update-model-context`.
 
 ---
 
@@ -91,9 +93,10 @@ Some MCP hosts apply strict CSP rules that forbid `WebAssembly.compile`. The `ui
 
 - **Zero raw SQL from clients:** `dashboard_panel`, `open_dashboard`, `set_dashboard_view`, and `render_dashboard_view` reject any `sql` key with JSON-RPC `-32602` (HTTP 400).
 - **Strict view & variable validation:** Variable names must be valid SQL identifiers; values are validated against declared `options` and scalar types (`integer`, `number`, `boolean`, `string`) before typed `SET VARIABLE`. Selection objects reject unknown keys and payloads exceeding 4096 bytes.
-- **Restricted external-access enforcement:** Both `setup_sql` and panel SQL are checked via `RefuseRestrictedTemplateStatements` under `external-access: restricted`.
+- **Restricted external-access enforcement:** `setup_sql`, `script_sql`, and all panel SQL statements are checked via `RefuseRestrictedTemplateStatements` under `external-access: restricted` (failing with JSON-RPC `-32603` / HTTP 500).
 - **RBAC everywhere:** `dashboard.allowed-roles` is enforced consistently across `resources/read`, `dashboard_panel`, `open_dashboard`, `set_dashboard_view`, and `render_dashboard_view` (HTTP 403 / `-32000` when unauthorized).
-- **SVG XSS sanitization:** `DashboardFallback::sanitizeSvg` strips `<script>`, `<iframe>`, `<foreignObject>`, `<object>`, `<embed>`, `<applet>`, `<link>`, `<meta>`, `<base>`, `<form>`, all `on*=` handlers, and `javascript:` / `vbscript:` / `data:text/html` / `data:image/svg+xml` URIs in a fixed-point pass before sending `structuredContent.svg`.
+- **SVG XSS sanitization:** `DashboardFallback::sanitizeSvg` applies an explicit SVG element/attribute allowlist, drops `<style>` bodies containing `<`/`>` or dangerous CSS constructs, decodes numeric XML entities with arbitrary leading zeros, restricts `data:` URIs to safe raster image types (`png`, `jpeg`, `webp`, `gif`), and enforces a 2 MiB size cap before sending `structuredContent.svg`.
+- **Authenticated `postMessage` bridge:** The `ui://` shell validates `ev.source === window.parent`, pinned `ev.origin` from `ui/initialize`, `jsonrpc: "2.0"`, and unguessable RPC IDs, and tracks monotonic request generations so out-of-order responses cannot overwrite newer state.
 - **No prompt injection / row data leakage in discovery:** `tools/list` descriptions and `flapi://dashboards/<id>` include only metadata (IDs, tab/panel titles, column roles, declared vars, schemas), never `setup_sql`, panel SQL, or query rows.
 - **Strict CSP:** `ui://flapi/dashboards/<id>` returns `_meta.ui.csp` restricting `resourceDomains` and `connectDomains` strictly to flAPI's own origin.
 

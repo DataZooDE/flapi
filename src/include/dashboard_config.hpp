@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <crow/json.h>
 #include <map>
 #include <optional>
@@ -57,6 +58,7 @@ struct DashboardConfig {
     std::optional<std::vector<std::string>> allowed_roles;
     std::vector<std::string> vars_allowlist;
     std::optional<std::size_t> max_rows;
+    std::optional<std::chrono::milliseconds> timeout;
     std::vector<std::string> redact_columns;
 
     std::string script_sql;
@@ -70,6 +72,15 @@ struct DashboardConfig {
 };
 
 inline constexpr std::size_t kMaxModelContextBytes = 4096;
+
+/// Strip an `embed://` scheme prefix if present.
+std::string stripEmbedPrefix(std::string path);
+
+/// Normalize a virtual/bundle key (strips `embed://`, leading `./` & `/`, trailing `/`).
+std::string normalizeBundleKey(std::string path);
+
+/// Return true when `name` is a non-empty `[A-Za-z_][A-Za-z0-9_]*` SQL identifier.
+bool isValidDashboardSqlIdentifier(const std::string& name);
 
 /// Build the JSON Schema describing the normalized view state for a dashboard.
 crow::json::wvalue buildDashboardViewSchema(const DashboardConfig& dashboard);

@@ -7,6 +7,7 @@
 #include <sstream>
 #include <stdexcept>
 
+#include "dashboard_duckdb_raii.hpp"
 #include "dashboard_view.hpp"
 #include "database_manager.hpp"
 #include "external_access_policy.hpp"
@@ -48,7 +49,8 @@ std::string decodeXmlEntitiesOnce(const std::string& raw) {
             const std::size_t d_start = p;
             unsigned long cp = 0;
             std::size_t digits = 0;
-            while (p < n && digits < 16) {
+            // Unlimited leading zeros are valid in HTML5/XML numeric character references.
+            while (p < n) {
                 unsigned char ch = static_cast<unsigned char>(raw[p]);
                 int val = -1;
                 if (is_hex && std::isxdigit(ch)) {
@@ -94,6 +96,10 @@ std::string decodeXmlEntitiesOnce(const std::string& raw) {
                 else if (ent == "quot") decoded = '"';
                 else if (ent == "apos") decoded = '\'';
                 else if (ent == "nbsp") decoded = ' ';
+                else if (ent == "lpar") decoded = '(';
+                else if (ent == "rpar") decoded = ')';
+                else if (ent == "sol") decoded = '/';
+                else if (ent == "bsol") decoded = '\\';
                 if (decoded != '\0') {
                     out.push_back(decoded);
                     i = semi + 1;
@@ -172,42 +178,159 @@ std::string compactForPolicyCheck(const std::string& raw, bool decode_css_escape
     return compact;
 }
 
+bool isSafeRasterDataUriAt(const std::string& compact_lower, std::size_t pos) {
+    static constexpr const char* kSafeDataPrefixes[] = {
+        "data:image/png;",
+        "data:image/png,",
+        "data:image/jpeg;",
+        "data:image/jpeg,",
+        "data:image/jpg;",
+        "data:image/jpg,",
+        "data:image/webp;",
+        "data:image/webp,",
+        "data:image/gif;",
+        "data:image/gif,",
+    };
+    for (const char* prefix : kSafeDataPrefixes) {
+        const std::size_t plen = std::char_traits<char>::length(prefix);
+        if (compact_lower.compare(pos, plen, prefix) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool hasDisallowedDataUri(const std::string& compact_lower) {
+    std::size_t pos = 0;
+    while ((pos = compact_lower.find("data:", pos)) != std::string::npos) {
+        if (!isSafeRasterDataUriAt(compact_lower, pos)) {
+            return true;
+        }
+        pos += 5;
+    }
+    return false;
+}
+
 bool hasDangerousCssPayload(const std::string& css_text) {
+    if (css_text.find('<') != std::string::npos || css_text.find('>') != std::string::npos) {
+        return true;
+    }
     const std::string compact = compactForPolicyCheck(css_text, /*decode_css_escapes=*/true);
-    return compact.find("@import") != std::string::npos ||
+    return compact.find('<') != std::string::npos ||
+           compact.find('>') != std::string::npos ||
+           compact.find("@import") != std::string::npos ||
            compact.find("expression(") != std::string::npos ||
            compact.find("javascript:") != std::string::npos ||
            compact.find("vbscript:") != std::string::npos ||
-           compact.find("data:text/html") != std::string::npos ||
-           compact.find("data:image/svg+xml") != std::string::npos ||
            compact.find("behavior:") != std::string::npos ||
-           compact.find("-moz-binding") != std::string::npos;
+           compact.find("-moz-binding") != std::string::npos ||
+           hasDisallowedDataUri(compact);
 }
 
-bool isBlockedTagName(const std::string& lower_local_tag) {
-    static const std::set<std::string> kBlockedTags = {
+bool isContainerToDropBody(const std::string& lower_local_tag) {
+    static const std::set<std::string> kDropBodyTags = {
         "script", "iframe", "foreignobject", "object", "embed",
-        "applet", "link",   "meta",          "base",   "form",
-        "frame",  "frameset", "noscript"
+        "applet", "noscript", "template", "textarea", "xmp",
+        "noembed", "noframes"
     };
-    return kBlockedTags.find(lower_local_tag) != kBlockedTags.end();
+    return kDropBodyTags.find(lower_local_tag) != kDropBodyTags.end();
 }
 
-bool isDangerousUriOrHandler(const std::string& lower_local_name, const std::string& raw_val) {
-    if (lower_local_name.rfind("on", 0) == 0 && lower_local_name.size() > 2) {
-        return true;
+bool isAllowedSvgTag(const std::string& lower_local_tag) {
+    static const std::set<std::string> kAllowedSvgTags = {
+        "svg", "g", "defs", "clippath", "mask", "pattern",
+        "lineargradient", "radialgradient", "stop", "symbol", "marker",
+        "title", "desc", "rect", "circle", "ellipse", "line",
+        "polyline", "polygon", "path", "text", "tspan",
+        "a", "image", "use", "style"
+    };
+    return kAllowedSvgTags.find(lower_local_tag) != kAllowedSvgTags.end();
+}
+
+bool isAllowedUriAttributeValue(const std::string& local_tag, const std::string& raw_val) {
+    const std::string compact = compactForPolicyCheck(raw_val, /*decode_css_escapes=*/false);
+    if (compact.empty()) {
+        return false;
     }
+    if (compact.front() == '#') {
+        return compact.size() > 1;
+    }
+    if (local_tag == "use" || local_tag == "lineargradient" ||
+        local_tag == "radialgradient" || local_tag == "pattern") {
+        // Local #id fragments only for paint/use references.
+        return false;
+    }
+    if (compact.rfind("https://", 0) == 0 || compact.rfind("http://", 0) == 0) {
+        return local_tag == "a" || local_tag == "image";
+    }
+    if (compact.rfind("data:", 0) == 0) {
+        return local_tag == "image" && isSafeRasterDataUriAt(compact, 0);
+    }
+    return false;
+}
+
+bool isAllowedSvgAttribute(const std::string& local_tag,
+                           const std::string& lower_attr_name,
+                           const std::string& raw_val) {
+    const std::string local_attr = localNameOf(lower_attr_name);
+    if (local_attr.rfind("on", 0) == 0 && local_attr.size() > 2) {
+        return false;
+    }
+
     const std::string compact = compactForPolicyCheck(raw_val, /*decode_css_escapes=*/false);
     if (compact.find("javascript:") != std::string::npos ||
         compact.find("vbscript:") != std::string::npos ||
-        compact.find("data:text/html") != std::string::npos ||
-        compact.find("data:image/svg+xml") != std::string::npos) {
+        hasDisallowedDataUri(compact)) {
+        return false;
+    }
+
+    if (lower_attr_name == "xmlns" || lower_attr_name.rfind("xmlns:", 0) == 0) {
         return true;
     }
-    if (lower_local_name == "style" && hasDangerousCssPayload(raw_val)) {
+    if (local_attr.rfind("data-", 0) == 0 || local_attr.rfind("aria-", 0) == 0) {
         return true;
     }
-    return false;
+    if (local_attr == "style") {
+        return !hasDangerousCssPayload(raw_val);
+    }
+    if (local_attr == "href" || lower_attr_name == "xlink:href") {
+        return isAllowedUriAttributeValue(local_tag, raw_val);
+    }
+
+    static const std::set<std::string> kSafeSvgAttrs = {
+        "id", "class", "tabindex", "role", "target",
+        "version", "baseprofile", "viewbox", "preserveaspectratio",
+        "x", "y", "x1", "y1", "x2", "y2", "dx", "dy", "cx", "cy", "r", "rx", "ry",
+        "width", "height", "d", "points", "pathlength",
+        "fill", "fill-opacity", "fill-rule",
+        "stroke", "stroke-width", "stroke-opacity", "stroke-linecap", "stroke-linejoin",
+        "stroke-miterlimit", "stroke-dasharray", "stroke-dashoffset",
+        "opacity", "color", "visibility", "display", "overflow",
+        "transform", "gradientunits", "gradienttransform", "spreadmethod",
+        "offset", "stop-color", "stop-opacity",
+        "patternunits", "patterntransform", "patterncontentunits",
+        "clip-path", "clip-rule", "clippathunits",
+        "mask", "maskunits", "maskcontentunits",
+        "marker-start", "marker-mid", "marker-end",
+        "markerwidth", "markerheight", "refx", "refy", "orient", "markerunits",
+        "font-family", "font-size", "font-style", "font-weight", "font-variant",
+        "text-anchor", "dominant-baseline", "alignment-baseline",
+        "letter-spacing", "word-spacing", "text-decoration", "writing-mode"
+    };
+    return kSafeSvgAttrs.find(local_attr) != kSafeSvgAttrs.end();
+}
+
+std::string quoteAttrToken(const std::string& attr_name, const std::string& raw_val) {
+    std::string escaped;
+    escaped.reserve(raw_val.size());
+    for (char c : raw_val) {
+        if (c == '"') {
+            escaped += "&quot;";
+        } else {
+            escaped.push_back(c);
+        }
+    }
+    return attr_name + "=\"" + escaped + "\"";
 }
 
 // Locate closing `</prefix:local_tag>` (or `</local_tag>`), returning {inner_end, after_gt}.
@@ -302,7 +425,6 @@ std::string sanitizeSvgPass(const std::string& input) {
             continue;
         }
 
-        // Locate end of tag while respecting quoted attributes so '>' inside quotes doesn't break.
         struct ParsedAttr {
             std::string name;
             std::string raw_token;
@@ -387,7 +509,7 @@ std::string sanitizeSvgPass(const std::string& input) {
                         raw_val = input.substr(val_start, p - val_start);
                         attrs.push_back({
                             toLowerAscii(attr_name),
-                            attr_name + "=\"" + raw_val + "\"",
+                            quoteAttrToken(attr_name, raw_val),
                             raw_val
                         });
                     }
@@ -407,8 +529,8 @@ std::string sanitizeSvgPass(const std::string& input) {
 
         const std::string local_tag = localNameOf(lower_tag);
 
-        if (isBlockedTagName(local_tag)) {
-            if (!is_closing && !self_closing) {
+        if (!isAllowedSvgTag(local_tag)) {
+            if (!is_closing && !self_closing && isContainerToDropBody(local_tag)) {
                 const auto [inner_end, after_gt] = findClosingTag(input, p, local_tag);
                 (void)inner_end;
                 i = after_gt;
@@ -428,7 +550,7 @@ std::string sanitizeSvgPass(const std::string& input) {
             out += '<';
             out += tag_name;
             for (const auto& attr : attrs) {
-                if (isDangerousUriOrHandler(localNameOf(attr.name), attr.unquoted_value)) {
+                if (!isAllowedSvgAttribute(local_tag, attr.name, attr.unquoted_value)) {
                     continue;
                 }
                 out += ' ';
@@ -443,7 +565,7 @@ std::string sanitizeSvgPass(const std::string& input) {
             continue;
         }
 
-        // Re-emit safe tag + safe attributes.
+        // Re-emit allowlisted SVG tag + allowlisted safe attributes.
         out += '<';
         if (is_closing) {
             out += '/';
@@ -451,20 +573,8 @@ std::string sanitizeSvgPass(const std::string& input) {
         out += tag_name;
         if (!is_closing) {
             for (const auto& attr : attrs) {
-                const std::string local_attr = localNameOf(attr.name);
-                if (isDangerousUriOrHandler(local_attr, attr.unquoted_value)) {
+                if (!isAllowedSvgAttribute(local_tag, attr.name, attr.unquoted_value)) {
                     continue;
-                }
-                if ((local_tag == "set" || local_tag == "animate" ||
-                     local_tag == "animatetransform" || local_tag == "animatemotion") &&
-                    local_attr == "attributename") {
-                    const std::string decoded_target = localNameOf(
-                        compactForPolicyCheck(attr.unquoted_value, /*decode_css_escapes=*/false));
-                    if (decoded_target.rfind("on", 0) == 0 || decoded_target == "href" ||
-                        decoded_target == "src" || decoded_target == "action" ||
-                        decoded_target == "formaction") {
-                        continue;
-                    }
                 }
                 out += ' ';
                 out += attr.raw_token;
@@ -480,18 +590,12 @@ std::string sanitizeSvgPass(const std::string& input) {
     return out;
 }
 
-DashboardPanelResult makeFallbackError(int code, int status, const std::string& msg) {
-    DashboardPanelResult res;
-    res.success = false;
-    res.error_code = code;
-    res.http_status = status;
-    res.error_message = msg;
-    return res;
-}
-
 }  // namespace
 
 std::string DashboardFallback::sanitizeSvg(const std::string& raw_svg) {
+    if (raw_svg.size() > kMaxSvgBytes) {
+        return "";
+    }
     std::string current = raw_svg;
     for (int pass = 0; pass < 16; ++pass) {
         std::string next = sanitizeSvgPass(current);
@@ -534,8 +638,8 @@ DashboardPanelResult DashboardFallback::renderView(
     DatabaseManager& db_manager,
     std::chrono::milliseconds timeout) {
     if (!dashboard.planned) {
-        return makeFallbackError(-32603, 500,
-                                 "Dashboard '" + dashboard.id + "' has not been planned");
+        return DashboardPanelResult::error(
+            -32603, 500, "Dashboard '" + dashboard.id + "' has not been planned");
     }
 
     MCPAuthorizationPolicy policy;
@@ -545,109 +649,44 @@ DashboardPanelResult DashboardFallback::renderView(
         user_roles,
         mcp_auth_enabled);
     if (!decision.allowed) {
-        return makeFallbackError(-32000, 403, decision.reason);
+        return DashboardPanelResult::error(-32000, 403, decision.reason);
     }
 
     if (!args || args.t() != crow::json::type::Object) {
-        return makeFallbackError(-32602, 400, "Arguments must be a JSON object");
+        return DashboardPanelResult::error(-32602, 400, "Arguments must be a JSON object");
     }
     if (args.has("sql")) {
-        return makeFallbackError(-32602, 400, "Raw 'sql' arguments are not permitted");
+        return DashboardPanelResult::error(-32602, 400, "Raw 'sql' arguments are not permitted");
     }
 
     const crow::json::rvalue* maybe_view = args.has("view") ? &args["view"] : nullptr;
     const auto vres = DashboardViewValidator::validateAndNormalize(
         dashboard, maybe_view, /*require_view=*/false);
     if (!vres.valid) {
-        return makeFallbackError(vres.error_code, vres.http_status, vres.error_message);
+        return DashboardPanelResult::error(vres.error_code, vres.http_status, vres.error_message);
     }
 
     try {
         if (!dashboard.plan.setup_sql.empty()) {
             RefuseRestrictedTemplateStatements(dashboard.plan.setup_sql);
         }
+        if (!dashboard.script_sql.empty()) {
+            RefuseRestrictedTemplateStatements(dashboard.script_sql);
+        }
+        for (const auto& tab : dashboard.plan.tabs) {
+            for (const auto& panel : tab.panels) {
+                RefuseRestrictedTemplateStatements(panel.sql);
+            }
+        }
     } catch (const std::exception& e) {
-        return makeFallbackError(-32000, 403, e.what());
+        return DashboardPanelResult::error(-32603, 500, e.what());
     }
 
     std::vector<std::string> var_stmts;
     try {
         var_stmts = DashboardExecutor::buildSetVariableStatements(dashboard, vres.view.vars);
     } catch (const std::invalid_argument& e) {
-        return makeFallbackError(-32602, 400, e.what());
-    }
-
-    const std::string view_json_str = vres.view.toJson().dump();
-
-    auto svg_res = DashboardExecutor::withConfiguredConnection(
-        dashboard,
-        var_stmts,
-        db_manager,
-        timeout,
-        [&](duckdb_connection conn, const std::atomic<bool>& timed_out) -> DashboardPanelResult {
-            duckdb_prepared_statement stmt = nullptr;
-            if (duckdb_prepare(conn,
-                               "SELECT anofox_render_dashboard_svg(?, ?, ?) AS svg_out",
-                               &stmt) != DuckDBSuccess) {
-                const char* err = stmt ? duckdb_prepare_error(stmt) : nullptr;
-                std::string msg = err ? err : "Failed to prepare anofox_render_dashboard_svg";
-                if (stmt) {
-                    duckdb_destroy_prepare(&stmt);
-                }
-                return makeFallbackError(-32603, 500, msg);
-            }
-            struct PrepGuard {
-                duckdb_prepared_statement s;
-                ~PrepGuard() {
-                    if (s) {
-                        duckdb_destroy_prepare(&s);
-                    }
-                }
-            } prep_guard{stmt};
-
-            if (duckdb_bind_varchar(stmt, 1, dashboard.script_sql.c_str()) != DuckDBSuccess ||
-                duckdb_bind_varchar(stmt, 2, vres.view.tab.c_str()) != DuckDBSuccess ||
-                duckdb_bind_varchar(stmt, 3, view_json_str.c_str()) != DuckDBSuccess) {
-                return makeFallbackError(-32603, 500,
-                                         "Failed to bind parameters for anofox_render_dashboard_svg");
-            }
-
-            duckdb_result res;
-            if (duckdb_execute_prepared(stmt, &res) != DuckDBSuccess) {
-                const char* err = duckdb_result_error(&res);
-                const bool did_timeout = timed_out.load(std::memory_order_acquire);
-                std::string msg = did_timeout
-                                      ? "Dashboard SVG render timed out"
-                                      : (err ? err : "anofox_render_dashboard_svg execution failed");
-                duckdb_destroy_result(&res);
-                return makeFallbackError(-32603, did_timeout ? 504 : 500, msg);
-            }
-            struct ResGuard {
-                duckdb_result* r;
-                ~ResGuard() { duckdb_destroy_result(r); }
-            } res_guard{&res};
-
-            if (duckdb_row_count(&res) == 0 || duckdb_column_count(&res) == 0 ||
-                duckdb_value_is_null(&res, 0, 0)) {
-                return makeFallbackError(-32603, 500,
-                                         "anofox_render_dashboard_svg returned no SVG content");
-            }
-
-            char* raw = duckdb_value_varchar(&res, 0, 0);
-            std::string raw_svg = raw ? std::string(raw) : std::string();
-            if (raw) {
-                duckdb_free(raw);
-            }
-
-            DashboardPanelResult ok;
-            ok.success = true;
-            ok.http_status = 200;
-            ok.structured_json = sanitizeSvg(raw_svg);
-            return ok;
-        });
-
-    if (!svg_res.success) {
-        return svg_res;
+        return DashboardPanelResult::error(-32602, 400, e.what());
     }
 
     const DashboardTabDef* active_tab = nullptr;
@@ -661,49 +700,102 @@ DashboardPanelResult DashboardFallback::renderView(
         active_tab = &dashboard.plan.tabs.front();
     }
 
-    std::size_t total_table_rows = 0;
-    crow::json::wvalue table_panels = crow::json::wvalue::list();
-    if (active_tab) {
-        std::size_t tp_idx = 0;
-        for (const auto& panel : active_tab->panels) {
-            if (!isTablePanel(panel)) {
-                continue;
-            }
-            crow::json::wvalue panel_req;
-            panel_req["dashboard"] = dashboard.id;
-            panel_req["panel"] = panel.name;
-            panel_req["view"] = vres.view.toJson();
-            auto panel_args_r = crow::json::load(panel_req.dump());
-            auto exec_res = DashboardExecutor::execute(
-                dashboard, panel_args_r, user_roles, mcp_auth_enabled, db_manager, timeout);
-            if (!exec_res.success) {
-                return exec_res;
-            }
-            auto panel_json = crow::json::load(exec_res.structured_json);
-            if (!panel_json || panel_json.t() != crow::json::type::Object) {
-                return makeFallbackError(-32603, 500,
-                                         "Malformed table panel response for '" + panel.name + "'");
-            }
-            crow::json::wvalue entry(panel_json);
-            entry["name"] = panel.name;
-            table_panels[tp_idx++] = std::move(entry);
-            total_table_rows += exec_res.row_count;
-        }
-    }
+    const std::string view_json_str = vres.view.toJson().dump();
 
-    crow::json::wvalue sc;
-    sc["dashboard"] = dashboard.id;
-    sc["view"] = vres.view.toJson();
-    sc["tab"] = vres.view.tab;
-    sc["svg"] = std::move(svg_res.structured_json);
-    sc["table_panels"] = std::move(table_panels);
+    return DashboardExecutor::withConfiguredConnection(
+        dashboard,
+        var_stmts,
+        db_manager,
+        timeout,
+        [&](duckdb_connection conn, const std::atomic<bool>& timed_out) -> DashboardPanelResult {
+            DashboardDuckPrepared stmt;
+            if (duckdb_prepare(conn,
+                               "SELECT anofox_render_dashboard_svg(?, ?, ?) AS svg_out",
+                               stmt.out()) != DuckDBSuccess) {
+                const char* err = stmt ? duckdb_prepare_error(stmt.get()) : nullptr;
+                return DashboardPanelResult::error(
+                    -32603,
+                    500,
+                    DashboardExecutor::sanitizeRuntimeError(
+                        "Dashboard SVG render prepare",
+                        err ? err : "failed to prepare anofox_render_dashboard_svg"));
+            }
 
-    DashboardPanelResult out;
-    out.success = true;
-    out.http_status = 200;
-    out.structured_json = sc.dump();
-    out.row_count = total_table_rows;
-    return out;
+            if (duckdb_bind_varchar(stmt.get(), 1, dashboard.script_sql.c_str()) != DuckDBSuccess ||
+                duckdb_bind_varchar(stmt.get(), 2, vres.view.tab.c_str()) != DuckDBSuccess ||
+                duckdb_bind_varchar(stmt.get(), 3, view_json_str.c_str()) != DuckDBSuccess) {
+                return DashboardPanelResult::error(
+                    -32603, 500, "Failed to bind parameters for anofox_render_dashboard_svg");
+            }
+
+            DuckDBResult res;
+            if (duckdb_execute_prepared(stmt.get(), res.get()) != DuckDBSuccess) {
+                const char* err = duckdb_result_error(res.get());
+                const bool did_timeout = timed_out.load(std::memory_order_acquire);
+                if (did_timeout) {
+                    return DashboardPanelResult::error(-32603, 504, "Dashboard SVG render timed out");
+                }
+                return DashboardPanelResult::error(
+                    -32603,
+                    500,
+                    DashboardExecutor::sanitizeRuntimeError(
+                        "Dashboard SVG render execution",
+                        err ? err : "anofox_render_dashboard_svg execution failed"));
+            }
+
+            if (duckdb_row_count(res.get()) == 0 || duckdb_column_count(res.get()) == 0 ||
+                duckdb_value_is_null(res.get(), 0, 0)) {
+                return DashboardPanelResult::error(
+                    -32603, 500, "anofox_render_dashboard_svg returned no SVG content");
+            }
+
+            DuckDBString raw_str(duckdb_value_varchar(res.get(), 0, 0));
+            const std::string raw_svg = raw_str.to_string();
+            if (raw_svg.size() > kMaxSvgBytes) {
+                return DashboardPanelResult::error(
+                    -32603, 500, "Rendered dashboard SVG exceeds maximum size limit");
+            }
+            std::string clean_svg = sanitizeSvg(raw_svg);
+
+            std::size_t total_table_rows = 0;
+            crow::json::wvalue table_panels = crow::json::wvalue::list();
+            if (active_tab) {
+                std::size_t tp_idx = 0;
+                for (const auto& panel : active_tab->panels) {
+                    if (!isTablePanel(panel)) {
+                        continue;
+                    }
+                    auto exec_res = DashboardExecutor::executePanelOnConnection(
+                        conn, timed_out, dashboard, panel, std::nullopt, 0);
+                    if (!exec_res.success) {
+                        return exec_res;
+                    }
+                    auto panel_json = crow::json::load(exec_res.structured_json);
+                    if (!panel_json || panel_json.t() != crow::json::type::Object) {
+                        return DashboardPanelResult::error(
+                            -32603, 500, "Malformed table panel response for '" + panel.name + "'");
+                    }
+                    crow::json::wvalue entry(panel_json);
+                    entry["name"] = panel.name;
+                    table_panels[tp_idx++] = std::move(entry);
+                    total_table_rows += exec_res.row_count;
+                }
+            }
+
+            crow::json::wvalue sc;
+            sc["dashboard"] = dashboard.id;
+            sc["view"] = vres.view.toJson();
+            sc["tab"] = vres.view.tab;
+            sc["svg"] = std::move(clean_svg);
+            sc["table_panels"] = std::move(table_panels);
+
+            DashboardPanelResult out;
+            out.success = true;
+            out.http_status = 200;
+            out.structured_json = sc.dump();
+            out.row_count = total_table_rows;
+            return out;
+        });
 }
 
 }  // namespace flapi

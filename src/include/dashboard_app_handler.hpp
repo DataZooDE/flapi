@@ -3,8 +3,10 @@
 #include <crow.h>
 #include <crow/json.h>
 #include <string>
+#include <vector>
 
 #include "dashboard_config.hpp"
+#include "request_context.hpp"
 #include "vfs_adapter.hpp"
 
 namespace flapi {
@@ -47,6 +49,20 @@ public:
                                        int http_port,
                                        bool https_enabled);
 
+    /// Configure runtime origin policy (trusted proxies, optional public-origin, default entry script).
+    static void setOriginPolicy(std::vector<TrustedProxyRule> trusted_proxies,
+                                std::string public_origin);
+    static void setDefaultAssetsEntry(std::string entry);
+
+    /// Validate and normalize an explicit `public-origin` (throws std::invalid_argument if invalid).
+    static std::string normalizePublicOrigin(const std::string& origin);
+
+    static std::string buildSelfOriginFromRequest(const crow::request& req,
+                                                  int http_port,
+                                                  bool https_enabled,
+                                                  const std::vector<TrustedProxyRule>& trusted_proxies,
+                                                  const std::string& public_origin);
+
     static std::string buildSelfOriginFromRequest(const crow::request& req,
                                                   int http_port,
                                                   bool https_enabled);
@@ -55,7 +71,8 @@ public:
 
     static std::string renderUiShellHtml(const DashboardConfig& dashboard,
                                          const std::string& self_origin,
-                                         const std::string& assets_version);
+                                         const std::string& assets_version,
+                                         const std::string& entry_asset = "");
 
     static std::string contentTypeForAsset(const std::string& asset_path);
 };
