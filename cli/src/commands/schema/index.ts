@@ -283,7 +283,7 @@ export function registerSchemaCommands(program: Command, ctx: CliContext) {
           Console.info(chalk.cyan('\n📋 Database Tables'));
           Console.info(chalk.gray('═'.repeat(60)));
 
-          if (schemaData.tables && Array.isArray(schemaData.tables)) {
+          if (schemaData.tables && Array.isArray(schemaData.tables) && schemaData.tables.length > 0) {
             schemaData.tables.forEach((table: any) => {
               Console.info(chalk.bold.blue(`${table.name}`));
               Console.info(chalk.gray(`  Connection: ${table.connection}`));
