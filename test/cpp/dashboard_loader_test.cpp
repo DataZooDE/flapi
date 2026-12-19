@@ -550,5 +550,312 @@ dashboard:
     }
 }
 
+TEST_CASE("DashboardLoader: helpers, resolveScriptPath, descriptions, parse errors, and planAndLintAll",
+          "[dashboards][loader]") {
+    SECTION("stripEmbedPrefix, normalizeBundleKey, and isValidDashboardSqlIdentifier") {
+        REQUIRE(stripEmbedPrefix("embed://ui-assets/app.js") == "ui-assets/app.js");
+        REQUIRE(stripEmbedPrefix("local/app.js") == "local/app.js");
+
+        REQUIRE(normalizeBundleKey("embed://./ui-assets/") == "ui-assets");
+        REQUIRE(normalizeBundleKey("/ui-assets///") == "ui-assets");
+        REQUIRE(normalizeBundleKey("././dir/sub/") == "dir/sub");
+
+        REQUIRE(isValidDashboardSqlIdentifier("_valid_1"));
+        REQUIRE(isValidDashboardSqlIdentifier("RouteName"));
+        REQUIRE_FALSE(isValidDashboardSqlIdentifier(""));
+        REQUIRE_FALSE(isValidDashboardSqlIdentifier("1bad"));
+        REQUIRE_FALSE(isValidDashboardSqlIdentifier("bad-name"));
+        REQUIRE_FALSE(isValidDashboardSqlIdentifier("bad name"));
+    }
+
+    SECTION("resolveScriptPath handles remote, embed://, bundled, project base fallback, and traversal") {
+        TempDashboardDir tmp("dash_resolve");
+        tmp.writeFile("root_dash.sql", "SELECT 'from-root';\n");
+        LocalFileProvider provider;
+        ExtendedYamlParser parser;
+
+        // Relative path found in project_base_dir (not in yaml_dir)
+        tmp.writeFile("sqls/from_root.yaml", R"(
+dashboard:
+  id: root-ref
+  source: root_dash.sql
+  connection: [ncr]
+)");
+        auto cfg_root = DashboardLoader::parseFromFile(
+            (tmp.dir / "sqls/from_root.yaml").string(), tmp.dir, parser, provider);
+        REQUIRE(cfg_root.script_sql.find("from-root") != std::string::npos);
+
+        // Absolute path inside project_base_dir succeeds; outside throws
+        const std::string abs_inside = (tmp.dir / "root_dash.sql").string();
+        auto abs_yaml = YAML::Load("dashboard:\n  id: abs-ok\n  source: " + abs_inside + "\n  connection: ncr\n");
+        auto cfg_abs = DashboardLoader::parseFromYaml(abs_yaml, tmp.dir / "sqls", tmp.dir, "inline.yaml", provider);
+        REQUIRE(cfg_abs.script_sql.find("from-root") != std::string::npos);
+
+        TempDashboardDir outside("dash_resolve_out");
+        outside.writeFile("out.sql", "SELECT 'outside';\n");
+        auto bad_abs_yaml = YAML::Load(
+            "dashboard:\n  id: abs-bad\n  source: " + (outside.dir / "out.sql").string() + "\n  connection: ncr\n");
+        REQUIRE_THROWS_WITH(
+            DashboardLoader::parseFromYaml(bad_abs_yaml, tmp.dir / "sqls", tmp.dir, "inline.yaml", provider),
+            ContainsSubstring("escapes project base directory"));
+
+        // Relative traversal escapes project_base_dir (both existing and missing fallback)
+        auto bad_rel_yaml = YAML::Load(
+            "dashboard:\n  id: rel-bad\n  source: ../../does-not-exist.sql\n  connection: ncr\n");
+        REQUIRE_THROWS_WITH(
+            DashboardLoader::parseFromYaml(bad_rel_yaml, tmp.dir / "sqls", tmp.dir, "inline.yaml", provider),
+            ContainsSubstring("escapes project base directory"));
+
+        // Missing file inside base dir throws script file not found
+        auto missing_yaml = YAML::Load(
+            "dashboard:\n  id: missing-sql\n  source: nonexistent.sql\n  connection: ncr\n");
+        REQUIRE_THROWS_WITH(
+            DashboardLoader::parseFromYaml(missing_yaml, tmp.dir / "sqls", tmp.dir, "inline.yaml", provider),
+            ContainsSubstring("script file not found"));
+
+        // embed:// and remote URL bypass filesystem lookup via fake provider
+        struct StubProvider : public IFileProvider {
+            std::map<std::string, std::string> files;
+            std::string ReadFile(const std::string& path) override { return files.at(path); }
+            bool FileExists(const std::string& path) override { return files.find(path) != files.end(); }
+            std::vector<std::string> ListFiles(const std::string&, const std::string&) override { return {}; }
+            bool IsRemotePath(const std::string& path) const override {
+                return PathSchemeUtils::IsRemotePath(path);
+            }
+            std::string GetProviderName() const override { return "stub"; }
+        } stub;
+        stub.files["dashboards/embedded.sql"] = "SELECT 'embed';";
+        stub.files["s3://bucket/remote.sql"] = "SELECT 'remote';";
+
+        auto embed_yaml = YAML::Load(
+            "dashboard:\n  id: embed-dash\n  source: embed://dashboards/embedded.sql\n  connection: ncr\n");
+        auto cfg_embed = DashboardLoader::parseFromYaml(embed_yaml, tmp.dir, tmp.dir, "e.yaml", stub);
+        REQUIRE(cfg_embed.script_sql == "SELECT 'embed';");
+
+        auto remote_yaml = YAML::Load(
+            "dashboard:\n  id: remote-dash\n  source: s3://bucket/remote.sql\n  connection: ncr\n");
+        auto cfg_remote = DashboardLoader::parseFromYaml(remote_yaml, tmp.dir, tmp.dir, "r.yaml", stub);
+        REQUIRE(cfg_remote.script_sql == "SELECT 'remote';");
+
+        // Bundled mode resolves relative path from yaml_dir
+        struct BundleGuard {
+            std::shared_ptr<const ArchiveEntries> prev;
+            explicit BundleGuard(std::shared_ptr<const ArchiveEntries> next)
+                : prev(FileProviderFactory::GetBundleContents()) {
+                FileProviderFactory::SetBundleContents(std::move(next));
+            }
+            ~BundleGuard() { FileProviderFactory::SetBundleContents(prev); }
+        };
+        auto entries = std::make_shared<ArchiveEntries>();
+        const std::string bundled_sql = "SELECT 'bundled';";
+        entries->emplace("dash/main.sql",
+                         std::vector<std::uint8_t>(bundled_sql.begin(), bundled_sql.end()));
+        stub.files["dash/main.sql"] = bundled_sql;
+        {
+            BundleGuard bg(entries);
+            auto b_yaml = YAML::Load(
+                "dashboard:\n  id: bundled-dash\n  source: main.sql\n  connection: ncr\n");
+            auto cfg_b = DashboardLoader::parseFromYaml(b_yaml, "dash", "", "dash/main.yaml", stub);
+            REQUIRE(cfg_b.script_sql == bundled_sql);
+        }
+    }
+
+    SECTION("buildDashboardListSuffix and buildCompactDashboardIdSuffix via tool descriptions") {
+        DashboardConfig empty_dash;
+        empty_dash.id = "empty-d";
+        empty_dash.planned = true;
+
+        DashboardConfig full_dash;
+        full_dash.id = "full-d";
+        full_dash.planned = true;
+        DashboardTabDef t1;
+        t1.id = "t1";
+        t1.panels.push_back({"p1", "Panel One", "", "", "SELECT 1", {}, "{}"});
+        t1.panels.push_back({"p2", "p2", "", "", "SELECT 2", {}, "{}"});
+        DashboardTabDef t2;
+        t2.id = "t2";
+        full_dash.plan.tabs = {t1, t2};
+        full_dash.plan.vars = {
+            {"route", "string", "EU", true, {"EU", "US"}},
+            {"top_n", "integer", "10", true, {"5", "10"}},
+        };
+
+        const std::vector<DashboardConfig> list = {empty_dash, full_dash};
+        const std::string panel_desc = buildDashboardToolDescription(list);
+        REQUIRE_THAT(panel_desc, ContainsSubstring("empty-d (tabs: none; panels: none)"));
+        REQUIRE_THAT(panel_desc, ContainsSubstring("full-d (tabs: t1, t2; panels: p1 [Panel One], p2; vars: route, top_n)"));
+
+        for (const std::string desc : {
+                 buildOpenDashboardToolDescription(list),
+                 buildSetDashboardViewToolDescription(list),
+                 buildRenderDashboardViewToolDescription(list),
+             }) {
+            REQUIRE_THAT(desc, ContainsSubstring("Dashboards: empty-d, full-d."));
+        }
+    }
+
+    SECTION("parseFromFile and parseFromYaml reject all malformed YAML shapes") {
+        TempDashboardDir tmp("dash_parse_errs");
+        tmp.writeFile("dashboards/ok.sql", "SELECT 1;\n");
+        LocalFileProvider provider;
+        ExtendedYamlParser parser;
+
+        REQUIRE_THROWS_WITH(
+            DashboardLoader::parseFromFile((tmp.dir / "missing.yaml").string(), tmp.dir, parser, provider),
+            ContainsSubstring("Failed to parse dashboard YAML"));
+
+        for (const char* bad_yaml : {
+                 "url-path: /not-a-dashboard\n",
+                 "dashboard:\n  id: d1\n  source: dashboards/ok.sql\n  connection: ncr\nextra: true\n",
+                 "dashboard: not-a-map\n",
+                 "dashboard:\n  id: d1\n  source: dashboards/ok.sql\n  connection: ncr\n  bogus: 1\n",
+                 "dashboard:\n  source: dashboards/ok.sql\n  connection: ncr\n",
+                 "dashboard:\n  id: 'bad id!'\n  source: dashboards/ok.sql\n  connection: ncr\n",
+                 "dashboard:\n  id: d1\n  connection: ncr\n",
+                 "dashboard:\n  id: d1\n  source: ''\n  connection: ncr\n",
+                 "dashboard:\n  id: d1\n  source: dashboards/ok.sql\n",
+                 "dashboard:\n  id: d1\n  source: dashboards/ok.sql\n  connection: []\n",
+                 "dashboard:\n  id: d1\n  source: dashboards/ok.sql\n  connection: {a: b}\n",
+                 "dashboard:\n  id: d1\n  source: dashboards/ok.sql\n  connection: [{a: b}]\n",
+                 "dashboard:\n  id: d1\n  source: dashboards/ok.sql\n  connection: ncr\n  allowed-roles: admin\n",
+                 "dashboard:\n  id: d1\n  source: dashboards/ok.sql\n  connection: ncr\n  allowed-roles: [{a: 1}]\n",
+                 "dashboard:\n  id: d1\n  source: dashboards/ok.sql\n  connection: ncr\n  vars: route\n",
+                 "dashboard:\n  id: d1\n  source: dashboards/ok.sql\n  connection: ncr\n  vars: [{a: 1}]\n",
+                 "dashboard:\n  id: d1\n  source: dashboards/ok.sql\n  connection: ncr\n  max-rows: 0\n",
+                 "dashboard:\n  id: d1\n  source: dashboards/ok.sql\n  connection: ncr\n  max-rows: [1]\n",
+                 "dashboard:\n  id: d1\n  source: dashboards/ok.sql\n  connection: ncr\n  timeout-s: 0\n",
+                 "dashboard:\n  id: d1\n  source: dashboards/ok.sql\n  connection: ncr\n  timeout-s: 3601\n",
+                 "dashboard:\n  id: d1\n  source: dashboards/ok.sql\n  connection: ncr\n  timeout-s: [10]\n",
+                 "dashboard:\n  id: d1\n  source: dashboards/ok.sql\n  connection: ncr\n  redact-columns: col\n",
+                 "dashboard:\n  id: d1\n  source: dashboards/ok.sql\n  connection: ncr\n  redact-columns: [{a: 1}]\n",
+             }) {
+            CAPTURE(bad_yaml);
+            YAML::Node node = YAML::Load(bad_yaml);
+            REQUIRE_THROWS(DashboardLoader::parseFromYaml(node, tmp.dir, tmp.dir, "bad.yaml", provider));
+        }
+
+        // Valid timeout-s and scalar connection
+        YAML::Node ok_node = YAML::Load(
+            "dashboard:\n  id: ok_d\n  source: dashboards/ok.sql\n  connection: ncr\n  timeout-s: 45\n");
+        auto ok_cfg = DashboardLoader::parseFromYaml(ok_node, tmp.dir, tmp.dir, "ok.yaml", provider);
+        REQUIRE(ok_cfg.timeout == std::chrono::seconds(45));
+        REQUIRE(ok_cfg.connections == std::vector<std::string>{"ncr"});
+    }
+
+    SECTION("planAndLint error branches and typed var / panel kind inference") {
+        auto run = [](DashboardConfig& d, const std::string& lint, const std::string& plan) {
+            auto qfn = [&](const std::string& sql, const std::string&) -> std::string {
+                if (sql.find("anofox_lint_dashboard") != std::string::npos) {
+                    return lint;
+                }
+                return plan;
+            };
+            DashboardLoader::planAndLint(d, qfn);
+        };
+
+        auto check_throws = [&](const std::string& lint, const std::string& plan,
+                                const std::vector<std::string>& allowlist = {}) {
+            DashboardConfig d;
+            d.id = "err-d";
+            d.script_sql = "-- x";
+            d.vars_allowlist = allowlist;
+            REQUIRE_THROWS(run(d, lint, plan));
+        };
+
+        // Invalid lint JSON & multiple combined errors
+        check_throws("{bad", R"({"version":"1.0","tabs":[]})");
+        check_throws(R"([{"severity":"error","message":"e1"},{"severity":"error","panel":"p2","message":"e2"}])",
+                     R"({"version":"1.0","tabs":[]})");
+
+        // Invalid plan JSON, unsupported version, missing tabs
+        check_throws("[]", "[]");
+        check_throws("[]", R"({"version":"2.0","tabs":[]})");
+        check_throws("[]", R"({"version":"1.0"})");
+
+        // Panel errors
+        check_throws("[]", R"({"version":"1.0","tabs":[{"id":"t1","panels":[{"name":"","sql":"SELECT 1"}]}]})");
+        check_throws("[]", R"({"version":"1.0","tabs":[{"id":"t1","panels":[{"name":"p1","sql":""}]}]})");
+
+        // Var errors
+        check_throws("[]", R"({"version":"1.0","tabs":[],"vars":[{"name":"1bad"}]})");
+        check_throws("[]", R"({"version":"1.0","tabs":[],"vars":[{"name":"x"},{"name":"x"}]})");
+        check_throws("[]", R"({"version":"1.0","tabs":[],"vars":[{"name":"x","type":123}]})");
+        check_throws("[]", R"({"version":"1.0","tabs":[],"vars":[{"name":"x","options":"not-arr"}]})");
+        check_throws("[]", R"({"version":"1.0","tabs":[],"vars":[{"name":"x","options":[{}]}]})");
+        check_throws("[]", R"({"version":"1.0","tabs":[],"vars":[{"name":"x","type":"integer","default":"1.5"}]})");
+        check_throws("[]", R"({"version":"1.0","tabs":[],"vars":[{"name":"x","type":"number","default":"NaN"}]})");
+        check_throws("[]", R"({"version":"1.0","tabs":[],"vars":[{"name":"x","type":"boolean","default":"yes"}]})");
+        check_throws("[]", R"({"version":"1.0","tabs":[],"vars":[{"name":"x","type":"string"}]})", {"missing_var"});
+
+        // Valid plan with empty lint, non-object lint entry, default warning fields, inferred panel kinds, typed vars
+        DashboardConfig ok;
+        ok.id = "ok-plan";
+        ok.script_sql = "-- x";
+        run(ok,
+            R"(["ignored",{}])",
+            R"JSON({
+                "version": "1.1",
+                "title": "OK Title",
+                "tabs": [
+                    "skip-non-obj",
+                    {
+                        "id": "t1",
+                        "title": "Tab 1",
+                        "panels": [
+                            "skip-non-obj",
+                            {"name": "p_kind", "viz": "BAR", "sql": "SELECT 1"},
+                            {"name": "p_tbl_flag", "sql": "SELECT 2", "roles": {"table": "true"}},
+                            {"name": "p_tbl_col", "sql": "SELECT 3", "roles": {"c": "table_column"}}
+                        ]
+                    }
+                ],
+                "vars": [
+                    "skip-non-obj",
+                    {"name": "n", "type": "integer", "default": 5, "options": [5, 10]},
+                    {"name": "r", "type": "number", "default": 1.25, "options": [1.25]},
+                    {"name": "b", "type": "boolean", "default": true, "options": [true, false]},
+                    {"name": "s", "type": "string", "default": null}
+                ]
+            })JSON");
+        REQUIRE(ok.planned);
+        REQUIRE(ok.lint_findings.size() == 1);
+        REQUIRE(ok.lint_findings[0].severity == "warning");
+        REQUIRE(ok.plan.findPanel("p_kind")->kind == "bar");
+        REQUIRE(ok.plan.findPanel("p_tbl_flag")->kind == "table");
+        REQUIRE(ok.plan.findPanel("p_tbl_col")->kind == "table");
+    }
+
+    SECTION("planAndLintAll collects errors or throws depending on collect_errors") {
+        TempDashboardDir tmp("dash_plan_all");
+        tmp.writeFile("flapi.yaml", R"(
+project-name: dash-plan-all
+template:
+  path: ./sqls
+connections:
+  inmem:
+    properties:
+      database: ':memory:'
+)");
+        auto cm = std::make_shared<ConfigManager>(tmp.dir / "flapi.yaml");
+        cm->loadConfig();
+        auto db = std::make_shared<DatabaseManager>();
+        db->initializeDBManagerFromConfig(cm);
+
+        DashboardConfig d1;
+        d1.id = "fail-1";
+        d1.connections = {"inmem"};
+        d1.script_sql = "SELECT 1";
+        DashboardConfig d2 = d1;
+        d2.id = "fail-2";
+
+        std::vector<DashboardConfig> dashes = {d1, d2};
+        auto errs = DashboardLoader::planAndLintAll(dashes, *db, /*collect_errors=*/true);
+        REQUIRE(errs.size() == 2);
+
+        REQUIRE_THROWS(DashboardLoader::planAndLintAll(dashes, *db, /*collect_errors=*/false));
+        db->shutdown();
+    }
+}
+
 }  // namespace test
 }  // namespace flapi
