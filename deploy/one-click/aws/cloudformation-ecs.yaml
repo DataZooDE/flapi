@@ -1,0 +1,271 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Deploy flAPI on AWS ECS Fargate behind an Application Load Balancer, pulling
+  ghcr.io/datazoode/flapi directly without requiring an ECR mirror.
+
+Parameters:
+  Name:
+    Type: String
+    Default: flapi
+    AllowedPattern: '^[a-z][a-z0-9-]{1,28}$'
+    Description: Name prefix for ECS, ALB, IAM, S3, and log resources.
+
+  FlapiImage:
+    Type: String
+    Default: ghcr.io/datazoode/flapi:latest
+    Description: Container image to run (override with :v<version>-runtime for BigQuery).
+
+  FlapiConfigUrl:
+    Type: String
+    Default: ''
+    Description: >-
+      Optional s3:// or https:// URL to flapi.yaml. Leave blank to load from
+      s3://<ConfigBucket>/flapi.yaml created by this stack.
+
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC ID where the ALB and Fargate tasks run.
+
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: At least two public subnets in different Availability Zones.
+
+  Cpu:
+    Type: String
+    Default: '1024'
+    AllowedValues: ['256', '512', '1024', '2048', '4096']
+    Description: Fargate task CPU units (1024 = 1 vCPU).
+
+  Memory:
+    Type: String
+    Default: '2048'
+    AllowedValues: ['512', '1024', '2048', '3072', '4096', '8192']
+    Description: Fargate task memory in MiB.
+
+  DesiredCount:
+    Type: Number
+    Default: 1
+    MinValue: 0
+    MaxValue: 20
+    Description: Desired number of running Fargate tasks.
+
+  ExternalAccessFloor:
+    Type: String
+    Default: restricted
+    AllowedValues: [restricted, full]
+    Description: Sets FLAPI_EXTERNAL_ACCESS_FLOOR to restrict DuckDB external access.
+
+  LogLevel:
+    Type: String
+    Default: info
+    AllowedValues: [debug, info, warning, error]
+    Description: Sets FLAPI_LOG_LEVEL.
+
+Conditions:
+  UseDefaultConfigBucketUrl: !Equals [!Ref FlapiConfigUrl, '']
+
+Resources:
+  ConfigBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/ecs/${Name}'
+      RetentionInDays: 30
+
+  TaskExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+
+  TaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ReadConfigBucket
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:ListBucket
+                Resource: !GetAtt ConfigBucket.Arn
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                Resource: !Sub '${ConfigBucket.Arn}/*'
+
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow inbound HTTP traffic to the flAPI ALB
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+
+  TaskSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow inbound traffic from the ALB to flAPI tasks on port 8080
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 8080
+          ToPort: 8080
+          SourceSecurityGroupId: !Ref AlbSecurityGroup
+
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub '${Name}-alb'
+      Scheme: internet-facing
+      Type: application
+      SecurityGroups:
+        - !Ref AlbSecurityGroup
+      Subnets: !Ref SubnetIds
+
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub '${Name}-tg'
+      Port: 8080
+      Protocol: HTTP
+      TargetType: ip
+      VpcId: !Ref VpcId
+      HealthCheckPath: /health/live
+      HealthCheckIntervalSeconds: 15
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: '200'
+
+  HttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroup
+
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Sub '${Name}-cluster'
+
+  TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Ref Name
+      NetworkMode: awsvpc
+      RequiresCompatibilities:
+        - FARGATE
+      Cpu: !Ref Cpu
+      Memory: !Ref Memory
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      ContainerDefinitions:
+        - Name: flapi
+          Image: !Ref FlapiImage
+          Essential: true
+          PortMappings:
+            - ContainerPort: 8080
+              Protocol: tcp
+          Environment:
+            - Name: FLAPI_CONFIG
+              Value: !If
+                - UseDefaultConfigBucketUrl
+                - !Sub 's3://${ConfigBucket}/flapi.yaml'
+                - !Ref FlapiConfigUrl
+            - Name: FLAPI_HOST
+              Value: '0.0.0.0'
+            - Name: FLAPI_PORT
+              Value: '8080'
+            - Name: FLAPI_EXTENSIONS_OFFLINE
+              Value: '1'
+            - Name: FLAPI_EXTERNAL_ACCESS_FLOOR
+              Value: !Ref ExternalAccessFloor
+            - Name: FLAPI_LOG_LEVEL
+              Value: !Ref LogLevel
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: flapi
+
+  Service:
+    Type: AWS::ECS::Service
+    DependsOn: HttpListener
+    Properties:
+      ServiceName: !Ref Name
+      Cluster: !Ref Cluster
+      TaskDefinition: !Ref TaskDefinition
+      DesiredCount: !Ref DesiredCount
+      LaunchType: FARGATE
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED
+          SecurityGroups:
+            - !Ref TaskSecurityGroup
+          Subnets: !Ref SubnetIds
+      LoadBalancers:
+        - ContainerName: flapi
+          ContainerPort: 8080
+          TargetGroupArn: !Ref TargetGroup
+
+Outputs:
+  EndpointUrl:
+    Description: Public base URL for the flAPI ALB
+    Value: !Sub 'http://${LoadBalancer.DNSName}'
+
+  HealthLiveUrl:
+    Description: Liveness probe URL
+    Value: !Sub 'http://${LoadBalancer.DNSName}/health/live'
+
+  McpUrl:
+    Description: MCP endpoint URL
+    Value: !Sub 'http://${LoadBalancer.DNSName}/mcp'
+
+  ConfigBucketName:
+    Description: S3 bucket for flapi.yaml, sqls/, and data/
+    Value: !Ref ConfigBucket
+
+  ClusterName:
+    Description: ECS cluster name
+    Value: !Ref Cluster
+
+  ServiceName:
+    Description: ECS service name
+    Value: !GetAtt Service.Name

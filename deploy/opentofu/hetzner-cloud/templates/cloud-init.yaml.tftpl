@@ -1,0 +1,81 @@
+#cloud-config
+package_update: false
+package_upgrade: false
+
+write_files:
+  - path: /opt/flapi/docker-compose.yml
+    owner: root:root
+    permissions: "0600"
+    content: |
+      services:
+        flapi:
+          image: ${flapi_image}
+          container_name: flapi
+          restart: unless-stopped
+          command:
+%{ for arg in flapi_args ~}
+            - "${arg}"
+%{ endfor ~}
+          environment:
+%{ for k, v in env_map ~}
+            - ${k}=${v}
+%{ endfor ~}
+%{ if domain != null ~}
+          expose:
+            - "8080"
+%{ else ~}
+          ports:
+            - "80:8080"
+%{ endif ~}
+%{ if mount_local_config ~}
+          volumes:
+            - ./config:/app/config:ro
+%{ endif ~}
+          healthcheck:
+            test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /health/live HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && grep -q '200' <&3"]
+            interval: 15s
+            timeout: 5s
+            retries: 5
+            start_period: 15s
+%{ if domain != null ~}
+
+        caddy:
+          image: caddy:2-alpine
+          container_name: caddy
+          restart: unless-stopped
+          depends_on:
+            - flapi
+          ports:
+            - "80:80"
+            - "443:443"
+          volumes:
+            - ./Caddyfile:/etc/caddy/Caddyfile:ro
+            - caddy_data:/data
+            - caddy_config:/config
+
+      volumes:
+        caddy_data:
+        caddy_config:
+%{ endif ~}
+%{ if domain != null ~}
+
+  - path: /opt/flapi/Caddyfile
+    owner: root:root
+    permissions: "0644"
+    content: |
+      ${domain} {
+        reverse_proxy flapi:8080
+      }
+%{ endif ~}
+%{ for rel_path, content_b64 in config_files_b64 ~}
+
+  - path: /opt/flapi/config/${rel_path}
+    owner: root:root
+    permissions: "0644"
+    encoding: b64
+    content: ${content_b64}
+%{ endfor ~}
+
+runcmd:
+  - mkdir -p /opt/flapi/config
+  - cd /opt/flapi && docker compose up -d

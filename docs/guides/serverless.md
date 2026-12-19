@@ -197,3 +197,4 @@ Trim `duckdb.default-extensions` to what your endpoints use.
 - [CONFIG_REFERENCE § 2.4–2.5](../CONFIG_REFERENCE.md#24-duckdb-configuration): `default-extensions`, `warmup`, `read-only`
 - [spec/components/caching.md](../spec/components/caching.md): readiness states and warm-up modes
 - [spec/DESIGN_DECISIONS.md § 11](../spec/DESIGN_DECISIONS.md): why the cache does not own serverless deployments
+- [deploy/README.md](../../deploy/README.md): one-click deploy templates and OpenTofu/Terraform modules for Cloud Run, ECS Fargate, Container Apps, Hetzner, Kubernetes, and Fly.io

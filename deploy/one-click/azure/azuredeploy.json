@@ -1,0 +1,236 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "metadata": {
+    "description": "Deploy flAPI on Azure Container Apps with Log Analytics, /health/live liveness and /health readiness probes."
+  },
+  "parameters": {
+    "name": {
+      "type": "string",
+      "defaultValue": "flapi",
+      "minLength": 2,
+      "maxLength": 24,
+      "metadata": {
+        "description": "Base name prefix for the Container App, managed environment, and Log Analytics workspace."
+      }
+    },
+    "location": {
+      "type": "string",
+      "defaultValue": "[resourceGroup().location]",
+      "metadata": {
+        "description": "Azure region for all resources."
+      }
+    },
+    "flapiImage": {
+      "type": "string",
+      "defaultValue": "ghcr.io/datazoode/flapi:latest",
+      "metadata": {
+        "description": "Container image to deploy (use :v<version>-runtime when you need BigQuery)."
+      }
+    },
+    "flapiConfigUrl": {
+      "type": "string",
+      "defaultValue": "",
+      "metadata": {
+        "description": "Optional az:// or https:// URL to flapi.yaml (sets FLAPI_CONFIG). Leave empty when using a custom image with baked-in config."
+      }
+    },
+    "cpu": {
+      "type": "string",
+      "defaultValue": "1.0",
+      "metadata": {
+        "description": "vCPU allocation per replica (e.g. 0.5, 1.0, 2.0)."
+      }
+    },
+    "memory": {
+      "type": "string",
+      "defaultValue": "2Gi",
+      "metadata": {
+        "description": "Memory allocation per replica (e.g. 1Gi, 2Gi, 4Gi)."
+      }
+    },
+    "minReplicas": {
+      "type": "int",
+      "defaultValue": 0,
+      "minValue": 0,
+      "maxValue": 10,
+      "metadata": {
+        "description": "Minimum replicas (0 enables scale-to-zero)."
+      }
+    },
+    "maxReplicas": {
+      "type": "int",
+      "defaultValue": 5,
+      "minValue": 1,
+      "maxValue": 30,
+      "metadata": {
+        "description": "Maximum replicas for autoscaling."
+      }
+    },
+    "externalAccessFloor": {
+      "type": "string",
+      "defaultValue": "restricted",
+      "allowedValues": [
+        "restricted",
+        "full"
+      ],
+      "metadata": {
+        "description": "Sets FLAPI_EXTERNAL_ACCESS_FLOOR to limit DuckDB filesystem/network access."
+      }
+    },
+    "logLevel": {
+      "type": "string",
+      "defaultValue": "info",
+      "allowedValues": [
+        "debug",
+        "info",
+        "warning",
+        "error"
+      ],
+      "metadata": {
+        "description": "Sets FLAPI_LOG_LEVEL."
+      }
+    }
+  },
+  "variables": {
+    "workspaceName": "[concat(parameters('name'), '-logs-', uniqueString(resourceGroup().id))]",
+    "environmentName": "[concat(parameters('name'), '-env')]",
+    "appName": "[parameters('name')]",
+    "baseEnv": [
+      {
+        "name": "FLAPI_HOST",
+        "value": "0.0.0.0"
+      },
+      {
+        "name": "FLAPI_PORT",
+        "value": "8080"
+      },
+      {
+        "name": "FLAPI_EXTENSIONS_OFFLINE",
+        "value": "1"
+      },
+      {
+        "name": "FLAPI_EXTERNAL_ACCESS_FLOOR",
+        "value": "[parameters('externalAccessFloor')]"
+      },
+      {
+        "name": "FLAPI_LOG_LEVEL",
+        "value": "[parameters('logLevel')]"
+      }
+    ],
+    "configEnv": "[if(empty(parameters('flapiConfigUrl')), json('[]'), createArray(createObject('name', 'FLAPI_CONFIG', 'value', parameters('flapiConfigUrl'))))]"
+  },
+  "resources": [
+    {
+      "type": "Microsoft.OperationalInsights/workspaces",
+      "apiVersion": "2022-10-01",
+      "name": "[variables('workspaceName')]",
+      "location": "[parameters('location')]",
+      "properties": {
+        "sku": {
+          "name": "PerGB2018"
+        },
+        "retentionInDays": 30
+      }
+    },
+    {
+      "type": "Microsoft.App/managedEnvironments",
+      "apiVersion": "2024-03-01",
+      "name": "[variables('environmentName')]",
+      "location": "[parameters('location')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.OperationalInsights/workspaces', variables('workspaceName'))]"
+      ],
+      "properties": {
+        "appLogsConfiguration": {
+          "destination": "log-analytics",
+          "logAnalyticsConfiguration": {
+            "customerId": "[reference(resourceId('Microsoft.OperationalInsights/workspaces', variables('workspaceName')), '2022-10-01').customerId]",
+            "sharedKey": "[listKeys(resourceId('Microsoft.OperationalInsights/workspaces', variables('workspaceName')), '2022-10-01').primarySharedKey]"
+          }
+        }
+      }
+    },
+    {
+      "type": "Microsoft.App/containerApps",
+      "apiVersion": "2024-03-01",
+      "name": "[variables('appName')]",
+      "location": "[parameters('location')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.App/managedEnvironments', variables('environmentName'))]"
+      ],
+      "properties": {
+        "managedEnvironmentId": "[resourceId('Microsoft.App/managedEnvironments', variables('environmentName'))]",
+        "configuration": {
+          "ingress": {
+            "external": true,
+            "targetPort": 8080,
+            "transport": "auto",
+            "allowInsecure": false
+          }
+        },
+        "template": {
+          "containers": [
+            {
+              "name": "flapi",
+              "image": "[parameters('flapiImage')]",
+              "env": "[concat(variables('baseEnv'), variables('configEnv'))]",
+              "resources": {
+                "cpu": "[json(parameters('cpu'))]",
+                "memory": "[parameters('memory')]"
+              },
+              "probes": [
+                {
+                  "type": "Liveness",
+                  "httpGet": {
+                    "path": "/health/live",
+                    "port": 8080,
+                    "scheme": "HTTP"
+                  },
+                  "initialDelaySeconds": 5,
+                  "periodSeconds": 15,
+                  "timeoutSeconds": 3,
+                  "failureThreshold": 3
+                },
+                {
+                  "type": "Readiness",
+                  "httpGet": {
+                    "path": "/health",
+                    "port": 8080,
+                    "scheme": "HTTP"
+                  },
+                  "initialDelaySeconds": 5,
+                  "periodSeconds": 10,
+                  "timeoutSeconds": 3,
+                  "failureThreshold": 3
+                }
+              ]
+            }
+          ],
+          "scale": {
+            "minReplicas": "[parameters('minReplicas')]",
+            "maxReplicas": "[parameters('maxReplicas')]"
+          }
+        }
+      }
+    }
+  ],
+  "outputs": {
+    "endpointUrl": {
+      "type": "string",
+      "value": "[concat('https://', reference(resourceId('Microsoft.App/containerApps', variables('appName')), '2024-03-01').configuration.ingress.fqdn)]"
+    },
+    "healthLiveUrl": {
+      "type": "string",
+      "value": "[concat('https://', reference(resourceId('Microsoft.App/containerApps', variables('appName')), '2024-03-01').configuration.ingress.fqdn, '/health/live')]"
+    },
+    "mcpUrl": {
+      "type": "string",
+      "value": "[concat('https://', reference(resourceId('Microsoft.App/containerApps', variables('appName')), '2024-03-01').configuration.ingress.fqdn, '/mcp')]"
+    },
+    "containerAppName": {
+      "type": "string",
+      "value": "[variables('appName')]"
+    }
+  }
+}

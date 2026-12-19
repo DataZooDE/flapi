@@ -80,6 +80,7 @@ New to flAPI? Start with [Getting started](./guides/getting-started.md).
 | Goal | Start here |
 |---|---|
 | Ship one self-contained binary | [guides/self-packaging.md](./guides/self-packaging.md) |
+| Deploy with OpenTofu/Terraform or one-click templates | [../deploy/README.md](../deploy/README.md) |
 | Embed flAPI inside a C++ application | [guides/embedding.md](./guides/embedding.md) |
 | Run in Kubernetes, serverless or air-gapped | [OBSERVABILITY.md § 6](./OBSERVABILITY.md#6-deployment) |
 
