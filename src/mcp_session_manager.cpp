@@ -120,6 +120,27 @@ void MCPSessionManager::updateSessionActivity(const std::string& session_id) {
     }
 }
 
+void MCPSessionManager::setSessionCapabilities(const std::string& session_id,
+                                             const MCPClientCapabilities& caps) {
+    std::lock_guard<std::mutex> lock(sessions_mutex_);
+    auto it = sessions_.find(session_id);
+    if (it != sessions_.end()) {
+        it->second.client_capabilities = caps;
+    }
+}
+
+bool MCPSessionManager::sessionSupportsMcpApp(const std::string& session_id) const {
+    std::lock_guard<std::mutex> lock(sessions_mutex_);
+    auto it = sessions_.find(session_id);
+    if (it == sessions_.end()) {
+        return false;
+    }
+    if (isSessionExpired(it->second)) {
+        return false;
+    }
+    return it->second.client_capabilities.supports_mcp_app;
+}
+
 void MCPSessionManager::removeSession(const std::string& session_id) {
     {
         std::lock_guard<std::mutex> lock(sessions_mutex_);

@@ -317,7 +317,8 @@ int validateConfiguration(std::shared_ptr<ConfigManager> config_manager, const s
         }
     }
     
-    if (!config_manager->getDashboards()->empty()) {
+    if (!config_manager->getDashboards()->empty() ||
+        !config_manager->getDashboardsGlobalConfig().ui_assets_dir.empty()) {
         auto dash_db = std::make_shared<DatabaseManager>();
         try {
             dash_db->initializeDBManagerFromConfig(config_manager);
@@ -932,6 +933,15 @@ int main(int argc, char* argv[])
                         const auto rel = std::filesystem::weakly_canonical(path).lexically_relative(root);
                         if (!rel.empty() && *rel.begin() != "..") {
                             opts.exclude_globs.push_back(rel.generic_string());
+                        }
+                    }
+                    const auto& ui_assets = cm->getDashboardsGlobalConfig().ui_assets_dir;
+                    if (!ui_assets.empty() && !flapi::PathSchemeUtils::IsRemotePath(ui_assets) &&
+                        ui_assets.rfind("embed://", 0) != 0) {
+                        const auto ui_canon = std::filesystem::weakly_canonical(std::filesystem::path(ui_assets));
+                        const auto rel = ui_canon.lexically_relative(root);
+                        if (rel.empty() || *rel.begin() == "..") {
+                            opts.extra_ui_assets_dir = ui_canon;
                         }
                     }
                 } catch (const std::exception&) {

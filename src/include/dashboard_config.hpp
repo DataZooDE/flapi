@@ -39,6 +39,7 @@ struct DashboardLintFinding {
 
 struct DashboardPlan {
     std::string version;
+    std::string title;
     std::string setup_sql;
     std::vector<DashboardTabDef> tabs;
     std::vector<DashboardVarDef> vars;
@@ -63,22 +64,32 @@ struct DashboardConfig {
     std::vector<DashboardLintFinding> lint_findings;
 
     std::string resourceUri() const { return "flapi://dashboards/" + id; }
+    std::string uiResourceUri() const { return "ui://flapi/dashboards/" + id; }
     std::vector<DashboardVarDef> effectiveVars() const;
 };
+
+inline constexpr std::size_t kMaxModelContextBytes = 4096;
 
 /// Build the JSON Schema describing the normalized view state for a dashboard.
 crow::json::wvalue buildDashboardViewSchema(const DashboardConfig& dashboard);
 
+/// Build the canonical JSON Schema + size limit for `ui/update-model-context`.
+crow::json::wvalue buildDashboardModelContextSchema(const DashboardConfig& dashboard);
+
 /// Serialize the `flapi://dashboards/<id>` describing resource JSON.
-/// Exposes tabs, panels (name, title, subtitle, roles), effective vars, and
-/// view_schema — never raw panel SQL, setup_sql, or row data.
+/// Exposes tabs, panels (name, title, subtitle, roles), effective vars,
+/// view_schema, and model_context_schema — never raw panel SQL, setup_sql, or row data.
 std::string serializeDescribingResourceJson(const DashboardConfig& dashboard);
 
 /// Build the `dashboard_panel` tool description from the loaded dashboards
 /// (dashboard ids, panel names/titles, var names — never row data or SQL).
 std::string buildDashboardToolDescription(const std::vector<DashboardConfig>& dashboards);
+std::string buildOpenDashboardToolDescription(const std::vector<DashboardConfig>& dashboards);
+std::string buildSetDashboardViewToolDescription(const std::vector<DashboardConfig>& dashboards);
 
-/// Build the MCP JSON Schema for `dashboard_panel` arguments.
+/// Build the MCP JSON Schemas for dashboard tools.
 crow::json::wvalue buildDashboardPanelInputSchema();
+crow::json::wvalue buildOpenDashboardInputSchema();
+crow::json::wvalue buildSetDashboardViewInputSchema();
 
 }  // namespace flapi

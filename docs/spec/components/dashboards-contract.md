@@ -113,5 +113,21 @@ Unsupported major `version` strings fail loading with a clear version error.
 
 ## 4. MCP Exposure
 
-- **Describing resource (`flapi://dashboards/<id>`)**: listed in `resources/list` and readable via `resources/read` (`application/json`). Returns `{id, tabs, panels (name, title, subtitle, roles), vars (filtered by dashboard.vars), view_schema}`. Never exposes `setup_sql`, panel SQL, or query row data. Enforces `dashboard.allowed-roles`.
-- **Execution tool (`dashboard_panel`)**: listed in `tools/list` whenever at least one dashboard is loaded. Accepts `{dashboard, panel, view?: {tab?, vars?, selection?}, page?: {limit?, offset?}}` (no raw SQL parameter). Executes on an isolated per-call DuckDB connection using `setup_sql`, typed `SET VARIABLE`, column redaction, and row cap; returns `structuredContent = {columns, rows, roles, title, subtitle, row_count, truncated}` preserving exact SQL column order.
+- **Describing resource (`flapi://dashboards/<id>`)**: listed in `resources/list` and readable via `resources/read` (`application/json`). Returns `{id, tabs, panels (name, title, subtitle, roles), vars (filtered by dashboard.vars), view_schema, model_context_schema}`. Never exposes `setup_sql`, panel SQL, or query row data. Enforces `dashboard.allowed-roles`.
+  - **`view_schema`**: normalized stateless `{tab, vars, selection}` contract (`selection` allows `{panel?, column?, values?, range?}` and rejects unknown keys or oversized payloads > 4096 bytes with `-32602` / HTTP 400).
+  - **`model_context_schema`**: canonical `ui/update-model-context` payload contract with `max_bytes` (4096) and required keys `{dashboard, view, visible_panels: [{name, title, headline?}]}`.
+- **Interactive MCP App resource (`ui://flapi/dashboards/<id>`)**: listed in `resources/list` (`mimeType: "text/html;profile=mcp-app"`) only when the client negotiates MCP Apps (`capabilities.extensions["io.modelcontextprotocol/ui"].mimeTypes` includes `"text/html;profile=mcp-app"`). `resources/read` enforces `dashboard.allowed-roles`, returns an HTML shell wired for `ui/initialize`, `ui/notifications/tool-result`, `tools/call`, and `ui/update-model-context`, boots renderer assets from `<origin>/ui-assets/<version>/...`, and declares `_meta.ui.csp` (`resourceDomains` and `connectDomains` restricted strictly to flAPI's own origin).
+- **Tools (`dashboard_panel`, `open_dashboard`, `set_dashboard_view`)**:
+  - **`dashboard_panel`**: listed in `tools/list` whenever at least one dashboard is loaded. Accepts `{dashboard, panel, view?: {tab?, vars?, selection?}, page?: {limit?, offset?}}` (no raw SQL parameter). Executes on an isolated per-call DuckDB connection using `setup_sql`, typed `SET VARIABLE`, column redaction, and row cap; returns `structuredContent = {columns, rows, roles, title, subtitle, row_count, truncated}` preserving exact SQL column order.
+  - **`open_dashboard(dashboard, view?)`**: validates RBAC + optional initial `view`, returns normalized `{dashboard, view, title, tabs}` in `structuredContent`, and attaches `_meta.ui.resourceUri: "ui://flapi/dashboards/<id>"` when the session negotiated MCP Apps.
+  - **`set_dashboard_view(dashboard, view)`**: stateless view validator/normalizer returning `{dashboard, view: {tab, vars, selection}}` in `structuredContent` (plus `_meta.ui.resourceUri` when MCP Apps negotiated).
+
+---
+
+## 5. UI Asset Bundle & Version Match (`dashboards.ui-assets-dir`)
+
+Optional renderer assets (`manifest.json` with `{"version": "<ver>"}`, `app.js`, `renderer.wasm`, `theme.css`) can be configured under `dashboards.ui-assets-dir` in `flapi.yaml` (or placed in `<base_path>/ui-assets/`).
+
+- At startup, `--validate-config`, and `flapi pack`, flAPI verifies `manifest.json` `"version"` matches `SELECT anofox_visualization_version()` (when defined in DuckDB) or each dashboard's `plan.version` (`anofox_plan_dashboard`); mismatches refuse startup and `--validate-config`.
+- Assets are served read-only at `GET /ui-assets/<version>/<asset_path>` with strict path-traversal rejection, `Cache-Control: public, max-age=31536000, immutable`, and `X-Content-Type-Options: nosniff`.
+- `flapi pack` bundles configured `ui-assets` and `dashboards/` into the single-binary archive so `/ui-assets/<version>/...`, `ui://`, `open_dashboard`, `set_dashboard_view`, and `dashboard_panel` run directly from the packed executable.

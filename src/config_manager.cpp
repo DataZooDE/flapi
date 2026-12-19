@@ -16,6 +16,7 @@
 #include "duckdb_http_log_sink.hpp"
 #include "endpoint_config_parser.hpp"
 #include "config_loader.hpp"
+#include "dashboard_app_handler.hpp"
 #include "endpoint_repository.hpp"
 #include "caching_file_provider.hpp"
 #include "oidc_provider_presets.hpp"
@@ -412,7 +413,7 @@ const std::vector<std::string>& ConfigManager::KnownTopLevelKeys() {
         "log-level", "stall-timeout-s", "log-format", "log-http-requests", "cache-schema", "telemetry",
         "template", "duckdb", "ducklake", "audit", "tracing", "storage", "mcp", "http",
         "heartbeat", "connections", "rate_limit", "cors", "enforce-https", "auth",
-        "cli", "version", "environment-whitelist", "server", "duckdb-hardening",
+        "cli", "dashboards", "version", "environment-whitelist", "server", "duckdb-hardening",
         "max-request-body-bytes"};
     return keys;
 }
@@ -587,6 +588,7 @@ void ConfigManager::parseMainConfig() {
         parseTracingConfig();
         parseStorageConfig();
         parseTemplateConfig();
+        parseDashboardsConfig();
         parseGlobalHeartbeatConfig();
         validateDuckDBHardeningPolicy();
         warnOnInertKeys();
@@ -2992,6 +2994,121 @@ std::vector<std::string> ConfigManager::planLoadedDashboards(bool collect_errors
     }
     notifyEndpointsChanged(listeners);
     return errors;
+}
+
+void ConfigManager::parseDashboardsConfig() {
+    dashboards_global_config = DashboardsGlobalConfig{};
+    auto dash_node = config["dashboards"];
+    std::string raw_dir;
+    bool explicit_dir = false;
+    if (dash_node) {
+        if (!dash_node.IsMap()) {
+            throw ConfigurationError("'dashboards' must be a mapping", "dashboards");
+        }
+        if (dash_node["ui-assets-dir"]) {
+            if (!dash_node["ui-assets-dir"].IsScalar()) {
+                throw ConfigurationError("dashboards.ui-assets-dir must be a string path", "dashboards.ui-assets-dir");
+            }
+            raw_dir = dash_node["ui-assets-dir"].as<std::string>();
+            if (raw_dir.empty()) {
+                throw ConfigurationError("dashboards.ui-assets-dir must not be empty", "dashboards.ui-assets-dir");
+            }
+            explicit_dir = true;
+        }
+    }
+
+    auto resolve_dir = [&](const std::string& raw) -> std::string {
+        if (PathSchemeUtils::IsRemotePath(raw)) {
+            std::string trimmed = raw;
+            while (trimmed.size() > 1 && trimmed.back() == '/') {
+                trimmed.pop_back();
+            }
+            return trimmed;
+        }
+        if (raw.rfind("embed://", 0) == 0) {
+            return raw;
+        }
+        std::filesystem::path rel(raw);
+        if (FileProviderFactory::GetBundleContents() != nullptr) {
+            std::string key = rel.is_absolute()
+                                  ? rel.lexically_normal().generic_string()
+                                  : (base_path / rel).lexically_normal().generic_string();
+            while (key.size() >= 2 && key[0] == '.' && key[1] == '/') {
+                key.erase(0, 2);
+            }
+            if (!key.empty() && key.front() == '/') {
+                key.erase(0, 1);
+            }
+            auto provider = FileProviderFactory::CreateProvider(key);
+            const std::string manifest_candidate = key.empty() ? "manifest.json" : (key + "/manifest.json");
+            if (!provider->FileExists(manifest_candidate) && provider->FileExists("ui-assets/manifest.json")) {
+                return "ui-assets";
+            }
+            return key;
+        }
+        if (rel.is_absolute()) {
+            return rel.lexically_normal().string();
+        }
+        if (PathSchemeUtils::IsRemotePath(base_path.string())) {
+            return PathSchemeUtils::JoinUrl(base_path.string(), raw);
+        }
+        return std::filesystem::absolute((base_path / rel).lexically_normal()).lexically_normal().string();
+    };
+
+    if (explicit_dir) {
+        dashboards_global_config.ui_assets_dir = resolve_dir(raw_dir);
+        dashboards_global_config.ui_assets_dir_explicit = true;
+        auto provider = FileProviderFactory::CreateProvider(dashboards_global_config.ui_assets_dir);
+        const auto manifest = DashboardAppHandler::loadManifest(dashboards_global_config.ui_assets_dir, *provider);
+        dashboards_global_config.ui_assets_version = manifest.version;
+        CROW_LOG_INFO << "Configured dashboard UI assets dir '" << dashboards_global_config.ui_assets_dir
+                      << "' (version " << dashboards_global_config.ui_assets_version << ")";
+    } else {
+        const std::string auto_dir = resolve_dir("ui-assets");
+        auto provider = FileProviderFactory::CreateProvider(auto_dir);
+        std::string manifest_probe = auto_dir;
+        if (manifest_probe.rfind("embed://", 0) == 0) {
+            manifest_probe.erase(0, std::string("embed://").size());
+        }
+        while (!manifest_probe.empty() && manifest_probe.back() == '/') {
+            manifest_probe.pop_back();
+        }
+        manifest_probe = manifest_probe.empty() ? "manifest.json" : (manifest_probe + "/manifest.json");
+        if (provider->FileExists(manifest_probe)) {
+            const auto manifest = DashboardAppHandler::loadManifest(auto_dir, *provider);
+            dashboards_global_config.ui_assets_dir = auto_dir;
+            dashboards_global_config.ui_assets_version = manifest.version;
+            CROW_LOG_INFO << "Auto-detected dashboard UI assets dir '" << dashboards_global_config.ui_assets_dir
+                          << "' (version " << dashboards_global_config.ui_assets_version << ")";
+        }
+    }
+}
+
+void ConfigManager::validateDashboardAssets(DatabaseManager& db_manager) {
+    if (dashboards_global_config.ui_assets_dir.empty()) {
+        return;
+    }
+    auto provider = FileProviderFactory::CreateProvider(dashboards_global_config.ui_assets_dir);
+    const auto manifest = DashboardAppHandler::loadManifest(dashboards_global_config.ui_assets_dir, *provider);
+    dashboards_global_config.ui_assets_version = manifest.version;
+
+    const std::string ext_version = DashboardAppHandler::queryExtensionVersion(db_manager);
+    if (!ext_version.empty()) {
+        DashboardAppHandler::verifyAssetVersionMatch(
+            manifest.version, ext_version, "anofox_visualization");
+        return;
+    }
+
+    auto dashboards = liveDashboardsSnapshot();
+    if (!dashboards) {
+        return;
+    }
+    for (const auto& dash : *dashboards) {
+        if (dash.planned && !dash.plan.version.empty()) {
+            DashboardAppHandler::verifyAssetVersionMatch(
+                manifest.version, dash.plan.version, "dashboard '" + dash.id + "' plan");
+        }
+    }
 }
 
 std::vector<std::string> ConfigManager::dashboardFilesToScan() const {

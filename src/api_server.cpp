@@ -26,6 +26,7 @@
 #include "open_api_doc_generator.hpp"
 #include "open_api_page.hpp"
 #include "swagger_ui_assets.hpp"
+#include "dashboard_app_handler.hpp"
 #include "rate_limit_middleware.hpp"
 #include "mcp_session_manager.hpp"
 #include "mcp_client_capabilities.hpp"
@@ -286,6 +287,35 @@ void APIServer::setupRoutes(const std::function<void(FlapiApp&)>& host_routes, b
         });
 
     }
+
+    // Dashboard MCP App static assets (/ui-assets/<version>/<asset_path>), registered
+    // BEFORE the catch-all /<path> route so assets always resolve safely.
+    CROW_ROUTE(app, "/ui-assets/<path>")
+        .methods("GET"_method)
+        ([this](const std::string& rel_path) {
+            const auto slash = rel_path.find('/');
+            if (slash == std::string::npos || slash == 0 || slash + 1 >= rel_path.size()) {
+                return crow::response(404);
+            }
+            const std::string req_version = rel_path.substr(0, slash);
+            const std::string asset_path = rel_path.substr(slash + 1);
+            const auto& dash_cfg = configManager->getDashboardsGlobalConfig();
+            if (dash_cfg.ui_assets_dir.empty() || dash_cfg.ui_assets_version.empty()) {
+                return crow::response(404);
+            }
+            auto provider = FileProviderFactory::CreateProvider(dash_cfg.ui_assets_dir);
+            const auto asset = DashboardAppHandler::resolveAsset(
+                dash_cfg.ui_assets_dir, dash_cfg.ui_assets_version, req_version, asset_path, *provider);
+            if (!asset.found) {
+                return crow::response(404);
+            }
+            crow::response res(200);
+            res.set_header("Content-Type", asset.content_type);
+            res.set_header("Cache-Control", "public, max-age=31536000, immutable");
+            res.set_header("X-Content-Type-Options", "nosniff");
+            res.body = std::move(asset.body);
+            return res;
+        });
 
     // Register MCP routes BEFORE the catch-all route
     // This ensures /mcp/jsonrpc matches before the catch-all /<path> route

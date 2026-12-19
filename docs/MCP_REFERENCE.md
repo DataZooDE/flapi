@@ -1294,14 +1294,16 @@ Arguments are passed in the `prompts/get` request and substituted into the templ
 
 ---
 
-## 7A. Dashboards (`dashboard:` & `dashboard_panel`)
+## 7A. Dashboards (`dashboard:`, MCP Apps `ui://`, & View Tools)
 
 Dashboard YAML files discovered under `template.path` or `<base_path>/dashboards/` are planned and linted at startup, `--validate-config`, and reload via the DuckDB dashboard planner contract ([dashboards-contract.md](./spec/components/dashboards-contract.md)).
 
-- **Describing resources (`flapi://dashboards/<id>`)**: Listed in `resources/list` and served via `resources/read` (`application/json`) containing `{id, tabs, panels (name, title, subtitle, roles), vars, view_schema}` without SQL or row data. Respects `dashboard.allowed-roles`.
+- **Describing resources (`flapi://dashboards/<id>`)**: Listed in `resources/list` and served via `resources/read` (`application/json`) containing `{id, tabs, panels (name, title, subtitle, roles), vars, view_schema, model_context_schema}` without SQL or row data. Respects `dashboard.allowed-roles`.
+- **Interactive MCP App resources (`ui://flapi/dashboards/<id>`)**: Advertised in `resources/list` (`mimeType: "text/html;profile=mcp-app"`) when the client negotiates `capabilities.extensions["io.modelcontextprotocol/ui"]` with `"text/html;profile=mcp-app"`. `resources/read` enforces RBAC, returns the HTML shell booting from `<origin>/ui-assets/<version>/...` (configured via `dashboards.ui-assets-dir` or `<base_path>/ui-assets/`), enforces `manifest.json` version match at startup/`--validate-config`, and returns strict self-origin `_meta.ui.csp`.
 - **`dashboard_panel` tool**: Listed in `tools/list` whenever at least one dashboard is loaded. Accepts `{dashboard, panel, view?: {tab?, vars?, selection?}, page?: {limit?, offset?}}` and returns `structuredContent = {columns, rows, roles, title, subtitle, row_count, truncated}` preserving exact SQL column order.
+- **`open_dashboard` & `set_dashboard_view` tools**: Stateless view validation/normalization tools enforcing `dashboard.allowed-roles` and returning normalized `structuredContent` (`{dashboard, view, title?, tabs?}`) plus `_meta.ui.resourceUri` when the session negotiated MCP Apps.
 
-> **Implementation:** `src/dashboard_loader.cpp`, `src/dashboard_executor.cpp`, `src/mcp_route_handlers.cpp` | **Tests:** `test/cpp/dashboard_loader_test.cpp`, `test/integration/test_dashboards_config.py`, `test/integration/test_dashboards_panel_tool.py`
+> **Implementation:** `src/dashboard_loader.cpp`, `src/dashboard_executor.cpp`, `src/dashboard_view.cpp`, `src/dashboard_app_handler.cpp`, `src/mcp_route_handlers.cpp` | **Tests:** `test/cpp/dashboard_loader_test.cpp`, `test/cpp/dashboard_app_test.cpp`, `test/integration/test_dashboards_config.py`, `test/integration/test_dashboards_panel_tool.py`, `test/integration/test_dashboards_mcp_app.py`, `test/integration/test_dashboards_view_sync.py`
 
 ---
 

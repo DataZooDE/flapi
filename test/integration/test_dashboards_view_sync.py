@@ -327,7 +327,7 @@ def test_open_set_view_and_panel_roundtrip_is_stateless_and_capability_aware(vie
     )
     assert panel_res.status_code == 200
     sc = panel_res.json()["result"]["structuredContent"]
-    assert sc["rows"] == [["PacificShip", "90d", 2.1]]
+    assert sc["rows"] == [{"carrier": "PacificShip", "horizon": "90d", "delay_hours": 2.1}]
 
     # Statelessness check: calling dashboard_panel without view still uses defaults, NOT previous set_dashboard_view
     default_panel = _rpc(
@@ -339,7 +339,9 @@ def test_open_set_view_and_panel_roundtrip_is_stateless_and_capability_aware(vie
         msg_id=8,
     )
     assert default_panel.status_code == 200
-    assert default_panel.json()["result"]["structuredContent"]["rows"] == [["NordicAir", "30d", 0.5]]
+    assert default_panel.json()["result"]["structuredContent"]["rows"] == [
+        {"carrier": "NordicAir", "horizon": "30d", "delay_hours": 0.5}
+    ]
 
     # RBAC on open_dashboard and set_dashboard_view -> 403 for viewer
     assert _rpc(

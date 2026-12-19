@@ -59,6 +59,10 @@ struct PackOptions {
     // The packed binary uses it as its extension directory and starts offline.
     std::optional<std::filesystem::path> extensions_dir;
 
+    // External dashboard UI assets directory to embed under `ui-assets/` when
+    // configured outside `in_dir`.
+    std::optional<std::filesystem::path> extra_ui_assets_dir;
+
     // Paths (relative to `in_dir`, forward slashes) or globs NOT to bundle:
     // `--exclude <glob>` plus the configured DuckLake metadata/data paths.
     // `*` stays within a path segment, `**` crosses them, `?` is one character; a

@@ -370,6 +370,8 @@ add_library(flapi-lib STATIC
     src/config_loader.cpp
     src/dashboard_loader.cpp
     src/dashboard_executor.cpp
+    src/dashboard_view.cpp
+    src/dashboard_app_handler.cpp
     src/endpoint_repository.cpp
     src/config_manager.cpp
     src/config_service.cpp

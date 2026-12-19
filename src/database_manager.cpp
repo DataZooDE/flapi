@@ -330,6 +330,7 @@ void DatabaseManager::initializeDBManagerFromConfig(std::shared_ptr<ConfigManage
     }
     try {
         config_manager->planLoadedDashboards(/*collect_errors=*/false);
+        config_manager->validateDashboardAssets(*this);
     } catch (...) {
         shutdown();
         throw;
@@ -388,6 +389,7 @@ void DatabaseManager::initializeDBManagerFromHostDatabase(std::shared_ptr<Config
     }
     try {
         config_manager->planLoadedDashboards(/*collect_errors=*/false);
+        config_manager->validateDashboardAssets(*this);
     } catch (...) {
         shutdown();
         throw;

@@ -998,6 +998,11 @@ void MCPRouteHandlers::registerRoutes(flapi::FlapiApp& app, int port, bool servi
                         CROW_LOG_DEBUG << "Session ID extracted from request: " << session_id.value();
                         session_manager_->updateSessionActivity(session_id.value());
                     }
+                    if (mcp_request->method == "initialize" && session_id) {
+                        session_manager_->setSessionCapabilities(
+                            *session_id,
+                            MCPClientCapabilitiesDetector::detectFromInitialize(mcp_request->params));
+                    }
                 }
 
                 // Dispatch the request to appropriate handler (passing HTTP request for auth access)
@@ -1500,6 +1505,7 @@ MCPRequest MCPRouteHandlers::extractRequestFields(const crow::json::wvalue& json
                         mcp_req.meta_extensions.push_back(key);
                     }
                 }
+                mcp_req.meta_supports_mcp_app = MCPClientCapabilitiesDetector::hasMcpAppExtension(caps);
             }
         }
     }
@@ -1737,9 +1743,20 @@ void MCPRouteHandlers::discoverMCPEntitiesImpl(bool notify_changes) const {
             dash_tool["name"] = "dashboard_panel";
             dash_tool["description"] = buildDashboardToolDescription(*dashboards);
             dash_tool["inputSchema"] = buildDashboardPanelInputSchema();
-            std::string dash_tool_sig = dash_tool.dump();
+
+            crow::json::wvalue open_tool;
+            open_tool["name"] = "open_dashboard";
+            open_tool["description"] = buildOpenDashboardToolDescription(*dashboards);
+            open_tool["inputSchema"] = buildOpenDashboardInputSchema();
+
+            crow::json::wvalue set_view_tool;
+            set_view_tool["name"] = "set_dashboard_view";
+            set_view_tool["description"] = buildSetDashboardViewToolDescription(*dashboards);
+            set_view_tool["inputSchema"] = buildSetDashboardViewInputSchema();
+
+            std::string dash_sig_suffix;
             for (const auto& d : *dashboards) {
-                dash_tool_sig += "|" + d.id + "|" + std::to_string(std::hash<std::string>{}(d.script_sql));
+                dash_sig_suffix += "|" + d.id + "|" + std::to_string(std::hash<std::string>{}(d.script_sql));
                 crow::json::wvalue rdef;
                 rdef["name"] = d.id;
                 rdef["description"] = "Dashboard specification for " + d.id;
@@ -1750,8 +1767,12 @@ void MCPRouteHandlers::discoverMCPEntitiesImpl(bool notify_changes) const {
                     std::to_string(std::hash<std::string>{}(d.script_sql)));
                 resources.push_back(std::move(rdef));
             }
-            new_tool_sigs.push_back(std::move(dash_tool_sig));
+            new_tool_sigs.push_back(dash_tool.dump() + dash_sig_suffix);
             tools.push_back(std::move(dash_tool));
+            new_tool_sigs.push_back(open_tool.dump() + dash_sig_suffix);
+            tools.push_back(std::move(open_tool));
+            new_tool_sigs.push_back(set_view_tool.dump() + dash_sig_suffix);
+            tools.push_back(std::move(set_view_tool));
         }
 
         // Add the flapi_* config-service tools (independent of endpoints).
@@ -2314,6 +2335,9 @@ MCPResponse MCPRouteHandlers::handleServerDiscoverRequest(const MCPRequest& requ
         result["capabilities"]["completions"] = crow::json::wvalue::object();
         result["capabilities"]["extensions"][flapi::mcp::constants::EXTENSION_TASKS] =
             crow::json::wvalue::object();
+        if (config_manager_ && !config_manager_->liveDashboardsSnapshot()->empty()) {
+            result["capabilities"]["extensions"]["io.modelcontextprotocol/ui"] = crow::json::wvalue::object();
+        }
 
         std::string instructions = config_manager_->loadMCPInstructions();
         if (!instructions.empty()) {
@@ -2512,6 +2536,9 @@ MCPResponse MCPRouteHandlers::handleInitializeRequest(const MCPRequest& request,
         result["capabilities"]["prompts"] = crow::json::wvalue();
         result["capabilities"]["prompts"]["listChanged"] = true;
         result["capabilities"]["logging"] = crow::json::wvalue::object();  // NEW in 2025-11-25; must serialize as {} — null fails strict client schema validation (#100)
+        if (config_manager_ && !config_manager_->liveDashboardsSnapshot()->empty()) {
+            result["capabilities"]["extensions"]["io.modelcontextprotocol/ui"] = crow::json::wvalue::object();
+        }
         result["serverInfo"]["name"] = server_info_.name;
         result["serverInfo"]["version"] = server_info_.version;
 
@@ -2660,6 +2687,9 @@ MCPResponse MCPRouteHandlers::handleToolsCallRequest(const MCPRequest& request, 
             } else {
                 response.error = formatJsonRpcError(-32603, "Tool execution failed: Config tools not available");
             }
+        } else if ((tool_name == "open_dashboard" || tool_name == "set_dashboard_view") &&
+                   config_manager_ && !config_manager_->getDashboards()->empty()) {
+            handleDashboardViewTool(tool_name, arguments, request, http_req, response);
         } else if (tool_name == "dashboard_panel" && config_manager_ && db_manager_ &&
                    !config_manager_->getDashboards()->empty()) {
             if (auto* rc = RequestContextScope::current()) {
@@ -2679,6 +2709,22 @@ MCPResponse MCPRouteHandlers::handleToolsCallRequest(const MCPRequest& request, 
                 response.error = formatJsonRpcError(-32602, "Unknown dashboard '" + dash_id + "'");
                 response.http_status = 400;
                 return response;
+            }
+            if (auto denial = authorizeMCPEntity(
+                    http_req, dash->allowed_roles, "Dashboard '" + dash->id + "'")) {
+                response.error = formatJsonRpcError(-32000, "Permission denied: " + *denial);
+                response.http_status = 403;
+                response.www_authenticate = buildWwwAuthenticate(http_req, /*insufficient_scope=*/true);
+                return response;
+            }
+            if (args_r.has("view")) {
+                const auto vres = DashboardViewValidator::validateAndNormalize(
+                    *dash, &args_r["view"], /*require_view=*/false);
+                if (!vres.valid) {
+                    response.error = formatJsonRpcError(vres.error_code, vres.error_message);
+                    response.http_status = vres.http_status;
+                    return response;
+                }
             }
             std::vector<std::string> user_roles;
             if (auth_handler_) {
@@ -2967,6 +3013,19 @@ MCPResponse MCPRouteHandlers::handleResourcesListRequest(const MCPRequest& reque
 
     try {
         auto resource_definitions = getResourceDefinitionsFromConfig();
+        if (sessionSupportsMcpApp(request, http_req) && config_manager_) {
+            auto dashboards = config_manager_->liveDashboardsSnapshot();
+            if (dashboards) {
+                for (const auto& d : *dashboards) {
+                    crow::json::wvalue ui_def;
+                    ui_def["name"] = d.id + "-ui";
+                    ui_def["description"] = "Interactive MCP App UI for dashboard " + d.id;
+                    ui_def["mimeType"] = "text/html;profile=mcp-app";
+                    ui_def["uri"] = d.uiResourceUri();
+                    resource_definitions.push_back(std::move(ui_def));
+                }
+            }
+        }
         if (list_filter_) {
             // Before pagination: pages are cut from what this caller may see.
             const McpPrincipal principal = principalOf(http_req);
@@ -3077,6 +3136,7 @@ MCPResponse MCPRouteHandlers::handleResourcesReadRequest(const MCPRequest& reque
         CROW_LOG_DEBUG << "Resource read request: " << resource_uri;
 
         static constexpr const char kDashboardUriPrefix[] = "flapi://dashboards/";
+        static constexpr const char kDashboardUiUriPrefix[] = "ui://flapi/dashboards/";
         if (resource_uri.rfind(kDashboardUriPrefix, 0) == 0) {
             const std::string dash_id = resource_uri.substr(sizeof(kDashboardUriPrefix) - 1);
             const auto dash = config_manager_ ? config_manager_->getDashboardById(dash_id) : std::nullopt;
@@ -3097,6 +3157,37 @@ MCPResponse MCPRouteHandlers::handleResourcesReadRequest(const MCPRequest& reque
             content["uri"] = resource_uri;
             content["mimeType"] = "application/json";
             content["text"] = serializeDescribingResourceJson(*dash);
+            crow::json::wvalue contents = crow::json::wvalue::list();
+            contents[0] = std::move(content);
+            crow::json::wvalue result;
+            result["contents"] = std::move(contents);
+            response.result = result.dump();
+            return response;
+        }
+        if (resource_uri.rfind(kDashboardUiUriPrefix, 0) == 0) {
+            const std::string dash_id = resource_uri.substr(sizeof(kDashboardUiUriPrefix) - 1);
+            const auto dash = config_manager_ ? config_manager_->getDashboardById(dash_id) : std::nullopt;
+            if (!dash) {
+                response.error = formatJsonRpcError(-32602, "Resource not found: " + resource_uri);
+                return response;
+            }
+            if (auto denial = authorizeMCPEntity(
+                    http_req, dash->allowed_roles, "Dashboard '" + dash->id + "'")) {
+                CROW_LOG_WARNING << "MCP resources/read ui:// denied for dashboard '"
+                                 << dash->id << "': " << *denial;
+                response.error = formatJsonRpcError(-32000, "Permission denied: " + *denial);
+                response.http_status = 403;
+                response.www_authenticate = buildWwwAuthenticate(http_req, /*insufficient_scope=*/true);
+                return response;
+            }
+            const std::string self_origin = DashboardAppHandler::buildSelfOriginFromRequest(
+                http_req, config_manager_->getHttpPort(), config_manager_->getHttpsConfig().enabled);
+            const std::string assets_ver = config_manager_->getDashboardsGlobalConfig().ui_assets_version;
+            crow::json::wvalue content;
+            content["uri"] = resource_uri;
+            content["mimeType"] = "text/html;profile=mcp-app";
+            content["text"] = DashboardAppHandler::renderUiShellHtml(*dash, self_origin, assets_ver);
+            content["_meta"] = DashboardAppHandler::buildUiResourceMeta(self_origin);
             crow::json::wvalue contents = crow::json::wvalue::list();
             contents[0] = std::move(content);
             crow::json::wvalue result;
@@ -3777,6 +3868,110 @@ MCPResponse MCPRouteHandlers::handleCompletionCompleteRequest(const MCPRequest& 
     }
 
     return response;
+}
+
+bool MCPRouteHandlers::sessionSupportsMcpApp(const MCPRequest& request,
+                                             const crow::request& http_req) const {
+    if (request.modern_era) {
+        return request.meta_supports_mcp_app;
+    }
+    if (!session_manager_) {
+        return false;
+    }
+    const auto session_id = extractSessionIdFromRequest(http_req);
+    if (!session_id) {
+        return false;
+    }
+    return session_manager_->sessionSupportsMcpApp(*session_id);
+}
+
+void MCPRouteHandlers::handleDashboardViewTool(const std::string& tool_name,
+                                               const crow::json::wvalue& arguments,
+                                               const MCPRequest& request,
+                                               const crow::request& http_req,
+                                               MCPResponse& response) const {
+    if (auto* rc = RequestContextScope::current()) {
+        rc->mcp_tool = tool_name;
+    }
+    const std::string raw_args = arguments.dump();
+    auto args_r = crow::json::load(raw_args);
+    if (!args_r || args_r.t() != crow::json::type::Object || !args_r.has("dashboard") ||
+        args_r["dashboard"].t() != crow::json::type::String) {
+        response.error = formatJsonRpcError(-32602, "Missing or invalid 'dashboard' parameter");
+        response.http_status = 400;
+        return;
+    }
+    const std::string dash_id(args_r["dashboard"].s());
+    const auto dash = config_manager_->getDashboardById(dash_id);
+    if (!dash) {
+        response.error = formatJsonRpcError(-32602, "Unknown dashboard '" + dash_id + "'");
+        response.http_status = 400;
+        return;
+    }
+
+    if (auto denial = authorizeMCPEntity(
+            http_req, dash->allowed_roles, "Dashboard '" + dash->id + "'")) {
+        CROW_LOG_WARNING << "MCP " << tool_name << " denied for dashboard '"
+                         << dash->id << "': " << *denial;
+        response.error = formatJsonRpcError(-32000, "Permission denied: " + *denial);
+        response.http_status = 403;
+        response.www_authenticate = buildWwwAuthenticate(http_req, /*insufficient_scope=*/true);
+        return;
+    }
+
+    const bool require_view = (tool_name == "set_dashboard_view");
+    const crow::json::rvalue* maybe_view = args_r.has("view") ? &args_r["view"] : nullptr;
+    const auto vres = DashboardViewValidator::validateAndNormalize(*dash, maybe_view, require_view);
+    if (!vres.valid) {
+        response.error = formatJsonRpcError(vres.error_code, vres.error_message);
+        response.http_status = vres.http_status;
+        return;
+    }
+
+    crow::json::wvalue sc;
+    sc["dashboard"] = dash->id;
+    sc["view"] = vres.view.toJson();
+
+    if (tool_name == "open_dashboard") {
+        std::string title = dash->plan.title;
+        if (title.empty() && !dash->plan.tabs.empty()) {
+            title = dash->plan.tabs.front().title;
+        }
+        if (title.empty()) {
+            title = dash->id;
+        }
+        sc["title"] = title;
+
+        crow::json::wvalue tabs = crow::json::wvalue::list();
+        for (std::size_t ti = 0; ti < dash->plan.tabs.size(); ++ti) {
+            const auto& t = dash->plan.tabs[ti];
+            crow::json::wvalue tj;
+            tj["id"] = t.id;
+            tj["title"] = t.title;
+            crow::json::wvalue panels = crow::json::wvalue::list();
+            for (std::size_t pi = 0; pi < t.panels.size(); ++pi) {
+                const auto& p = t.panels[pi];
+                crow::json::wvalue pj;
+                pj["name"] = p.name;
+                pj["title"] = p.title;
+                pj["subtitle"] = p.subtitle;
+                panels[pi] = std::move(pj);
+            }
+            tj["panels"] = std::move(panels);
+            tabs[ti] = std::move(tj);
+        }
+        sc["tabs"] = std::move(tabs);
+    }
+
+    const std::string sc_dump = sc.dump();
+    mcp::ContentResponse cr;
+    cr.addText(sc_dump);
+    crow::json::wvalue out = cr.toJson();
+    out["structuredContent"] = std::move(sc);
+    if (sessionSupportsMcpApp(request, http_req)) {
+        out["_meta"]["ui"]["resourceUri"] = dash->uiResourceUri();
+    }
+    response.result = out.dump();
 }
 
 } // namespace flapi

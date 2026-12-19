@@ -19,6 +19,8 @@
 #include "config_manager.hpp"
 #include "dashboard_config.hpp"
 #include "dashboard_executor.hpp"
+#include "dashboard_view.hpp"
+#include "dashboard_app_handler.hpp"
 #include "cors_middleware.hpp"
 #include "flapi_app.hpp"
 #include "database_manager.hpp"
@@ -257,6 +259,13 @@ private:
         const crow::request& http_req,
         const std::optional<std::vector<std::string>>& allowed_roles,
         const std::string& entity_label) const;
+
+    bool sessionSupportsMcpApp(const MCPRequest& request, const crow::request& http_req) const;
+    void handleDashboardViewTool(const std::string& tool_name,
+                                 const crow::json::wvalue& arguments,
+                                 const MCPRequest& request,
+                                 const crow::request& http_req,
+                                 MCPResponse& response) const;
 
     // MCP 2026-07-28 mirrored-header validation (modern era only). Checks the
     // MCP-Protocol-Version / Mcp-Method / Mcp-Name headers against the request

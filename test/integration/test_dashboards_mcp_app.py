@@ -364,7 +364,7 @@ def test_mcp_app_and_assets_work_from_packed_binary_in_tmp() -> None:
             assert call.status_code == 200
             sc = call.json()["result"]["structuredContent"]
             assert sc["row_count"] == 2
-            assert sc["rows"][0][0] == "NordicAir"
+            assert sc["rows"][0]["carrier"] == "NordicAir"
         finally:
             _stop_server(proc)
 

@@ -645,6 +645,12 @@ struct HttpsConfig {
     std::string ssl_key_file;
 };
 
+struct DashboardsGlobalConfig {
+    std::string ui_assets_dir;
+    bool ui_assets_dir_explicit = false;
+    std::string ui_assets_version;
+};
+
 // W1.2: CORS allowlist configuration. Empty fields preserve the historic
 // wildcard behaviour so demo / init projects keep working in browsers.
 struct CorsConfig {
@@ -869,12 +875,14 @@ public:
     /// this: a write lands on the live table, so it must be judged against it.
     std::shared_ptr<const std::vector<EndpointConfig>> liveEndpointsSnapshot() const;
 
-    // Dashboards (#307/#308): copy-on-write snapshot mirroring endpoints.
+    // Dashboards (#307/#308/#309/#310): copy-on-write snapshot mirroring endpoints.
     std::shared_ptr<const std::vector<DashboardConfig>> getDashboards() const;
     std::shared_ptr<const std::vector<DashboardConfig>> liveDashboardsSnapshot() const;
     std::optional<DashboardConfig> getDashboardById(const std::string& id) const;
+    const DashboardsGlobalConfig& getDashboardsGlobalConfig() const { return dashboards_global_config; }
     void setDashboardPlanner(std::function<void(DashboardConfig&)> planner);
     std::vector<std::string> planLoadedDashboards(bool collect_errors = false);
+    void validateDashboardAssets(class DatabaseManager& db_manager);
     static const EndpointConfig* findEndpoint(const std::vector<EndpointConfig>& endpoints,
                                               const std::string& path);
     static const EndpointConfig* findEndpoint(const std::vector<EndpointConfig>& endpoints,
@@ -1261,6 +1269,7 @@ protected:
     // Throws when mcp.path or the /mcp/jsonrpc alias is a configured endpoint's url-path.
     void checkMcpPathAgainstEndpoints() const;
     HttpsConfig https_config;
+    DashboardsGlobalConfig dashboards_global_config;
     CorsConfig cors_config;
     GlobalHeartbeatConfig global_heartbeat_config;
     DuckLakeConfig ducklake_config;
@@ -1296,6 +1305,7 @@ protected:
     void parseCorsConfig();
     void parseHttpConfig();
     void parseTemplateConfig();
+    void parseDashboardsConfig();
     void parseDuckLakeConfig();
     void parseDuckDBHardeningConfig();
     void validateDuckDBHardeningPolicy() const;

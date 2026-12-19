@@ -39,6 +39,8 @@ public:
                              const std::optional<MCPSession::AuthContext>& auth_context = std::nullopt);
     std::optional<MCPSession> getSession(const std::string& session_id);
     void updateSessionActivity(const std::string& session_id);
+    void setSessionCapabilities(const std::string& session_id, const MCPClientCapabilities& caps);
+    bool sessionSupportsMcpApp(const std::string& session_id) const;
     void removeSession(const std::string& session_id);
     void cleanupExpiredSessions();
 

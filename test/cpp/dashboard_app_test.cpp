@@ -197,7 +197,7 @@ TEST_CASE("DashboardAppHandler enforces strict origin CSP, asset traversal prote
     }
     {
         std::ofstream f(assets_dir / "renderer.wasm", std::ios::binary);
-        f << "\x00\x61\x73\x6d\x01\x00\x00\x00";
+        f.write("\x00\x61\x73\x6d\x01\x00\x00\x00", 8);
     }
     {
         std::ofstream f(assets_dir / "theme.css");
@@ -233,7 +233,7 @@ TEST_CASE("DashboardAppHandler enforces strict origin CSP, asset traversal prote
         auto wrong_ver = DashboardAppHandler::resolveAsset(assets_dir.string(), "0.4.2", "9.9.9", "app.js", local_provider);
         REQUIRE_FALSE(wrong_ver.found);
 
-        for (const std::string& bad_path : {"../secret.txt", "chunks/../../secret.txt", "..\\secret.txt", "app.js%00"}) {
+        for (const char* bad_path : {"../secret.txt", "chunks/../../secret.txt", "..\\secret.txt", "app.js%00"}) {
             auto blocked = DashboardAppHandler::resolveAsset(
                 assets_dir.string(), "0.4.2", "0.4.2", bad_path, local_provider);
             REQUIRE_FALSE(blocked.found);

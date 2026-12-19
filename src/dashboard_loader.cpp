@@ -39,16 +39,20 @@ std::string resolveScriptPath(const std::string& source,
                               const std::filesystem::path& yaml_dir,
                               const std::filesystem::path& project_base_dir,
                               IFileProvider& file_provider) {
-    if (PathSchemeUtils::IsRemotePath(source) || source.rfind("embed://", 0) == 0) {
+    if (PathSchemeUtils::IsRemotePath(source)) {
         return source;
+    }
+    if (source.rfind("embed://", 0) == 0) {
+        return source.substr(std::string("embed://").size());
     }
     const std::filesystem::path src_path(source);
     if (src_path.is_absolute()) {
         return src_path.string();
     }
 
+    const bool bundled = FileProviderFactory::GetBundleContents() != nullptr;
     auto try_base = [&](const std::filesystem::path& base) -> std::optional<std::string> {
-        if (base.empty()) {
+        if (base.empty() && !bundled) {
             return std::nullopt;
         }
         const std::string base_str = base.string();
@@ -60,10 +64,15 @@ std::string resolveScriptPath(const std::string& source,
             combined += source;
             return combined;
         }
-        std::filesystem::path candidate = base / src_path;
-        std::error_code ec;
-        auto canonical_candidate = std::filesystem::weakly_canonical(candidate, ec);
-        const std::string candidate_str = ec ? candidate.string() : canonical_candidate.string();
+        std::filesystem::path candidate = base.empty() ? src_path : (base / src_path);
+        std::string candidate_str;
+        if (bundled) {
+            candidate_str = candidate.lexically_normal().generic_string();
+        } else {
+            std::error_code ec;
+            auto canonical_candidate = std::filesystem::weakly_canonical(candidate, ec);
+            candidate_str = ec ? candidate.string() : canonical_candidate.string();
+        }
         if (file_provider.FileExists(candidate_str)) {
             return candidate_str;
         }
@@ -77,9 +86,9 @@ std::string resolveScriptPath(const std::string& source,
         return *hit;
     }
     if (!yaml_dir.empty()) {
-        return (yaml_dir / src_path).string();
+        return (yaml_dir / src_path).lexically_normal().generic_string();
     }
-    return (project_base_dir / src_path).string();
+    return (project_base_dir / src_path).lexically_normal().generic_string();
 }
 
 std::string jsonScalarToString(const crow::json::rvalue& val) {
@@ -245,7 +254,56 @@ crow::json::wvalue buildDashboardViewSchema(const DashboardConfig& dashboard) {
 
     crow::json::wvalue sel_schema;
     sel_schema["type"] = "object";
+    sel_schema["additionalProperties"] = false;
+    crow::json::wvalue sel_props;
+    sel_props["panel"]["type"] = "string";
+    sel_props["column"]["type"] = "string";
+    sel_props["values"]["type"] = "array";
+    sel_props["range"]["type"] = "object";
+    sel_schema["properties"] = std::move(sel_props);
     props["selection"] = std::move(sel_schema);
+
+    schema["properties"] = std::move(props);
+    return schema;
+}
+
+crow::json::wvalue buildDashboardModelContextSchema(const DashboardConfig& dashboard) {
+    crow::json::wvalue schema;
+    schema["max_bytes"] = static_cast<std::int64_t>(kMaxModelContextBytes);
+    schema["type"] = "object";
+    schema["additionalProperties"] = false;
+
+    crow::json::wvalue req = crow::json::wvalue::list();
+    req[0] = "dashboard";
+    req[1] = "view";
+    req[2] = "visible_panels";
+    schema["required"] = std::move(req);
+
+    crow::json::wvalue props;
+    props["dashboard"]["type"] = "string";
+    props["dashboard"]["const"] = dashboard.id;
+    props["view"] = buildDashboardViewSchema(dashboard);
+
+    crow::json::wvalue vp_item_props;
+    vp_item_props["name"]["type"] = "string";
+    vp_item_props["title"]["type"] = "string";
+    vp_item_props["headline"]["type"] = "string";
+    vp_item_props["headline"]["maxLength"] = 240;
+
+    crow::json::wvalue vp_item_req = crow::json::wvalue::list();
+    vp_item_req[0] = "name";
+    vp_item_req[1] = "title";
+
+    crow::json::wvalue vp_items;
+    vp_items["type"] = "object";
+    vp_items["additionalProperties"] = false;
+    vp_items["required"] = std::move(vp_item_req);
+    vp_items["properties"] = std::move(vp_item_props);
+
+    crow::json::wvalue vp;
+    vp["type"] = "array";
+    vp["items"] = std::move(vp_items);
+    props["visible_panels"] = std::move(vp);
 
     schema["properties"] = std::move(props);
     return schema;
@@ -298,19 +356,31 @@ std::string serializeDescribingResourceJson(const DashboardConfig& dashboard) {
     }
     doc["vars"] = std::move(vars_json);
     doc["view_schema"] = buildDashboardViewSchema(dashboard);
+    doc["model_context_schema"] = buildDashboardModelContextSchema(dashboard);
     return doc.dump();
 }
 
-std::string buildDashboardToolDescription(const std::vector<DashboardConfig>& dashboards) {
+namespace {
+
+std::string buildDashboardListSuffix(const std::vector<DashboardConfig>& dashboards) {
     std::ostringstream oss;
-    oss << "Read data rows and column role metadata from a configured dashboard panel. "
-        << "Available dashboards: ";
+    oss << "Available dashboards: ";
     for (std::size_t i = 0; i < dashboards.size(); ++i) {
         if (i > 0) {
             oss << "; ";
         }
         const auto& d = dashboards[i];
-        oss << d.id << " (panels: ";
+        oss << d.id << " (tabs: ";
+        for (std::size_t ti = 0; ti < d.plan.tabs.size(); ++ti) {
+            if (ti > 0) {
+                oss << ", ";
+            }
+            oss << d.plan.tabs[ti].id;
+        }
+        if (d.plan.tabs.empty()) {
+            oss << "none";
+        }
+        oss << "; panels: ";
         bool first_panel = true;
         for (const auto& tab : d.plan.tabs) {
             for (const auto& p : tab.panels) {
@@ -339,8 +409,38 @@ std::string buildDashboardToolDescription(const std::vector<DashboardConfig>& da
         }
         oss << ")";
     }
-    oss << ". Read flapi://dashboards/<id> for full tab/panel/variable schemas.";
+    oss << ". Read flapi://dashboards/<id> for full tab/panel/variable/model-context schemas.";
     return oss.str();
+}
+
+crow::json::wvalue buildSharedViewPropSchema() {
+    crow::json::wvalue view_prop;
+    view_prop["type"] = "object";
+    view_prop["additionalProperties"] = false;
+    view_prop["description"] = "Shared dashboard view state (tab, vars, selection)";
+    crow::json::wvalue view_props;
+    view_props["tab"]["type"] = "string";
+    view_props["vars"]["type"] = "object";
+    view_props["selection"]["type"] = "object";
+    view_prop["properties"] = std::move(view_props);
+    return view_prop;
+}
+
+}  // namespace
+
+std::string buildDashboardToolDescription(const std::vector<DashboardConfig>& dashboards) {
+    return "Read data rows and column role metadata from a configured dashboard panel. " +
+           buildDashboardListSuffix(dashboards);
+}
+
+std::string buildOpenDashboardToolDescription(const std::vector<DashboardConfig>& dashboards) {
+    return "Open an interactive dashboard with normalized view state (attached ui:// resource when supported). " +
+           buildDashboardListSuffix(dashboards);
+}
+
+std::string buildSetDashboardViewToolDescription(const std::vector<DashboardConfig>& dashboards) {
+    return "Validate and apply a stateless dashboard view update (tab, vars, selection). " +
+           buildDashboardListSuffix(dashboards);
 }
 
 crow::json::wvalue buildDashboardPanelInputSchema() {
@@ -358,15 +458,7 @@ crow::json::wvalue buildDashboardPanelInputSchema() {
     panel_prop["description"] = "Panel name within the dashboard";
     props["panel"] = std::move(panel_prop);
 
-    crow::json::wvalue view_prop;
-    view_prop["type"] = "object";
-    view_prop["description"] = "Optional view state (tab, vars, selection)";
-    crow::json::wvalue view_props;
-    view_props["tab"]["type"] = "string";
-    view_props["vars"]["type"] = "object";
-    view_props["selection"]["type"] = "object";
-    view_prop["properties"] = std::move(view_props);
-    props["view"] = std::move(view_prop);
+    props["view"] = buildSharedViewPropSchema();
 
     crow::json::wvalue page_prop;
     page_prop["type"] = "object";
@@ -383,6 +475,35 @@ crow::json::wvalue buildDashboardPanelInputSchema() {
     crow::json::wvalue req = crow::json::wvalue::list();
     req[0] = "dashboard";
     req[1] = "panel";
+    schema["required"] = std::move(req);
+    return schema;
+}
+
+crow::json::wvalue buildOpenDashboardInputSchema() {
+    crow::json::wvalue schema;
+    schema["type"] = "object";
+    crow::json::wvalue props;
+    props["dashboard"]["type"] = "string";
+    props["dashboard"]["description"] = "Configured dashboard id";
+    props["view"] = buildSharedViewPropSchema();
+    schema["properties"] = std::move(props);
+    crow::json::wvalue req = crow::json::wvalue::list();
+    req[0] = "dashboard";
+    schema["required"] = std::move(req);
+    return schema;
+}
+
+crow::json::wvalue buildSetDashboardViewInputSchema() {
+    crow::json::wvalue schema;
+    schema["type"] = "object";
+    crow::json::wvalue props;
+    props["dashboard"]["type"] = "string";
+    props["dashboard"]["description"] = "Configured dashboard id";
+    props["view"] = buildSharedViewPropSchema();
+    schema["properties"] = std::move(props);
+    crow::json::wvalue req = crow::json::wvalue::list();
+    req[0] = "dashboard";
+    req[1] = "view";
     schema["required"] = std::move(req);
     return schema;
 }
@@ -608,6 +729,10 @@ void DashboardLoader::planAndLint(DashboardConfig& dashboard, const SqlScalarQue
     if (!isSupportedContractVersion(plan.version)) {
         throw std::runtime_error("Dashboard '" + dashboard.id +
                                  "' returned unsupported plan contract version '" + plan.version + "'");
+    }
+
+    if (plan_json.has("title") && plan_json["title"].t() == crow::json::type::String) {
+        plan.title = std::string(plan_json["title"].s());
     }
 
     if (plan_json.has("setup_sql") && plan_json["setup_sql"].t() == crow::json::type::String) {
