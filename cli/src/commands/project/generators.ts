@@ -57,13 +57,19 @@ export class ProjectGenerator {
       }
 
       // Create files from templates
-      const filesToCreate = options.noExamples
+      const skipExamples = options.examples === false || options.noExamples === true;
+      const filesToCreate = skipExamples
         ? ['flapi.yaml', '.gitignore']
         : Object.keys(PROJECT_TEMPLATES);
 
+      const defaultProjectName = path.basename(path.resolve(projectDir)) || 'my-flapi-project';
+
       for (const filePath of filesToCreate) {
         const fullPath = path.join(projectDir, filePath);
-        const content = PROJECT_TEMPLATES[filePath as keyof typeof PROJECT_TEMPLATES];
+        let content = PROJECT_TEMPLATES[filePath as keyof typeof PROJECT_TEMPLATES];
+        if (content && filePath === 'flapi.yaml') {
+          content = content.replace(/^project-name:\s*my-flapi-project$/m, `project-name: ${defaultProjectName}`);
+        }
 
         if (!content) {
           result.warnings.push(`Unknown template: ${filePath}`);

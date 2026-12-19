@@ -84,12 +84,14 @@ export function handleError(
 
   if (isAxiosError(error)) {
     const status = error.response?.status;
-    const statusText = error.response?.statusText ?? 'HTTP Error';
-    const detail = extractMessage(error);
-
-    const prefix = status ? `[${status}] ${statusText}` : statusText;
-    Console.error(`${prefix}: ${detail}`);
-    printBodyIfMoreThan(error.response?.data, detail);
+    if (status) {
+      const statusText = error.response?.statusText ?? 'HTTP Error';
+      const detail = extractMessage(error);
+      Console.error(`[${status}] ${statusText}: ${detail}`);
+      printBodyIfMoreThan(error.response?.data, detail);
+    } else {
+      Console.error(`Network Error: ${extractNetworkMessage(error)}`);
+    }
     return;
   }
 
@@ -147,8 +149,11 @@ export function oneLineError(error: unknown): string {
   }
   if (isAxiosError(error)) {
     const status = error.response?.status;
-    const detail = extractMessage(error);
-    return status ? `[${status}] ${error.response?.statusText ?? 'HTTP Error'}: ${detail}` : detail;
+    if (status) {
+      const detail = extractMessage(error);
+      return `[${status}] ${error.response?.statusText ?? 'HTTP Error'}: ${detail}`;
+    }
+    return `Network Error: ${extractNetworkMessage(error)}`;
   }
   if (error instanceof Error) {
     return error.message;
@@ -187,6 +192,33 @@ export function messageFromBody(data: unknown): string | undefined {
     }
   }
   return undefined;
+}
+
+function extractNetworkMessage(error: AxiosError): string {
+  const errWithCause = error as AxiosError & { cause?: unknown; errors?: unknown[] };
+  const nested: unknown[] = [];
+  if (Array.isArray(errWithCause.errors)) {
+    nested.push(...errWithCause.errors);
+  }
+  const cause = errWithCause.cause as { errors?: unknown[]; message?: string; code?: string } | undefined;
+  if (cause && Array.isArray(cause.errors)) {
+    nested.push(...cause.errors);
+  }
+  for (const item of nested) {
+    if (item instanceof Error && item.message && item.message !== 'Error') {
+      return item.message;
+    }
+  }
+  if (error.message && error.message !== 'Error') {
+    return error.message;
+  }
+  if (cause?.message && cause.message !== 'Error') {
+    return cause.message;
+  }
+  if (error.code) {
+    return `${error.code}${error.config?.baseURL ? ` (${error.config.baseURL})` : ''}`;
+  }
+  return 'Request failed before receiving an HTTP response';
 }
 
 function extractMessage(error: AxiosError): string {

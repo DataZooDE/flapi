@@ -110,7 +110,6 @@ flapii project init my-api --no-examples --skip-validation
 The command creates `flapi.yaml`, `sqls/sample.yaml`, `sqls/sample.sql`, `data/sample.csv`,
 `common/auth.yaml`, `common/rate-limit.yaml` and `.gitignore`. The sample endpoint
 `GET /sample` reads `./data/sample.csv`, which init also writes, so it answers 200 at once.
-`--advanced` and `--ai` (needs a Gemini key) are also available.
 
 ## Minimal complete project
 

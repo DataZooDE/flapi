@@ -1,6 +1,6 @@
 {
   "name": "flapii",
-  "version": "26.6.13",
+  "version": "26.11.26",
   "description": "CLI client for flapi ConfigService",
   "license": "MIT",
   "type": "module",

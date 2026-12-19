@@ -14,8 +14,6 @@ export async function registerInitCommand(program: Command, ctx: CliContext) {
     .option('-f, --force', 'Overwrite existing files without prompting')
     .option('--skip-validation', 'Skip configuration validation after setup')
     .option('--no-examples', 'Only create directories and flapi.yaml')
-    .option('--advanced', 'Include additional template files (advanced users)')
-    .option('--ai', 'Use AI assistance to configure the project (requires Gemini API key)')
     .action(async (projectName: string | undefined, options: ProjectInitOptions) => {
       try {
         // Resolve project directory
@@ -26,7 +24,7 @@ export async function registerInitCommand(program: Command, ctx: CliContext) {
           const validation = validateProjectName(projectDir);
           if (!validation.valid) {
             Console.error(validation.error || 'Invalid project name');
-            process.exitCode = 1;
+            process.exitCode = 3;
             return;
           }
         }
@@ -36,13 +34,6 @@ export async function registerInitCommand(program: Command, ctx: CliContext) {
           console.log(chalk.cyan('Setting up flapi project in current directory...'));
         } else {
           console.log(chalk.cyan(`Setting up flapi project: ${projectDir}`));
-        }
-
-        // Check if AI mode is requested
-        if (options.ai) {
-          // AI mode would be implemented in phase 3
-          Console.warn('AI-assisted project initialization coming soon!');
-          Console.info('Using standard project template instead');
         }
 
         // Generate standard project structure

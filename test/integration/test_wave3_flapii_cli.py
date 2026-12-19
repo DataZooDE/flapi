@@ -212,7 +212,7 @@ def test_endpoints_create_validate_update_and_delete_roundtrip(cli_server):
         input_text=json.dumps({"url-path": "/json-ep", "method": "GET", "template-source": "json_ep.sql", "connection": ["items_conn"]}),
     )
     assert json_res.returncode == 0, json_res.stdout + json_res.stderr
-    json_ep_text = (sqls / "json_ep.yaml").read_text()
+    json_ep_text = (sqls / "json-ep.yaml").read_text()
     assert "{" not in json_ep_text, json_ep_text
 
     # 4. endpoints validate without --file on a real TTY does not hang
@@ -249,7 +249,7 @@ def test_endpoints_create_validate_update_and_delete_roundtrip(cli_server):
 
     d2 = _run_cli([*base_args, "endpoints", "delete", "/json-ep", "--force"])
     assert d2.returncode == 0, d2.stdout + d2.stderr
-    assert not (sqls / "json_ep.yaml").exists()
+    assert not (sqls / "json-ep.yaml").exists()
     assert not (sqls / "json_ep.sql").exists()
 
 
