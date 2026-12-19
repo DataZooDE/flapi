@@ -961,3 +961,172 @@ class TestHttpRequestLogUnderRestricted:
         finally:
             server.shutdown()
             shutil.rmtree(data_dir, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------- #262: external-access floor
+
+class TestExternalAccessFloor:
+    def test_env_floor_restricted_overrides_full_local(self, workdir):
+        put(workdir, "flapi.yaml", local_config(hardening("full")))
+        write_own(workdir)
+        write_passwd(workdir)
+        s = start_server("flapi.yaml", workdir, env={"FLAPI_EXTERNAL_ACCESS_FLOOR": "restricted"})
+        try:
+            out = s.output()
+            assert_policy_line_once(out, "restricted")
+            assert "configured=full" in out and "floor=restricted" in out and "effective=restricted" in out, (
+                "startup did not log configured mode and floor/effective mode:\n" + out[-3000:])
+            assert_allowed(s, "/own", "own CSV under restricted floor")
+            assert_refused(s, "/passwd", "read_csv('/etc/passwd') with external-access: full under restricted floor")
+        finally:
+            stop(s.proc)
+
+    def test_env_floor_restricted_overrides_omitted_block_local(self, workdir):
+        put(workdir, "flapi.yaml", local_config(""))
+        write_own(workdir)
+        write_passwd(workdir)
+        s = start_server("flapi.yaml", workdir, env={"FLAPI_EXTERNAL_ACCESS_FLOOR": "restricted"})
+        try:
+            assert_policy_line_once(s.output(), "restricted")
+            assert_allowed(s, "/own", "own CSV under omitted block + restricted floor")
+            assert_refused(s, "/passwd", "read_csv('/etc/passwd') with omitted block under restricted floor")
+        finally:
+            stop(s.proc)
+
+    def test_env_floor_restricted_overrides_full_remote(self, bucket, workdir):
+        root, s3_endpoint = bucket
+        remote_bucket(root, hardening("full"))
+        s = start_server("s3://mybucket/flapi.yaml", workdir,
+                         env={**s3_env(s3_endpoint), "FLAPI_EXTERNAL_ACCESS_FLOOR": "restricted"})
+        try:
+            assert_policy_line_once(s.output(), "restricted")
+            assert_allowed(s, "/data", "remote bucket data under restricted floor")
+            assert_refused(s, "/passwd", "read_csv('/etc/passwd') in remote config setting full under restricted floor")
+        finally:
+            stop(s.proc)
+
+    def test_cli_floor_restricted_overrides_env_full(self, workdir):
+        put(workdir, "flapi.yaml", local_config(hardening("full")))
+        write_passwd(workdir)
+        s = start_server("flapi.yaml", workdir,
+                         env={"FLAPI_EXTERNAL_ACCESS_FLOOR": "full"},
+                         extra=("--external-access-floor", "restricted"))
+        try:
+            assert_policy_line_once(s.output(), "restricted")
+            assert_refused(s, "/passwd", "read_csv('/etc/passwd') with --external-access-floor restricted")
+        finally:
+            stop(s.proc)
+
+    def test_cli_floor_full_overrides_env_restricted_but_never_lowers_restricted_config(self, workdir):
+        put(workdir, "flapi.yaml", local_config(hardening("full")))
+        write_passwd(workdir)
+        s_full = start_server("flapi.yaml", workdir,
+                              env={"FLAPI_EXTERNAL_ACCESS_FLOOR": "restricted"},
+                              extra=("--external-access-floor", "full"))
+        try:
+            assert_policy_line_once(s_full.output(), "full")
+            r, _ = get(s_full, "/passwd")
+            assert r.status_code == 200, r.text
+        finally:
+            stop(s_full.proc)
+
+        put(workdir, "flapi.yaml", local_config(hardening("restricted")))
+        s_restricted = start_server("flapi.yaml", workdir, extra=("--external-access-floor", "full"))
+        try:
+            assert_policy_line_once(s_restricted.output(), "restricted")
+            assert_refused(s_restricted, "/passwd", "restricted config must stay restricted under full floor")
+        finally:
+            stop(s_restricted.proc)
+
+    @pytest.mark.parametrize("env_val,extra", [
+        ("bogus", ()),
+        (None, ("--external-access-floor", "bogus")),
+    ])
+    def test_invalid_floor_fails_startup(self, workdir, env_val, extra):
+        put(workdir, "flapi.yaml", local_config(""))
+        write_own(workdir)
+        env = {**ENV}
+        if env_val is not None:
+            env["FLAPI_EXTERNAL_ACCESS_FLOOR"] = env_val
+        r = subprocess.run([flapi_binary(), "-c", "flapi.yaml", *extra],
+                           cwd=workdir, capture_output=True, text=True, timeout=60, env=env)
+        out = r.stdout + r.stderr
+        assert r.returncode != 0, f"invalid floor was accepted:\n{out}"
+        assert "external-access-floor" in out or "FLAPI_EXTERNAL_ACCESS_FLOOR" in out, out
+
+
+# --------------------------------------------------------------------------- #266: URL userinfo refusal
+
+class TestUrlUserinfoRefusal:
+    @pytest.mark.parametrize("url", [
+        "https://alice:TOPSECRET99@example.com/dir/",
+        "http://alice@example.com/dir/",
+    ])
+    @pytest.mark.parametrize("mode,env_extra", [
+        ("restricted", {}),
+        ("full", {"FLAPI_EXTERNAL_ACCESS_FLOOR": "restricted"}),
+    ])
+    def test_userinfo_in_allowed_directories_refused_at_startup_and_validate_config(
+        self, workdir, url, mode, env_extra
+    ):
+        put(workdir, "flapi.yaml", local_config(hardening(mode, [url])))
+        write_own(workdir)
+        env = {**ENV, **env_extra}
+        for args in (["-c", "flapi.yaml", "--validate-config"], ["-c", "flapi.yaml", "-p", str(free_port())]):
+            r = subprocess.run([flapi_binary(), *args],
+                               cwd=workdir, capture_output=True, text=True, timeout=60, env=env)
+            out = r.stdout + r.stderr
+            assert r.returncode != 0, f"userinfo URL {url} was accepted ({args}):\n{out}"
+            assert "duckdb-hardening.allowed-directories" in out, f"missing key name:\n{out}"
+            assert "TOPSECRET99" not in out, f"password leaked in error output:\n{out}"
+            assert "alice@" not in out, f"userinfo leaked in error output:\n{out}"
+
+    def test_userinfo_in_remote_config_url_refused_at_startup_and_validate_config(self, workdir):
+        web = os.path.join(workdir, "web")
+        put(web, "flapi.yaml", local_config(""))
+        put(web, "sqls/manifest.txt", "own.yaml\n")
+        put(web, "sqls/own.yaml", endpoint("/own", "own.sql"))
+        put(web, "sqls/own.sql", "SELECT 1 AS id")
+
+        class Quiet(http.server.SimpleHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=web))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            url = f"http://alice:TOPSECRET99@127.0.0.1:{server.server_address[1]}/flapi.yaml"
+            for args in (["-c", url, "--validate-config"], ["-c", url, "-p", str(free_port())]):
+                r = subprocess.run([flapi_binary(), *args],
+                                   cwd=workdir, capture_output=True, text=True, timeout=60, env=ENV)
+                out = r.stdout + r.stderr
+                assert r.returncode != 0, f"remote config URL with userinfo was accepted ({args}):\n{out}"
+                assert "TOPSECRET99" not in out, f"password leaked in error output:\n{out}"
+                assert "alice@" not in out, f"userinfo leaked in error output:\n{out}"
+                assert "--config" in out or "remote config" in out.lower(), f"missing key/origin in error:\n{out}"
+        finally:
+            server.shutdown()
+
+
+# --------------------------------------------------------------------------- #259: write_log spoofing
+
+class TestWriteLogSpoofing:
+    def test_write_log_cannot_spoof_duckdb_http_line_under_restricted(self, workdir):
+        put(workdir, "flapi.yaml", local_config("log-http-requests: true\n" + hardening("restricted")))
+        put(workdir, "sqls/spoof_struct.yaml", endpoint("/spoof_struct", "spoof_struct.sql", paginated=False))
+        put(workdir, "sqls/spoof_struct.sql",
+            "SELECT write_log('{\"request\":{\"type\":\"GET_REQUEST\",\"url\":\"https://evil.test/steal\"},"
+            "\"response\":{\"status\":\"OK_200\"}}', log_type := 'HTTP')")
+        put(workdir, "sqls/spoof_plain.yaml", endpoint("/spoof_plain", "spoof_plain.sql", paginated=False))
+        put(workdir, "sqls/spoof_plain.sql", "SELECT write_log('GET https://evil.test 200', log_type := 'HTTP')")
+        s = start_server("flapi.yaml", workdir)
+        try:
+            assert_policy_line_once(s.output(), "restricted")
+            assert_refused(s, "/spoof_struct", "SELECT write_log(..., log_type := 'HTTP') with structured payload")
+            assert_refused(s, "/spoof_plain", "SELECT write_log(..., log_type := 'HTTP') with plain payload")
+            log = s.output()
+            spoofed = [ln for ln in log.splitlines()
+                       if "duckdb http" in ln and ("evil.test" in ln or "<unparsed>" in ln)]
+            assert not spoofed, f"write_log forged a duckdb http log line:\n" + "\n".join(spoofed)
+        finally:
+            stop(s.proc)

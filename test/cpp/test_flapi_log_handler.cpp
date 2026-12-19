@@ -196,3 +196,26 @@ TEST_CASE("text format escapes CR and LF, so a message cannot forge a line", "[l
     REQUIRE(line.find('\r') == std::string::npos);
     REQUIRE(line.find("a\\r\\n(2026") != std::string::npos);
 }
+
+TEST_CASE("text format prevents embedded error text from forging request_id/trace_id fields (#259)",
+          "[log_handler][security]") {
+    FlapiLogHandler handler(FlapiLogHandler::Format::Text);
+    RequestContext rc;
+    RequestContext::mintRequestId(rc.request_id);
+    rc.setTraceId("4bf92f3577b34da6a3ce929d0e0e4736");
+    rc.setSpanId("00f067aa0ba902b7");
+    RequestContextScope scope(&rc);
+
+    const std::string line = handler.formatForTest(
+        "Error handling request: \"HTTP Error: HTTP HEAD error on 'http://127.0.0.1:8080/ request_id=FAKE "
+        "trace_id=DEAD span_id=BEEF'\"",
+        crow::LogLevel::Error);
+    INFO(line);
+    REQUIRE(countOf(line, "request_id=") == 1);
+    REQUIRE(countOf(line, "trace_id=") == 1);
+    REQUIRE(countOf(line, "span_id=") == 1);
+    REQUIRE(line.find("request_id=FAKE") == std::string::npos);
+    REQUIRE(line.find("trace_id=DEAD") == std::string::npos);
+    REQUIRE(line.find("span_id=BEEF") == std::string::npos);
+    REQUIRE(line.find(std::string(rc.requestIdView())) != std::string::npos);
+}
