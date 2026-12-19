@@ -507,3 +507,32 @@ TEST_CASE("EscapeSqlLiteral doubles single quotes", "[sql_utils][quoting]") {
     REQUIRE(flapi::sql::EscapeSqlLiteral("plain") == "plain");
     REQUIRE(flapi::sql::EscapeSqlLiteral("'") == "''");
 }
+
+TEST_CASE("splitSqlStatements and countSqlPlaceholders ignore SQL comments (CC-02)",
+          "[sql_utils][comments][cc02]") {
+    SECTION("line comments with semicolons do not split") {
+        auto result = splitSqlStatements("-- comment; with semicolon\nSELECT 1; -- trailing; comment");
+        REQUIRE(result.size() == 1);
+        REQUIRE(result[0] == "-- comment; with semicolon\nSELECT 1");
+    }
+
+    SECTION("block comments and nested block comments with semicolons do not split") {
+        auto result = splitSqlStatements(
+            "/* block; comment */ SELECT 1; /* outer /* inner; */ still; comment */ SELECT 2");
+        REQUIRE(result.size() == 2);
+        REQUIRE(result[0] == "/* block; comment */ SELECT 1");
+        REQUIRE(result[1] == "/* outer /* inner; */ still; comment */ SELECT 2");
+    }
+
+    SECTION("comment markers inside literals are not comments") {
+        auto result = splitSqlStatements("SELECT '/* not comment; */'; SELECT '-- not comment;'");
+        REQUIRE(result.size() == 2);
+    }
+
+    SECTION("countSqlPlaceholders skips ? inside -- and /* */ comments") {
+        REQUIRE(countSqlPlaceholders("INSERT INTO t VALUES (?) -- why?") == 1);
+        REQUIRE(countSqlPlaceholders("INSERT INTO t /* ? */ VALUES (?) /* a /* ? */ b */") == 1);
+        REQUIRE(countSqlPlaceholders("SELECT ? WHERE x = '-- ?' AND y = '/* ? */'") == 1);
+        REQUIRE(countSqlPlaceholders("-- ?\n/* ? */\nSELECT 1") == 0);
+    }
+}

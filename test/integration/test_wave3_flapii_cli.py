@@ -259,3 +259,54 @@ def test_unreachable_localhost_does_not_print_http_error_error():
     combined = res.stdout + "\n" + res.stderr
     assert res.returncode != 0
     assert "HTTP Error: Error" not in combined, combined
+
+
+def test_endpoints_validate_json_stdout_pure_and_update_from_yaml_keeps_comments(cli_server):
+    """CC-U3, CC-U4, CC-21: validate -o json emits pure JSON; update -f x.yaml keeps comments; non-TTY validate fetches live."""
+    root = cli_server["root"]
+    sqls = cli_server["sqls"]
+    base_args = ["-c", str(cli_server["cfg"]), "-t", TOKEN]
+
+    (sqls / "c_ep.sql").write_text("SELECT '{{ params.q }}' AS q\n")
+    ep_yaml = (
+        "# top comment preserved\n"
+        "url-path: /commented\n"
+        "method: GET\n"
+        "template-source: c_ep.sql\n"
+        "connection:\n"
+        "  - items_conn\n"
+        "request:\n"
+        "  - field-name: q\n"
+        "    field-in: query\n"
+        "    required: false\n"
+        "    validators:\n"
+        "      - type: string\n"
+    )
+    src_yaml = root / "commented.yaml"
+    src_yaml.write_text(ep_yaml)
+    assert _run_cli([*base_args, "endpoints", "create", "-f", str(src_yaml)]).returncode == 0
+
+    # CC-U3: endpoints validate -o json with warnings (missing template) must emit pure JSON on stdout
+    warn_yaml = root / "warn_ep.yaml"
+    warn_yaml.write_text("url-path: /warn\nmethod: GET\ntemplate-source: nope_missing.sql\nconnection: [items_conn]\n")
+    v_res = _run_cli([*base_args, "endpoints", "validate", "/commented", "-f", str(warn_yaml), "-o", "json"])
+    assert v_res.returncode == 0, v_res.stderr + v_res.stdout
+    parsed = json.loads(v_res.stdout)
+    assert parsed["valid"] is True and parsed.get("warnings"), parsed
+
+    # CC-21: non-TTY endpoints validate without --file (empty stdin) fetches live config
+    v_live = _run_cli([*base_args, "endpoints", "validate", "/commented", "-o", "json"], input_text="")
+    assert v_live.returncode == 0, v_live.stderr + v_live.stdout
+    assert json.loads(v_live.stdout)["valid"] is True
+
+    # CC-U4 / CC-15: endpoints update -f x.yaml preserves comments
+    upd_yaml = root / "commented_upd.yaml"
+    upd_yaml.write_text(ep_yaml + "with-pagination: false\n")
+    u_res = _run_cli([*base_args, "endpoints", "update", "/commented", "-f", str(upd_yaml)])
+    assert u_res.returncode == 0, u_res.stderr + u_res.stdout
+    on_disk = (sqls / "c_ep.yaml")
+    # File name stem for /commented is commented.yaml
+    disk_file = sqls / "commented.yaml"
+    assert "# top comment preserved" in disk_file.read_text()
+
+    _run_cli([*base_args, "endpoints", "delete", "/commented", "--force"])

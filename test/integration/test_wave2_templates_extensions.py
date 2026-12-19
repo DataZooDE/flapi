@@ -352,3 +352,78 @@ def test_init_error_preserves_driver_filename_while_redacting_secret(tmp_path):
     assert "libadbc_driver_snowflake.so" in out, out
     assert "libadbc_driver_<redacted>.so" not in out, out
     assert "TopSecretPass99" not in out, out
+
+
+def test_sql_comments_with_question_mark_in_writes_and_get_param_1_e2e(tmp_path):
+    """CC-02: SQL comments with '?'/';' don't break prepared writes and GET ?1=x doesn't 500."""
+    sqls = tmp_path / "sqls"
+    sqls.mkdir()
+    (sqls / "read_comment.yaml").write_text(
+        "url-path: /read-comment\nmethod: GET\ntemplate-source: read_comment.sql\n"
+        "connection: [mem]\nwith-pagination: false\n"
+    )
+    (sqls / "read_comment.sql").write_text(
+        "-- why does this need a comment? ; with semicolon\n"
+        "/* block ? comment; */\n"
+        "SELECT 7 AS val\n"
+    )
+    (sqls / "write_comment.yaml").write_text(
+        "url-path: /write-comment\nmethod: POST\ntemplate-source: write_comment.sql\n"
+        "connection: [mem]\noperation:\n  type: write\n  returns-data: true\n  transaction: false\n"
+        "request:\n"
+        "  - field-name: name\n    field-in: body\n    required: true\n    validators: [{type: string}]\n"
+    )
+    (sqls / "write_comment.sql").write_text(
+        "CREATE TEMP TABLE IF NOT EXISTS _w_cc02 (name VARCHAR);\n"
+        "-- insert comment with ? and ; inside\n"
+        "/* another ? ; block comment */\n"
+        "INSERT INTO _w_cc02 VALUES ('{{{ params.name }}}') RETURNING name;\n"
+    )
+    cfg = tmp_path / "flapi.yaml"
+    cfg.write_text(
+        "project-name: w2-cc02\nproject-description: t\ntemplate:\n  path: ./sqls\n"
+        "connections:\n  mem:\n    properties:\n      database: ':memory:'\n"
+    )
+    port = free_port()
+    proc, base, _ = _start_server(str(cfg), str(tmp_path), port)
+    try:
+        r_get = requests.get(f"{base}/read-comment?1=x", timeout=10)
+        assert r_get.status_code == 200, r_get.text
+        assert r_get.json() == [{"val": 7}], r_get.json()
+
+        r_post = requests.post(f"{base}/write-comment", json={"name": "alice"}, timeout=10)
+        assert r_post.status_code in (200, 201), r_post.text
+        assert r_post.json()["rows_affected"] == 1, r_post.json()
+    finally:
+        _stop_server(proc)
+
+
+def test_sqlite_attachment_validation_bypasses_fail_fast(tmp_path):
+    """CC-11: CREATE TABLE in another DB and sqlite: prefix without TYPE sqlite still fail fast."""
+    sqls = tmp_path / "sqls"
+    sqls.mkdir()
+    (sqls / "q.yaml").write_text("url-path: /q\nmethod: GET\ntemplate-source: q.sql\nconnection: [shop]\n")
+    (sqls / "q.sql").write_text("SELECT 1\n")
+    missing_a = tmp_path / "missing_a.sqlite"
+    missing_b = tmp_path / "missing_b.sqlite"
+
+    for idx, init_sql in enumerate([
+        f"CREATE TABLE local_tbl (id INT);\nATTACH '{missing_a}' AS shop (TYPE sqlite);",
+        f"ATTACH 'sqlite:{missing_b}' AS shop;",
+    ]):
+        cfg = tmp_path / f"flapi_{idx}.yaml"
+        cfg.write_text(
+            "project-name: w2-cc11\nproject-description: t\ntemplate:\n  path: ./sqls\n"
+            f"connections:\n  shop:\n    init: |\n"
+            + "\n".join(f"      {line}" for line in init_sql.splitlines())
+            + "\n"
+        )
+        res = subprocess.run(
+            [flapi_binary(), "-c", str(cfg), "-p", str(free_port())],
+            cwd=str(tmp_path),
+            env={**os.environ, "DATAZOO_DISABLE_TELEMETRY": "1"},
+            capture_output=True, text=True, timeout=30,
+        )
+        assert res.returncode != 0, res.stdout + res.stderr
+    assert not missing_a.exists()
+    assert not missing_b.exists()

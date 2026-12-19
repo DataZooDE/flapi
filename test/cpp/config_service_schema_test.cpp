@@ -460,3 +460,23 @@ TEST_CASE_METHOD(SchemaTestFixture, "SchemaHandler: Connections-only query param
     }
 }
 
+TEST_CASE_METHOD(SchemaTestFixture, "SchemaHandler: ?tables=false returns full schema and unknown refresh connection returns 404 (CC-09, CC-15)",
+                 "[schema][config_service][cc09][cc15]") {
+    createTestTables();
+
+    crow::request req;
+    req.url = "/api/v1/_config/schema";
+    req.url_params = crow::query_string("?tables=false");
+    auto res = schema_handler->getSchema(req);
+    REQUIRE(res.code == 200);
+    auto json = crow::json::load(res.body);
+    REQUIRE(json);
+    // Full schema returns schema keys with "tables" inside, NOT top-level {"tables": [...]} list
+    REQUIRE_FALSE(json.has("tables"));
+
+    crow::request refresh_req;
+    refresh_req.body = R"({"connection": "does_not_exist"})";
+    auto r_res = schema_handler->refreshSchema(refresh_req);
+    REQUIRE(r_res.code == 404);
+}
+

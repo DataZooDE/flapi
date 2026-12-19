@@ -102,4 +102,59 @@ describe('Wave 3 #280 flapii CLI unit RED/GREEN checks', () => {
     expect(res.exitCode).toBe(1);
     expect(res.stderr.trim().length).toBeGreaterThan(0);
   });
+
+  it('renderEndpointTable renders false and 0 instead of N/A (CC-21)', async () => {
+    const { renderEndpointTable } = await import('../../src/lib/render');
+    const lines: string[] = [];
+    const spy = vi.spyOn(Console, 'info').mockImplementation((msg: string) => {
+      lines.push(msg);
+    });
+    try {
+      renderEndpointTable({
+        'url-path': '/items',
+        method: 'GET',
+        'with-pagination': false,
+        retries: 0,
+      });
+    } finally {
+      spy.mockRestore();
+    }
+    const output = lines.join('\n');
+    expect(output).toContain('false');
+    expect(output).toContain('0');
+    expect(output).not.toContain('N/A');
+  });
+
+  it('validateProjectName rejects .. and validateProjectConfig parses real YAML (CC-20)', async () => {
+    const { validateProjectName } = await import('../../src/commands/project/generators');
+    expect(validateProjectName('..').valid).toBe(false);
+
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'flapii-yaml-val-'));
+    try {
+      // Substring-only check would wrongly pass a commented-out or invalid YAML!
+      fs.writeFileSync(
+        path.join(root, 'flapi.yaml'),
+        '# project-name: fake\n# connections:\n# template:\ninvalid: [unclosed\n',
+        'utf-8',
+      );
+      const res = await ProjectGenerator.validateProjectConfig(root, 'flapi.yaml');
+      expect(res.valid).toBe(false);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('ProjectGenerator quotes cwd basename containing : or # in flapi.yaml (CC-20)', async () => {
+    const yaml = await import('js-yaml');
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'flapii-special-name-'));
+    const specialDir = path.join(root, 'app:v1 #dev');
+    try {
+      await ProjectGenerator.generateProject(specialDir, { examples: false } as any);
+      const raw = fs.readFileSync(path.join(specialDir, 'flapi.yaml'), 'utf-8');
+      const parsed = yaml.load(raw) as Record<string, unknown>;
+      expect(parsed['project-name']).toBe('app:v1 #dev');
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

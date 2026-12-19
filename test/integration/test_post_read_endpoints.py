@@ -423,3 +423,151 @@ class TestPostReturnsDataSingleSelect:
         parsed = json.loads(mcp_res["content"][0]["text"])
         assert parsed["rows_affected"] == 0
         assert [row["name"] for row in parsed["data"]] == ["Monitor", "Desk Chair"]
+
+
+def test_post_read_malformed_body_rejected_and_next_does_not_leak(tmp_path):
+    """CC-03 & CC-04: malformed/non-object JSON returns 400; next omits body/header params & URL-encodes query."""
+    port = free_port()
+    _w(
+        str(tmp_path),
+        "flapi.yaml",
+        """\
+project-name: post-read-hardening
+project-description: test
+template:
+  path: ./sqls
+connections:
+  mem:
+    properties:
+      database: ':memory:'
+""",
+    )
+    _w(
+        str(tmp_path),
+        "sqls/search.yaml",
+        """\
+url-path: /search
+method: POST
+template-source: search.sql
+connection: [mem]
+operation:
+  type: Read
+request:
+  - field-name: tag
+    field-in: query
+    required: false
+    validators:
+      - type: string
+  - field-name: secret_filter
+    field-in: body
+    required: false
+    validators:
+      - type: string
+  - field-name: x-tenant
+    field-in: header
+    required: false
+    validators:
+      - type: string
+""",
+    )
+    _w(
+        str(tmp_path),
+        "sqls/search.sql",
+        """\
+SELECT i AS id, '{{{ params.tag }}}' AS tag, '{{{ params.secret_filter }}}' AS sf
+FROM range(5) t(i)
+ORDER BY i
+""",
+    )
+    _w(
+        str(tmp_path),
+        "sqls/merge_ret.yaml",
+        """\
+url-path: /merge-ret
+method: POST
+template-source: merge_ret.sql
+connection: [mem]
+operation:
+  type: Write
+  returns-data: true
+  transaction: false
+""",
+    )
+    _w(
+        str(tmp_path),
+        "sqls/merge_ret.sql",
+        """\
+CREATE TEMP TABLE IF NOT EXISTS _m_items (id INT PRIMARY KEY, name VARCHAR);
+MERGE INTO _m_items AS t
+USING (VALUES (1, 'one'), (2, 'two')) AS s(id, name)
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET name = s.name
+WHEN NOT MATCHED THEN INSERT (id, name) VALUES (s.id, s.name)
+RETURNING t.id, t.name;
+""",
+    )
+
+    log_path = tmp_path / "server.log"
+    proc = subprocess.Popen(
+        [flapi_binary(), "-c", str(tmp_path / "flapi.yaml"), "-p", str(port), "--log-level", "warning"],
+        stdout=open(log_path, "w"),
+        stderr=subprocess.STDOUT,
+        cwd=str(tmp_path),
+        env={**os.environ, "DATAZOO_DISABLE_TELEMETRY": "1"},
+    )
+    base = f"http://127.0.0.1:{port}"
+    try:
+        for _ in range(150):
+            if proc.poll() is not None:
+                pytest.fail(log_path.read_text())
+            try:
+                if requests.get(f"{base}/health/live", timeout=2).status_code == 200:
+                    break
+            except requests.RequestException:
+                pass
+            time.sleep(0.15)
+
+        # CC-04: malformed / non-object JSON must return 400 (not 200 unfiltered)
+        for bad_payload in ('{bad json', '[1, 2]', '"just-a-string"', '123'):
+            r_bad = requests.post(
+                f"{base}/search",
+                data=bad_payload,
+                headers={"Content-Type": "application/json"},
+                timeout=10,
+            )
+            assert r_bad.status_code == 400, f"{bad_payload!r} -> {r_bad.status_code}: {r_bad.text}"
+
+        # CC-03: next and X-Next must NOT leak body/header params and must URL-encode query params
+        r_ok = requests.post(
+            f"{base}/search",
+            params={"limit": 2, "offset": 0, "tag": "a&b=c+d"},
+            headers={"x-tenant": "tenant-secret-val"},
+            json={"secret_filter": "body-secret-val", "undeclared_secret": "extra-secret-val"},
+            timeout=10,
+        )
+        assert r_ok.status_code == 200, r_ok.text
+        body = r_ok.json()
+        for link in (body["next"], r_ok.headers.get("X-Next", "")):
+            assert "offset=2" in link, link
+            assert "limit=2" in link, link
+            assert "tag=a%26b%3Dc%2Bd" in link, link
+            for leaked in (
+                "secret_filter",
+                "body-secret-val",
+                "undeclared_secret",
+                "extra-secret-val",
+                "x-tenant",
+                "tenant-secret-val",
+            ):
+                assert leaked not in link, f"leaked {leaked!r} in {link!r}"
+
+        # CC-06: MERGE INTO ... RETURNING populates rows_affected and data
+        r_merge = requests.post(f"{base}/merge-ret", json={}, timeout=10)
+        assert r_merge.status_code in (200, 201), r_merge.text
+        m_body = r_merge.json()
+        assert m_body["rows_affected"] == 2, m_body
+        assert len(m_body.get("data", [])) == 2, m_body
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=15)

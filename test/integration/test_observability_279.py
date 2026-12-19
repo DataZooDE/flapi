@@ -586,3 +586,102 @@ def test_remote_http_paginated_get_avoids_double_fetch():
             _stop_server(srv)
             httpd.shutdown()
             httpd.server_close()
+
+
+def test_mcp_audit_includes_client_ip_and_log_level_hardening():
+    """CC-07 & CC-17: MCP tools/call audit records client_ip; log-level validates types and syncs with MCP."""
+    token = "obs-cc07-cc17-token-123456"
+    with tempfile.TemporaryDirectory(prefix="flapi_cc07_cc17_") as tmp:
+        audit_path = os.path.join(tmp, "audit.jsonl")
+        cfg = (
+            "project-name: obs-cc07-cc17\n"
+            "project-description: test\n"
+            "template:\n  path: ./sqls\n"
+            "connections:\n  inmem:\n    properties:\n      database: ':memory:'\n"
+            "mcp:\n  enabled: true\n"
+            f"audit:\n  enabled: true\n  sink: file\n  path: {audit_path}\n"
+            "http:\n  trusted-proxies:\n    - \"127.0.0.1/32\"\n"
+        )
+        srv = _start_server(
+            tmp,
+            cfg,
+            {
+                "echo.yaml": (
+                    "url-path: /echo\nmethod: GET\ntemplate-source: echo.sql\nconnection: [inmem]\n"
+                    "mcp-tool:\n  name: echo_tool\n  description: Echo\n"
+                ),
+                "echo.sql": "SELECT 1 AS ok\n",
+            },
+            extra_args=["--config-service", "--config-service-token", token, "--log-level", "info"],
+        )
+        try:
+            # CC-07: non-string level returns 400 (not 500)
+            for bad_val in (123, None, True, ["debug"]):
+                r_bad = requests.put(
+                    f"{srv['base_url']}/api/v1/_config/log-level",
+                    headers={"X-Config-Token": token},
+                    json={"level": bad_val},
+                    timeout=10,
+                )
+                assert r_bad.status_code == 400, f"{bad_val!r} -> {r_bad.status_code}: {r_bad.text}"
+
+            # CC-07: MCP logging/setLevel is reflected by GET /api/v1/_config/log-level
+            r_mcp_lvl = requests.post(
+                f"{srv['base_url']}/mcp/jsonrpc",
+                json={"jsonrpc": "2.0", "id": "lvl1", "method": "logging/setLevel", "params": {"level": "warning"}},
+                timeout=10,
+            )
+            assert r_mcp_lvl.status_code == 200, r_mcp_lvl.text
+            r_get_lvl = requests.get(
+                f"{srv['base_url']}/api/v1/_config/log-level",
+                headers={"X-Config-Token": token},
+                timeout=10,
+            )
+            assert r_get_lvl.status_code == 200
+            assert r_get_lvl.json()["level"] == "warning", r_get_lvl.json()
+
+            # CC-07: concurrent GET / PUT /api/v1/_config/log-level stays consistent & crash-free
+            errors = []
+
+            def _toggle(idx: int) -> None:
+                lvl = "debug" if idx % 2 == 0 else "info"
+                try:
+                    rp = requests.put(
+                        f"{srv['base_url']}/api/v1/_config/log-level",
+                        headers={"X-Config-Token": token},
+                        json={"level": lvl},
+                        timeout=10,
+                    )
+                    if rp.status_code != 200:
+                        errors.append(f"PUT {rp.status_code}: {rp.text}")
+                    rg = requests.get(
+                        f"{srv['base_url']}/api/v1/_config/log-level",
+                        headers={"X-Config-Token": token},
+                        timeout=10,
+                    )
+                    if rg.status_code != 200 or rg.json().get("level") not in ("debug", "info", "warning", "error"):
+                        errors.append(f"GET {rg.status_code}: {rg.text}")
+                except Exception as exc:
+                    errors.append(str(exc))
+
+            threads = [threading.Thread(target=_toggle, args=(i,)) for i in range(12)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join()
+            assert not errors, errors
+
+            # CC-17: MCP tools/call audit event includes client_ip
+            r_call = requests.post(
+                f"{srv['base_url']}/mcp/jsonrpc",
+                headers={"X-Forwarded-For": "203.0.113.55"},
+                json={"jsonrpc": "2.0", "id": "c1", "method": "tools/call", "params": {"name": "echo_tool", "arguments": {}}},
+                timeout=10,
+            )
+            assert r_call.status_code == 200, r_call.text
+            lines = _audit_lines(audit_path)
+            mcp_events = [e for e in lines if e.get("method") == "tools/call" and e.get("target") == "echo_tool"]
+            assert mcp_events, f"missing MCP audit event in {lines}"
+            assert mcp_events[-1].get("client_ip") == "203.0.113.55", mcp_events[-1]
+        finally:
+            _stop_server(srv)

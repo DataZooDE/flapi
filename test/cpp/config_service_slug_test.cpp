@@ -694,3 +694,30 @@ TEST_CASE("the server agrees with the CLI on every shared case",
         seen[slug] = path;
     }
 }
+
+TEST_CASE("RemoveEndpointFile preserves .sql referenced by unloaded on-disk YAML (CC-05)",
+          "[config_service][cc05]") {
+    SlugTestFixture fixture;
+    const std::string shared_sql = fixture.createSqlTemplate("shared_q");
+    const std::string active_yaml = fixture.createRestEndpoint("active", "/active", "shared_q.sql");
+    const std::string config_file = fixture.createMainConfig();
+    auto cm = std::make_shared<ConfigManager>(fs::path(config_file));
+    cm->loadConfig();
+
+    // Write a second YAML AFTER loadConfig so it is present on disk but NOT in ConfigManager's loaded table.
+    {
+        std::ofstream unloaded(fixture.temp_dir_ / "unloaded_disabled.yaml");
+        unloaded << "url-path: /other\n"
+                 << "method: GET\n"
+                 << "template-source: shared_q.sql\n"
+                 << "connection:\n  - default\n";
+    }
+    auto ep = cm->getEndpointForPathAndMethod("/active", "GET");
+    REQUIRE(ep);
+    cm->removeEndpoint(*ep);
+
+    const std::string warning = endpoint_files::RemoveEndpointFile(*cm, active_yaml, "shared_q.sql");
+    REQUIRE(warning.empty());
+    REQUIRE_FALSE(fs::exists(active_yaml));
+    REQUIRE(fs::exists(shared_sql));
+}

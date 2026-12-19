@@ -396,3 +396,102 @@ TEST_CASE("RequestHandler: combineWriteParameters preserves empty-string body va
         REQUIRE(params.at("description") == "\t\n");
     }
 }
+
+TEST_CASE("RequestHandler rejects malformed and non-object JSON bodies on POST Read (CC-04)",
+          "[request_handler][post_read][cc04]") {
+    TempTestConfig temp(
+        "project-name: test\nproject-description: test\ntemplate:\n  path: ./sqls\n"
+        "connections:\n  test:\n    properties:\n      database: ':memory:'\n",
+        "req_handler_cc04");
+    auto tpl_path = temp.writeSqlTemplate("q.sql", "SELECT 1 AS id, 'alice' AS name");
+    auto config_manager = temp.createConfigManager();
+    auto db_manager = std::make_shared<DatabaseManager>();
+    db_manager->initializeDBManagerFromConfig(config_manager);
+
+    EndpointConfig endpoint;
+    endpoint.urlPath = "/search";
+    endpoint.method = "POST";
+    endpoint.operation.type = OperationConfig::Read;
+    endpoint.templateSource = tpl_path.string();
+    endpoint.connection.push_back("test");
+
+    RequestHandler handler(db_manager, config_manager);
+
+    for (const std::string& bad_body : {std::string("{bad json"), std::string("[1, 2]"), std::string("\"str\""), std::string("123")}) {
+        crow::request req;
+        req.method = crow::HTTPMethod::Post;
+        req.url = "/search";
+        req.body = bad_body;
+        crow::response res;
+
+        handler.handleRequest(req, res, endpoint, {}, {});
+        INFO("body: " << bad_body << " -> " << res.code << ": " << res.body);
+        REQUIRE(res.code == 400);
+    }
+
+    db_manager->reset();
+}
+
+TEST_CASE("RequestHandler POST Read next link excludes undeclared body/header params and URL-encodes query (CC-03)",
+          "[request_handler][post_read][cc03]") {
+    TempTestConfig temp(
+        "project-name: test\nproject-description: test\ntemplate:\n  path: ./sqls\n"
+        "connections:\n  test:\n    properties:\n      database: ':memory:'\n",
+        "req_handler_cc03");
+    auto tpl_path = temp.writeSqlTemplate("q.sql", "SELECT range AS id FROM range(5) ORDER BY id");
+    auto config_manager = temp.createConfigManager();
+    auto db_manager = std::make_shared<DatabaseManager>();
+    db_manager->initializeDBManagerFromConfig(config_manager);
+
+    EndpointConfig endpoint;
+    endpoint.urlPath = "/search";
+    endpoint.method = "POST";
+    endpoint.operation.type = OperationConfig::Read;
+    endpoint.with_pagination = true;
+    endpoint.templateSource = tpl_path.string();
+    endpoint.connection.push_back("test");
+
+    RequestFieldConfig qField;
+    qField.fieldName = "q";
+    qField.fieldIn = "query";
+    endpoint.request_fields.push_back(qField);
+
+    RequestFieldConfig bodyField;
+    bodyField.fieldName = "secret_filter";
+    bodyField.fieldIn = "body";
+    endpoint.request_fields.push_back(bodyField);
+
+    RequestFieldConfig headerField;
+    headerField.fieldName = "x-tenant";
+    headerField.fieldIn = "header";
+    endpoint.request_fields.push_back(headerField);
+
+    RequestHandler handler(db_manager, config_manager);
+    crow::request req;
+    req.method = crow::HTTPMethod::Post;
+    req.url = "/search";
+    req.url_params = crow::query_string("?limit=2&offset=0&q=a%26b%3Dc");
+    req.headers.emplace("x-tenant", "tenant-secret");
+    req.body = R"({"secret_filter": "body-secret", "undeclared_secret": "extra-secret"})";
+    crow::response res;
+
+    handler.handleRequest(req, res, endpoint, {}, {});
+    REQUIRE(res.code == 200);
+    auto body = crow::json::load(res.body);
+    REQUIRE(body);
+    const std::string next_url = body["next"].s();
+    const std::string x_next = res.get_header_value("X-Next");
+    for (const auto& link : {next_url, x_next}) {
+        CHECK(link.find("offset=2") != std::string::npos);
+        CHECK(link.find("limit=2") != std::string::npos);
+        CHECK(link.find("q=a%26b%3Dc") != std::string::npos);
+        CHECK(link.find("secret_filter") == std::string::npos);
+        CHECK(link.find("body-secret") == std::string::npos);
+        CHECK(link.find("undeclared_secret") == std::string::npos);
+        CHECK(link.find("extra-secret") == std::string::npos);
+        CHECK(link.find("x-tenant") == std::string::npos);
+        CHECK(link.find("tenant-secret") == std::string::npos);
+    }
+
+    db_manager->reset();
+}

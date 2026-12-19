@@ -185,3 +185,154 @@ TEST_CASE("ConfigService: initializes currentLogLevel from ConfigManager log lev
     std::error_code ec;
     std::filesystem::remove_all(temp_dir, ec);
 }
+
+TEST_CASE("ConfigService: auth: null preserves inherited global auth on load and PUT patch (CC-01)",
+          "[config_service][auth][cc01]") {
+    const auto temp_dir = std::filesystem::temp_directory_path() / "config_service_auth_null_cc01";
+    std::filesystem::remove_all(temp_dir);
+    std::filesystem::create_directories(temp_dir / "sqls");
+    {
+        std::ofstream(temp_dir / "sqls" / "q.sql") << "SELECT 1 AS n";
+        std::ofstream(temp_dir / "sqls" / "ep.yaml")
+            << "url-path: /secret\n"
+            << "method: GET\n"
+            << "template-source: q.sql\n"
+            << "connection: [default]\n"
+            << "auth:\n"
+            << "  enabled: true\n"
+            << "  type: basic\n"
+            << "  users:\n"
+            << "    - username: alice\n"
+            << "      password: pw\n";
+        std::ofstream(temp_dir / "sqls" / "null_auth.yaml")
+            << "url-path: /null-auth\n"
+            << "method: GET\n"
+            << "template-source: q.sql\n"
+            << "connection: [default]\n"
+            << "auth: null\n";
+        std::ofstream(temp_dir / "flapi.yaml")
+            << "project-name: auth-null-test\n"
+            << "project-description: desc\n"
+            << "template:\n  path: " << (temp_dir / "sqls").string() << "\n"
+            << "auth:\n"
+            << "  enabled: true\n"
+            << "  type: basic\n"
+            << "  users:\n"
+            << "    - username: global\n"
+            << "      password: gpw\n"
+            << "connections:\n  default:\n    init: 'SELECT 1;'\n";
+    }
+
+    auto cm = std::make_shared<ConfigManager>(temp_dir / "flapi.yaml");
+    cm->loadConfig();
+
+    // YAML `auth: null` must inherit global auth, NOT disable it.
+    auto null_ep = cm->getEndpointForPathAndMethod("/null-auth", "GET");
+    REQUIRE(null_ep);
+    REQUIRE(null_ep->auth.enabled == true);
+    REQUIRE(null_ep->auth.inherited == true);
+
+    // PUT patch `{"auth": null}` on an endpoint with its own auth override must
+    // reset to inheriting global auth, NOT publish unauthenticated.
+    auto ep = cm->getEndpointForPathAndMethod("/secret", "GET");
+    REQUIRE(ep);
+    YAML::Node patch = YAML::Load(R"({"auth": null})");
+    auto outcome = endpoint_files::UpdateFromPatch(*cm, *ep, patch);
+    REQUIRE(outcome.ok);
+    auto updated = cm->getEndpointForPathAndMethod("/secret", "GET");
+    REQUIRE(updated);
+    REQUIRE(updated->auth.enabled == true);
+    REQUIRE(updated->auth.inherited == true);
+
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
+}
+
+TEST_CASE("ConfigService: updateCacheConfig rejects write endpoint without template-file (CC-08)",
+          "[config_service][cache][cc08]") {
+    const auto temp_dir = std::filesystem::temp_directory_path() / "config_service_cc08";
+    std::filesystem::remove_all(temp_dir);
+    std::filesystem::create_directories(temp_dir);
+    {
+        std::ofstream(temp_dir / "w.sql") << "INSERT INTO t VALUES (1)";
+        std::ofstream(temp_dir / "w.yaml")
+            << "url-path: /write-ep\nmethod: POST\ntemplate-source: w.sql\n"
+            << "operation:\n  type: write\n";
+        std::ofstream(temp_dir / "flapi.yaml")
+            << "project-name: cc08\nproject-description: d\ntemplate:\n  path: " << temp_dir << "\n";
+    }
+    auto cm = std::make_shared<ConfigManager>(temp_dir / "flapi.yaml");
+    cm->loadConfig();
+
+    CacheConfigHandler handler(cm, flapi::test::SharedDatabaseManager());
+    crow::request req;
+    req.body = R"({"enabled": true, "table": "w_cache", "schema": "main"})";
+    auto res = handler.updateCacheConfig(req, "/write-ep");
+    REQUIRE(res.code == 400);
+
+    crow::request req_null_tpl;
+    req_null_tpl.body = R"({"enabled": true, "table": "w_cache", "template-file": null})";
+    auto res2 = handler.updateCacheConfig(req_null_tpl, "/write-ep");
+    REQUIRE(res2.code == 400);
+
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
+}
+
+TEST_CASE("ConfigService: updateExisting accepts raw YAML and preserves comments (CC-15)",
+          "[config_service][yaml][cc15]") {
+    const auto temp_dir = std::filesystem::temp_directory_path() / "config_service_cc15";
+    std::filesystem::remove_all(temp_dir);
+    std::filesystem::create_directories(temp_dir);
+    {
+        std::ofstream(temp_dir / "ep.sql") << "SELECT 1 AS a";
+        std::ofstream(temp_dir / "ep.yaml")
+            << "# keep me\nurl-path: /ep\nmethod: GET\ntemplate-source: ep.sql\nwith-pagination: true\n";
+        std::ofstream(temp_dir / "flapi.yaml")
+            << "project-name: cc15\nproject-description: d\ntemplate:\n  path: " << temp_dir << "\n";
+    }
+    auto cm = std::make_shared<ConfigManager>(temp_dir / "flapi.yaml");
+    cm->loadConfig();
+
+    EndpointConfigHandler handler(cm);
+    crow::request req;
+    req.body = "url-path: /ep\nmethod: GET\ntemplate-source: ep.sql\nwith-pagination: false\n";
+    auto res = handler.updateEndpointConfigBySlug(req, "-ep");
+    REQUIRE(res.code == 200);
+    auto updated = cm->getEndpointForPathAndMethod("/ep", "GET");
+    REQUIRE(updated);
+    REQUIRE(updated->with_pagination == false);
+
+    std::ifstream in(temp_dir / "ep.yaml");
+    std::string disk((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    REQUIRE(disk.find("# keep me") != std::string::npos);
+
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
+}
+
+TEST_CASE("ConfigService: currentLogLevel reflects live crow::logger changes (CC-07)",
+          "[config_service][observability][cc07]") {
+    const auto prev = crow::logger::get_current_log_level();
+    crow::logger::setLogLevel(crow::LogLevel::Info);
+
+    auto temp_dir = std::filesystem::temp_directory_path() / "config_service_cc07";
+    std::filesystem::remove_all(temp_dir);
+    std::filesystem::create_directories(temp_dir);
+    {
+        std::ofstream(temp_dir / "flapi.yaml")
+            << "project-name: cc07\nproject-description: d\nlog-level: info\n"
+            << "template:\n  path: " << temp_dir << "\n";
+    }
+    auto cm = std::make_shared<ConfigManager>(temp_dir / "flapi.yaml");
+    cm->loadConfig();
+    ConfigService service(cm, flapi::test::SharedDatabaseManager());
+    REQUIRE(service.currentLogLevel() == "info");
+
+    crow::logger::setLogLevel(crow::LogLevel::Warning);
+    REQUIRE(service.currentLogLevel() == "warning");
+
+    crow::logger::setLogLevel(prev);
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
+}
