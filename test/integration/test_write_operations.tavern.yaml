@@ -26,10 +26,9 @@ stages:
           - id: !anyint
             name: "Test User"
             segment: "BUILDING"
-            email: "test@example.com"
-            phone: null
-            balance: null
+            balance: 0
             comment: null
+            email: "test@example.com"
             registration_date: null
             last_login_time: null
             uuid: null

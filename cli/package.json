@@ -23,7 +23,7 @@
   "dependencies": {
     "@flapi/shared": "file:./shared",
     "@google/generative-ai": "^0.21.0",
-    "axios": "^1.7.7",
+    "axios": "^1.17.0",
     "axios-retry": "^4.4.2",
     "boxen": "^5.1.2",
     "camelcase": "^8.0.0",
