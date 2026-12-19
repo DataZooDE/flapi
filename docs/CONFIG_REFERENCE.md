@@ -161,6 +161,7 @@ should not bake in.
 | `FLAPI_CONFIG_SERVICE_TOKEN` | startup | Bearer token for the management API (fallback for `--config-service-token`) | CLI > env > auto-generate |
 | `FLAPI_NO_TELEMETRY` | startup | Disable PostHog telemetry (fallback for `--no-telemetry`) | CLI > env > config-file > enabled |
 | `FLAPI_LOG_HTTP_REQUESTS` | startup | `1`/`true`/`yes`/`on` logs every DuckDB HTTP request (see `log-http-requests`); `0`/`false`/`no`/`off` turns it off. Also covers what is read before the config key: the fetch of a remote `--config` and the YAML includes of a local one | env > `log-http-requests` config > off |
+| `FLAPI_EXTERNAL_ACCESS_FLOOR` | startup | `full` or `restricted`: minimum `duckdb-hardening.external-access` policy that `flapi.yaml` cannot lower (`restricted` > `full`); invalid values exit non-zero | `--external-access-floor` > env; effective = stricter of floor and config |
 | `FLAPI_NO_CONNECTION_REUSE` | startup | `1`: a fresh DuckDB connection per query instead of per-thread reuse with cached prepared statements | env > reuse on |
 | `AWS_ENDPOINT_URL_SECRETS_MANAGER` | startup | Secrets Manager endpoint for `auth.from-aws-secretmanager` (warned about; `AWS_ENDPOINT_URL` is not used for it) | env > AWS; `AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=true` ignores it |
 | `FLAPI_ALLOW_INSECURE_SECRETS_ENDPOINT` | startup | `1`/`true`/`yes`: accept a plain-`http://` Secrets Manager endpoint that is not loopback | refused without it |
@@ -514,6 +515,7 @@ scalar there is handed to DuckDB as a setting).
 | `duckdb-hardening.allowed-paths` | list | `[]` | Extra single files, same rules without the trailing `/` |
 
 An unknown key inside the block, a scalar where a list belongs, or an empty entry stops startup.
+An operator can enforce a minimum restriction floor with `--external-access-floor <full|restricted>` or `FLAPI_EXTERNAL_ACCESS_FLOOR` (CLI overrides env; effective mode is `max(floor, config)` where `restricted` > `full`). Under `restricted` (by config, `auto` on remote, or floor), any `http://` or `https://` URL containing userinfo (`user@host` or `user:pass@host`) in `allowed-directories`, `allowed-paths`, `template.path`, `ducklake.data-path`, or `--config` is refused at startup and `--validate-config` without disclosing the password.
 
 ```yaml
 duckdb-hardening:
@@ -554,7 +556,8 @@ allowed directories), transactions, `CALL` of table functions (`CHECKPOINT` is o
 `SET` of a setting that defaults to the session (`USE`, `schema`, `search_path`). Everything else is refused with
 `... is not allowed in a template: external access is restricted (duckdb-hardening.external-access)`:
 `PRAGMA` (including `IMPORT DATABASE`, which runs `<dir>/schema.sql` verbatim), `EXPORT DATABASE`, `ATTACH`/`DETACH`,
-`COPY FROM DATABASE`, `INSTALL`/`LOAD`/`UPDATE EXTENSIONS`, `CREATE`/`DROP SECRET`, `SET GLOBAL`/`RESET GLOBAL`, and a
+`COPY FROM DATABASE`, `INSTALL`/`LOAD`/`UPDATE EXTENSIONS`, `CREATE`/`DROP SECRET`, `SET GLOBAL`/`RESET GLOBAL`,
+`write_log(...)` calls (preventing templates from spoofing `duckdb http` log entries), and a
 bare `SET` of a global-default setting (`SET default_order`, `SET TimeZone`: write `SET SESSION`). Wrapping does not
 help: `EXPLAIN ANALYZE` and `PREPARE` are checked by their inner statement. SQL flAPI cannot parse is refused.
 Why: DuckDB still lets `INSTALL ... FROM core` reach the official repository with external access off, and a

@@ -44,6 +44,7 @@
 #include "cache_refresh_command.hpp"
 #include "server_startup.hpp"
 #include "extension_installer.hpp"
+#include "external_access_policy.hpp"
 
 using namespace flapi;
 
@@ -653,6 +654,11 @@ int main(int argc, char* argv[])
         .default_value(false)
         .implicit_value(true);
 
+    program.add_argument("--external-access-floor")
+        .help("Minimum external-access policy that flapi.yaml cannot lower: full or restricted "
+              "(env: FLAPI_EXTERNAL_ACCESS_FLOOR)")
+        .default_value(std::string(""));
+
     // ------------------------------------------------------------------
     // Self-packaging subcommands (#45). Each subcommand is optional; if
     // none is given the binary runs as the API server, preserving the
@@ -991,6 +997,16 @@ int main(int argc, char* argv[])
         // subcommand ran before the server path registered it. With a bundle,
         // the default flapi.yaml is the bundled one.
         detectAndRegisterEmbeddedBundle();
+        if (const char* env_floor = std::getenv("FLAPI_EXTERNAL_ACCESS_FLOOR");
+            env_floor != nullptr && *env_floor != '\0') {
+            const auto parsed_floor = ParseExternalAccessFloor(env_floor);
+            if (!parsed_floor) {
+                std::cerr << "flapi cache refresh: invalid FLAPI_EXTERNAL_ACCESS_FLOOR '" << env_floor
+                          << "'; must be one of: full, restricted\n";
+                return 2;
+            }
+            SetExternalAccessFloorOverride(parsed_floor);
+        }
         int rc = 0;
         auto db_manager = std::make_shared<DatabaseManager>();
         try {
@@ -1102,6 +1118,31 @@ int main(int argc, char* argv[])
                 return 1;
             }
         }
+    }
+
+    // External-access policy floor (#262). Precedence: --external-access-floor > FLAPI_EXTERNAL_ACCESS_FLOOR.
+    // Validated before loading config so invalid values exit 1 immediately and --validate-config
+    // sees the same effective policy as server startup.
+    std::optional<ExternalAccessFloor> external_access_floor;
+    {
+        std::string requested = program.get<std::string>("--external-access-floor");
+        std::string source = "--external-access-floor";
+        const bool cli_used = program.is_used("--external-access-floor");
+        if (!cli_used) {
+            if (const char* env = std::getenv("FLAPI_EXTERNAL_ACCESS_FLOOR"); env != nullptr && *env != '\0') {
+                requested = env;
+                source = "FLAPI_EXTERNAL_ACCESS_FLOOR";
+            }
+        }
+        if (cli_used || !requested.empty()) {
+            external_access_floor = ParseExternalAccessFloor(requested);
+            if (!external_access_floor) {
+                std::cerr << "flapi: invalid " << source << " '" << requested
+                          << "'; must be one of: full, restricted\n";
+                return 1;
+            }
+        }
+        SetExternalAccessFloorOverride(external_access_floor);
     }
 
     // 12-factor env-var fallback (#47, #63). Precedence:
@@ -1331,11 +1372,29 @@ int main(int argc, char* argv[])
 
     PrepareDatabaseForServing(config_manager, *db_manager);
 
-    // duckdb-hardening (#253), LAST in the database's startup: after the DuckLake
+    // duckdb-hardening (#253, #262), LAST in the database's startup: after the DuckLake
     // ATTACH, the connection inits, the cloud credentials and embed://. Everything
     // after it - the APIServer and its AWS Secrets Manager init statements, the
     // heartbeat, warm-up, every request - runs under the policy. A policy that could
     // not be applied in full stops the server rather than serve without it.
+    {
+        const auto& hardening = config_manager->getDuckDBHardeningConfig();
+        const auto floor = CurrentExternalAccessFloor();
+        const auto mode_name = [](ExternalAccessMode m) -> const char* {
+            switch (m) {
+                case ExternalAccessMode::Auto: return "auto";
+                case ExternalAccessMode::Full: return "full";
+                case ExternalAccessMode::Restricted: return "restricted";
+            }
+            return "auto";
+        };
+        const bool effective_restricted =
+            hardening.external_access == ExternalAccessMode::Restricted ||
+            (hardening.external_access == ExternalAccessMode::Auto && config_manager->isRemoteConfig());
+        CROW_LOG_INFO << "duckdb-hardening policy: configured=" << mode_name(hardening.configured_external_access)
+                      << ", floor=" << ExternalAccessFloorName(floor)
+                      << ", effective=" << (effective_restricted ? "restricted" : "full");
+    }
     try {
         db_manager->applyExternalAccessPolicy();
     } catch (const std::exception& e) {

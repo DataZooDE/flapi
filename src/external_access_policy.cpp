@@ -2,26 +2,45 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <mutex>
 #include <unordered_set>
 #include <cctype>
 #include <stdexcept>
 
 #include "duckdb.hpp"
-#include "duckdb/parser/parser.hpp"
+#include "duckdb/function/scalar_macro_function.hpp"
+#include "duckdb/function/table_macro_function.hpp"
+#include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/expression/subquery_expression.hpp"
+#include "duckdb/parser/parsed_data/alter_info.hpp"
 #include "duckdb/parser/parsed_data/create_info.hpp"
+#include "duckdb/parser/parsed_data/create_macro_info.hpp"
+#include "duckdb/parser/parsed_data/create_table_info.hpp"
+#include "duckdb/parser/parsed_data/create_view_info.hpp"
 #include "duckdb/parser/parsed_data/drop_info.hpp"
 #include "duckdb/parser/parsed_data/load_info.hpp"
-#include "duckdb/parser/statement/create_statement.hpp"
-#include "duckdb/parser/statement/drop_statement.hpp"
-#include "duckdb/parser/statement/load_statement.hpp"
+#include "duckdb/parser/parsed_expression_iterator.hpp"
+#include "duckdb/parser/parser.hpp"
+#include "duckdb/parser/query_node/delete_query_node.hpp"
+#include "duckdb/parser/query_node/merge_query_node.hpp"
+#include "duckdb/parser/query_node/update_query_node.hpp"
 #include "duckdb/parser/statement/alter_statement.hpp"
+#include "duckdb/parser/statement/call_statement.hpp"
+#include "duckdb/parser/statement/copy_statement.hpp"
+#include "duckdb/parser/statement/create_statement.hpp"
+#include "duckdb/parser/statement/delete_statement.hpp"
+#include "duckdb/parser/statement/drop_statement.hpp"
 #include "duckdb/parser/statement/explain_statement.hpp"
+#include "duckdb/parser/statement/insert_statement.hpp"
+#include "duckdb/parser/statement/load_statement.hpp"
+#include "duckdb/parser/statement/merge_into_statement.hpp"
 #include "duckdb/parser/statement/multi_statement.hpp"
 #include "duckdb/parser/statement/pragma_statement.hpp"
 #include "duckdb/parser/statement/prepare_statement.hpp"
+#include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/statement/set_statement.hpp"
-#include "duckdb/parser/parsed_data/alter_info.hpp"
+#include "duckdb/parser/statement/update_statement.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/setting_info.hpp"
 
@@ -30,6 +49,10 @@ namespace flapi {
 namespace {
 
 std::atomic<bool> g_external_access_restricted{false};
+
+// -1 = no CLI override (consult FLAPI_EXTERNAL_ACCESS_FLOOR),
+//  0 = None, 1 = Full, 2 = Restricted.
+std::atomic<int> g_floor_override{-1};
 
 std::string Lowered(std::string text) {
     std::transform(text.begin(), text.end(), text.begin(),
@@ -109,8 +132,150 @@ std::optional<std::string> RefusedSet(const duckdb::SetStatement& set) {
     return verb + " " + name + " without SESSION";
 }
 
+// Forward declarations for recursive AST check (write_log spoofing #259).
+bool QueryNodeContainsRefusedCall(duckdb::QueryNode& node);
+
+bool ExpressionContainsRefusedCall(duckdb::ParsedExpression& expr) {
+    if (expr.GetExpressionClass() == duckdb::ExpressionClass::FUNCTION) {
+        const auto& fn = expr.Cast<duckdb::FunctionExpression>();
+        if (Lowered(fn.FunctionName().GetIdentifierName()) == "write_log") {
+            return true;
+        }
+    }
+    if (expr.GetExpressionClass() == duckdb::ExpressionClass::SUBQUERY) {
+        auto& subq = expr.Cast<duckdb::SubqueryExpression>();
+        if (subq.Subquery() && subq.Subquery()->node && QueryNodeContainsRefusedCall(*subq.Subquery()->node)) {
+            return true;
+        }
+    }
+    bool found = false;
+    duckdb::ParsedExpressionIterator::EnumerateChildren(
+        expr, [&](duckdb::ParsedExpression& child) {
+            if (!found && ExpressionContainsRefusedCall(child)) {
+                found = true;
+            }
+        });
+    return found;
+}
+
+bool QueryNodeContainsRefusedCall(duckdb::QueryNode& node) {
+    bool found = false;
+    try {
+        duckdb::ParsedExpressionIterator::EnumerateQueryNodeChildren(
+            node, [&](duckdb::unique_ptr<duckdb::ParsedExpression>& child) {
+                if (!found && child && ExpressionContainsRefusedCall(*child)) {
+                    found = true;
+                }
+            });
+    } catch (const std::exception&) {
+        // Fail closed on any traversal exception.
+        return true;
+    }
+    return found;
+}
+
+std::optional<std::string> RefusedExpressionCallsInStatement(duckdb::SQLStatement& statement) {
+    using duckdb::StatementType;
+    switch (statement.type) {
+        case StatementType::SELECT_STATEMENT: {
+            auto& sel = statement.Cast<duckdb::SelectStatement>();
+            if (sel.node && QueryNodeContainsRefusedCall(*sel.node)) {
+                return std::string("write_log");
+            }
+            return std::nullopt;
+        }
+        case StatementType::INSERT_STATEMENT: {
+            auto& ins = statement.Cast<duckdb::InsertStatement>();
+            if (ins.node && QueryNodeContainsRefusedCall(*ins.node)) {
+                return std::string("write_log");
+            }
+            return std::nullopt;
+        }
+        case StatementType::UPDATE_STATEMENT: {
+            auto& upd = statement.Cast<duckdb::UpdateStatement>();
+            if (upd.node && QueryNodeContainsRefusedCall(*upd.node)) {
+                return std::string("write_log");
+            }
+            return std::nullopt;
+        }
+        case StatementType::DELETE_STATEMENT: {
+            auto& del = statement.Cast<duckdb::DeleteStatement>();
+            if (del.node && QueryNodeContainsRefusedCall(*del.node)) {
+                return std::string("write_log");
+            }
+            return std::nullopt;
+        }
+        case StatementType::MERGE_INTO_STATEMENT: {
+            auto& merge = statement.Cast<duckdb::MergeIntoStatement>();
+            if (merge.node && QueryNodeContainsRefusedCall(*merge.node)) {
+                return std::string("write_log");
+            }
+            return std::nullopt;
+        }
+        case StatementType::COPY_STATEMENT: {
+            auto& copy = statement.Cast<duckdb::CopyStatement>();
+            if (copy.info) {
+                if (copy.info->select_statement && QueryNodeContainsRefusedCall(*copy.info->select_statement)) {
+                    return std::string("write_log");
+                }
+                if (copy.info->file_path_expression &&
+                    ExpressionContainsRefusedCall(*copy.info->file_path_expression)) {
+                    return std::string("write_log");
+                }
+            }
+            return std::nullopt;
+        }
+        case StatementType::CALL_STATEMENT: {
+            auto& call = statement.Cast<duckdb::CallStatement>();
+            if (call.function && ExpressionContainsRefusedCall(*call.function)) {
+                return std::string("write_log");
+            }
+            return std::nullopt;
+        }
+        case StatementType::CREATE_STATEMENT: {
+            auto& create = statement.Cast<duckdb::CreateStatement>();
+            if (!create.info) {
+                return std::nullopt;
+            }
+            if (create.info->type == duckdb::CatalogType::TABLE_ENTRY) {
+                auto& table = create.info->Cast<duckdb::CreateTableInfo>();
+                if (table.query && table.query->node && QueryNodeContainsRefusedCall(*table.query->node)) {
+                    return std::string("write_log");
+                }
+            } else if (create.info->type == duckdb::CatalogType::VIEW_ENTRY) {
+                auto& view = create.info->Cast<duckdb::CreateViewInfo>();
+                if (view.query && view.query->node && QueryNodeContainsRefusedCall(*view.query->node)) {
+                    return std::string("write_log");
+                }
+            } else if (create.info->type == duckdb::CatalogType::MACRO_ENTRY ||
+                       create.info->type == duckdb::CatalogType::TABLE_MACRO_ENTRY) {
+                auto& macro = create.info->Cast<duckdb::CreateMacroInfo>();
+                for (auto& fn : macro.macros) {
+                    if (!fn) {
+                        continue;
+                    }
+                    if (fn->type == duckdb::MacroType::SCALAR_MACRO) {
+                        auto& scalar = fn->Cast<duckdb::ScalarMacroFunction>();
+                        if (scalar.expression && ExpressionContainsRefusedCall(*scalar.expression)) {
+                            return std::string("write_log");
+                        }
+                    } else if (fn->type == duckdb::MacroType::TABLE_MACRO) {
+                        auto& tbl = fn->Cast<duckdb::TableMacroFunction>();
+                        if (tbl.query_node && QueryNodeContainsRefusedCall(*tbl.query_node)) {
+                            return std::string("write_log");
+                        }
+                    }
+                }
+            }
+            return std::nullopt;
+        }
+        default:
+            return std::nullopt;
+    }
+}
+
 // The statement of `statement` (or one it wraps) outside the allowlist, or nullopt.
-std::optional<std::string> RefusedStatement(const duckdb::SQLStatement& statement) {
+std::optional<std::string> RefusedStatement(duckdb::SQLStatement& statement) {
     using duckdb::StatementType;
     switch (statement.type) {
         case StatementType::SELECT_STATEMENT:
@@ -119,17 +284,18 @@ std::optional<std::string> RefusedStatement(const duckdb::SQLStatement& statemen
         case StatementType::DELETE_STATEMENT:
         case StatementType::MERGE_INTO_STATEMENT:
         case StatementType::COPY_STATEMENT:  // file access is DuckDB's allowed_directories
+        case StatementType::CALL_STATEMENT:  // table functions only; CHECKPOINT parses to CALL
+            return RefusedExpressionCallsInStatement(statement);
         case StatementType::TRANSACTION_STATEMENT:
         case StatementType::VACUUM_STATEMENT:
         case StatementType::ANALYZE_STATEMENT:
-        case StatementType::CALL_STATEMENT:  // table functions only; CHECKPOINT parses to CALL
         case StatementType::EXECUTE_STATEMENT:  // runs a PREPARE that was itself checked
         case StatementType::CREATE_FUNC_STATEMENT:
             return std::nullopt;
         case StatementType::CREATE_STATEMENT: {
             const auto& create = statement.Cast<duckdb::CreateStatement>();
             if (create.info && AllowedCatalogType(create.info->type)) {
-                return std::nullopt;
+                return RefusedExpressionCallsInStatement(statement);
             }
             if (create.info && create.info->type == duckdb::CatalogType::SECRET_ENTRY) {
                 return std::string("CREATE SECRET");
@@ -225,6 +391,57 @@ bool ExternalAccessRestricted() {
 
 void SetExternalAccessRestricted(bool restricted) {
     g_external_access_restricted.store(restricted, std::memory_order_release);
+}
+
+std::optional<ExternalAccessFloor> ParseExternalAccessFloor(const std::string& value) {
+    if (value == "full") {
+        return ExternalAccessFloor::Full;
+    }
+    if (value == "restricted") {
+        return ExternalAccessFloor::Restricted;
+    }
+    return std::nullopt;
+}
+
+const char* ExternalAccessFloorName(ExternalAccessFloor floor) {
+    switch (floor) {
+        case ExternalAccessFloor::None:
+            return "none";
+        case ExternalAccessFloor::Full:
+            return "full";
+        case ExternalAccessFloor::Restricted:
+            return "restricted";
+    }
+    return "none";
+}
+
+void SetExternalAccessFloorOverride(std::optional<ExternalAccessFloor> floor) {
+    if (!floor.has_value()) {
+        g_floor_override.store(-1, std::memory_order_release);
+        return;
+    }
+    g_floor_override.store(static_cast<int>(*floor), std::memory_order_release);
+}
+
+bool HasExternalAccessFloorOverride() {
+    return g_floor_override.load(std::memory_order_acquire) >= 0;
+}
+
+ExternalAccessFloor CurrentExternalAccessFloor() {
+    const int override_val = g_floor_override.load(std::memory_order_acquire);
+    if (override_val >= 0) {
+        return static_cast<ExternalAccessFloor>(override_val);
+    }
+    const char* env = std::getenv("FLAPI_EXTERNAL_ACCESS_FLOOR");
+    if (env == nullptr || *env == '\0') {
+        return ExternalAccessFloor::None;
+    }
+    const auto parsed = ParseExternalAccessFloor(env);
+    if (!parsed) {
+        throw std::invalid_argument(std::string("invalid FLAPI_EXTERNAL_ACCESS_FLOOR '") + env +
+                                    "'; must be one of: full, restricted");
+    }
+    return *parsed;
 }
 
 std::optional<std::string> RefusedTemplateStatement(const std::string& sql) {

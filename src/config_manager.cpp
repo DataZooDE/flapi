@@ -9,6 +9,7 @@
 #include <set>
 #include <string_view>
 #include "extension_installer.hpp"
+#include "external_access_policy.hpp"
 #include "redaction.hpp"
 #include "duckdb_http_log_sink.hpp"
 #include "endpoint_config_parser.hpp"
@@ -214,6 +215,23 @@ void ConfigManager::loadConfig() {
     try {
         CROW_LOG_INFO << "Loading configuration file: " << PathSchemeUtils::RedactUrl(config_file.string());
 
+        // Under a restricted floor (#262, #266), refuse an http(s) remote config URL
+        // carrying userinfo before even fetching it.
+        ExternalAccessFloor floor = ExternalAccessFloor::None;
+        try {
+            floor = CurrentExternalAccessFloor();
+        } catch (const std::invalid_argument& e) {
+            throw ConfigurationError(e.what(), "FLAPI_EXTERNAL_ACCESS_FLOOR");
+        }
+        if (floor == ExternalAccessFloor::Restricted &&
+            PathSchemeUtils::IsHttpPath(config_file.string()) &&
+            PathSchemeUtils::HasUrlUserinfo(config_file.string())) {
+            throw ConfigurationError(
+                "URL userinfo is not allowed in remote config URL (`--config` / `FLAPI_CONFIG`) "
+                "under external-access: restricted: " + PathSchemeUtils::RedactUrl(config_file.string()),
+                "config");
+        }
+
         // BEFORE the main file is read for real: its `{{env.NAME}}` references
         // are checked against a whitelist that lives in that same file.
         applyEnvironmentPolicy();
@@ -265,7 +283,8 @@ void ConfigManager::loadConfig() {
         CROW_LOG_INFO << "Configuration loaded successfully";
     } catch (const YAML::Exception& e) {
         std::ostringstream error_msg;
-        error_msg << "Error loading configuration file: " << config_file << ", Error: " << e.what();
+        error_msg << "Error loading configuration file: " << PathSchemeUtils::RedactUrl(config_file.string())
+                  << ", Error: " << e.what();
         CROW_LOG_ERROR << error_msg.str();
         CROW_LOG_DEBUG << "Current configuration structure:";
         printConfig();
@@ -560,6 +579,7 @@ void ConfigManager::parseMainConfig() {
         parseStorageConfig();
         parseTemplateConfig();
         parseGlobalHeartbeatConfig();
+        validateDuckDBHardeningPolicy();
         warnOnInertKeys();
 
         if (config["cache-schema"]) {
@@ -733,76 +753,119 @@ bool ConfigManager::isRemoteConfig() const {
     return PathSchemeUtils::IsRemotePath(config_file.string());
 }
 
-// duckdb-hardening (#253). Read here, applied by DatabaseManager::applyExternalAccessPolicy
+// duckdb-hardening (#253, #262, #266). Read here, applied by DatabaseManager::applyExternalAccessPolicy
 // once startup is done. A security block, so a typo fails instead of silently meaning auto.
 void ConfigManager::parseDuckDBHardeningConfig() {
     duckdb_hardening_config = DuckDBHardeningConfig{};
     const auto node = config["duckdb-hardening"];
-    if (!node) {
+    if (node) {
+        if (!node.IsMap()) {
+            throw ConfigurationError("`duckdb-hardening` must be a mapping with external-access, "
+                                     "allowed-directories and allowed-paths",
+                                     "duckdb-hardening");
+        }
+        for (const auto& entry : node) {
+            const auto key = entry.first.as<std::string>();
+            if (key != "external-access" && key != "allowed-directories" && key != "allowed-paths") {
+                throw ConfigurationError("unknown key `duckdb-hardening." + key +
+                                             "`; the keys are external-access, allowed-directories and allowed-paths",
+                                         "duckdb-hardening." + key);
+            }
+        }
+
+        if (node["external-access"]) {
+            const auto mode = safeGet<std::string>(node, "external-access", "duckdb-hardening.external-access");
+            if (mode == "auto") {
+                duckdb_hardening_config.configured_external_access = ExternalAccessMode::Auto;
+            } else if (mode == "full") {
+                duckdb_hardening_config.configured_external_access = ExternalAccessMode::Full;
+            } else if (mode == "restricted") {
+                duckdb_hardening_config.configured_external_access = ExternalAccessMode::Restricted;
+            } else {
+                throw ConfigurationError("invalid duckdb-hardening.external-access '" + mode +
+                                             "'; must be one of: auto, full, restricted",
+                                         "duckdb-hardening.external-access");
+            }
+        }
+
+        // Made absolute HERE, against the working directory, so the startup log line and
+        // the allow list show exactly what is allowed (DuckDB 2.0.1 would canonicalise a
+        // relative entry the same way). `file://` is stripped: DuckDB compares plain paths.
+        const auto read_list = [&](const YAML::Node& list, const char* key, bool directories) {
+            std::vector<std::string> out;
+            if (!list) {
+                return out;
+            }
+            const std::string yaml_path = std::string("duckdb-hardening.") + key;
+            if (!list.IsSequence()) {
+                throw ConfigurationError("`" + yaml_path + "` must be a list of paths", yaml_path);
+            }
+            for (const auto& item : list) {
+                if (!item.IsScalar() || item.Scalar().empty()) {
+                    throw ConfigurationError("every entry of `" + yaml_path + "` must be a non-empty path", yaml_path);
+                }
+                std::string value = item.Scalar();
+                if (value.rfind("file://", 0) == 0) {
+                    value = value.substr(7);
+                }
+                if (value.find("://") == std::string::npos) {
+                    value = std::filesystem::absolute(std::filesystem::path(value)).lexically_normal().string();
+                }
+                if (directories && value.back() != '/') {
+                    value += '/';
+                }
+                out.push_back(value);
+            }
+            return out;
+        };
+        duckdb_hardening_config.allowed_directories =
+            read_list(node["allowed-directories"], "allowed-directories", true);
+        duckdb_hardening_config.allowed_paths = read_list(node["allowed-paths"], "allowed-paths", false);
+    }
+
+    // Apply operator-side external-access floor (#262): effective = max(floor, configured),
+    // where restricted > full. Runs even when `duckdb-hardening:` is omitted.
+    ExternalAccessFloor floor = ExternalAccessFloor::None;
+    try {
+        floor = CurrentExternalAccessFloor();
+    } catch (const std::invalid_argument& e) {
+        throw ConfigurationError(e.what(), "FLAPI_EXTERNAL_ACCESS_FLOOR");
+    }
+    duckdb_hardening_config.external_access =
+        (floor == ExternalAccessFloor::Restricted)
+            ? ExternalAccessMode::Restricted
+            : duckdb_hardening_config.configured_external_access;
+}
+
+void ConfigManager::validateDuckDBHardeningPolicy() const {
+    const bool effective_restricted =
+        (duckdb_hardening_config.external_access == ExternalAccessMode::Restricted) ||
+        (duckdb_hardening_config.external_access == ExternalAccessMode::Auto && isRemoteConfig());
+    if (!effective_restricted) {
         return;
     }
-    if (!node.IsMap()) {
-        throw ConfigurationError("`duckdb-hardening` must be a mapping with external-access, "
-                                 "allowed-directories and allowed-paths",
-                                 "duckdb-hardening");
-    }
-    for (const auto& entry : node) {
-        const auto key = entry.first.as<std::string>();
-        if (key != "external-access" && key != "allowed-directories" && key != "allowed-paths") {
-            throw ConfigurationError("unknown key `duckdb-hardening." + key +
-                                         "`; the keys are external-access, allowed-directories and allowed-paths",
-                                     "duckdb-hardening." + key);
-        }
-    }
 
-    if (node["external-access"]) {
-        const auto mode = safeGet<std::string>(node, "external-access", "duckdb-hardening.external-access");
-        if (mode == "auto") {
-            duckdb_hardening_config.external_access = ExternalAccessMode::Auto;
-        } else if (mode == "full") {
-            duckdb_hardening_config.external_access = ExternalAccessMode::Full;
-        } else if (mode == "restricted") {
-            duckdb_hardening_config.external_access = ExternalAccessMode::Restricted;
-        } else {
-            throw ConfigurationError("invalid duckdb-hardening.external-access '" + mode +
-                                         "'; must be one of: auto, full, restricted",
-                                     "duckdb-hardening.external-access");
+    const auto reject_if_http_userinfo = [](const std::string& url, const std::string& key_label,
+                                            const std::string& yaml_path) {
+        if (PathSchemeUtils::IsHttpPath(url) && PathSchemeUtils::HasUrlUserinfo(url)) {
+            throw ConfigurationError(
+                "URL userinfo (user@ or user:pass@) is not allowed in " + key_label +
+                    " under external-access: restricted: " + PathSchemeUtils::RedactUrl(url),
+                yaml_path);
         }
-    }
-
-    // Made absolute HERE, against the working directory, so the startup log line and
-    // the allow list show exactly what is allowed (DuckDB 2.0.1 would canonicalise a
-    // relative entry the same way). `file://` is stripped: DuckDB compares plain paths.
-    const auto read_list = [&](const YAML::Node& list, const char* key, bool directories) {
-        std::vector<std::string> out;
-        if (!list) {
-            return out;
-        }
-        const std::string yaml_path = std::string("duckdb-hardening.") + key;
-        if (!list.IsSequence()) {
-            throw ConfigurationError("`" + yaml_path + "` must be a list of paths", yaml_path);
-        }
-        for (const auto& item : list) {
-            if (!item.IsScalar() || item.Scalar().empty()) {
-                throw ConfigurationError("every entry of `" + yaml_path + "` must be a non-empty path", yaml_path);
-            }
-            std::string value = item.Scalar();
-            if (value.rfind("file://", 0) == 0) {
-                value = value.substr(7);
-            }
-            if (value.find("://") == std::string::npos) {
-                value = std::filesystem::absolute(std::filesystem::path(value)).lexically_normal().string();
-            }
-            if (directories && value.back() != '/') {
-                value += '/';
-            }
-            out.push_back(value);
-        }
-        return out;
     };
-    duckdb_hardening_config.allowed_directories =
-        read_list(node["allowed-directories"], "allowed-directories", true);
-    duckdb_hardening_config.allowed_paths = read_list(node["allowed-paths"], "allowed-paths", false);
+
+    reject_if_http_userinfo(config_file.string(), "remote config URL (`--config` / `FLAPI_CONFIG`)", "config");
+    for (const auto& dir : duckdb_hardening_config.allowed_directories) {
+        reject_if_http_userinfo(dir, "`duckdb-hardening.allowed-directories`", "duckdb-hardening.allowed-directories");
+    }
+    for (const auto& path : duckdb_hardening_config.allowed_paths) {
+        reject_if_http_userinfo(path, "`duckdb-hardening.allowed-paths`", "duckdb-hardening.allowed-paths");
+    }
+    reject_if_http_userinfo(template_config.path, "`template.path`", "template.path");
+    if (ducklake_config.enabled) {
+        reject_if_http_userinfo(ducklake_config.data_path, "`ducklake.data-path`", "ducklake.data-path");
+    }
 }
 
 // DuckLake configuration methods
