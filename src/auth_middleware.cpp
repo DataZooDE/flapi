@@ -633,6 +633,9 @@ void AuthMiddleware::before_handle(crow::request& req, crow::response& res, cont
         rc->route_template_storage = route;
         rc->route_template = rc->route_template_storage;
     }
+    if (rate_limiter_ && !rate_limiter_->checkPreAuth(req, res, *endpoint)) {
+        return;
+    }
     const auto record_rejection = [&](int status) {
         const auto* rc = RequestContextScope::current();
         const auto started = rc != nullptr ? rc->t0 : std::chrono::steady_clock::now();

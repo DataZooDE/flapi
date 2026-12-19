@@ -14,6 +14,7 @@
 #include "database_manager.hpp"
 #include "oidc_auth_handler.hpp"
 #include "oidc_handler_registry.hpp"
+#include "rate_limit_middleware.hpp"
 
 
 namespace flapi {
@@ -102,12 +103,14 @@ public:
     /// `db_manager` may be null or not yet initialised: only the legacy AWS
     /// Secrets Manager `init:` path reads the database.
     void initialize(std::shared_ptr<ConfigManager> config_manager, std::shared_ptr<DatabaseManager> db_manager);
+    void setRateLimiter(RateLimitMiddleware* rate_limiter) { rate_limiter_ = rate_limiter; }
     void before_handle(crow::request& req, crow::response& res, context& ctx);
     void after_handle(crow::request& req, crow::response& res, context& ctx);
 
 private:
     std::shared_ptr<ConfigManager> config_manager;
     std::shared_ptr<DatabaseManager> db_manager;
+    RateLimitMiddleware* rate_limiter_ = nullptr;
     std::shared_ptr<AwsHelper> aws_helper;
     OIDCHandlerRegistry oidc_handlers;  // one handler per issuer, shared by request threads
 

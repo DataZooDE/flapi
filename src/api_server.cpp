@@ -152,6 +152,7 @@ void APIServer::createApp()
     app.get_middleware<RequestContextMiddleware>().setConfigManager(configManager);
     app.get_middleware<RateLimitMiddleware>().setConfig(configManager);
     app.get_middleware<AuthMiddleware>().initialize(configManager, dbManager);
+    app.get_middleware<AuthMiddleware>().setRateLimiter(&app.get_middleware<RateLimitMiddleware>());
 }
 
 void APIServer::setupRoutes(const std::function<void(FlapiApp&)>& host_routes, bool service_routes) {

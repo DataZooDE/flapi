@@ -514,3 +514,28 @@ TEST_CASE("OIDCAuthHandler normalizes issuer trailing slash and resolves dotted 
     REQUIRE(claims->subject == "auth0|123");
     REQUIRE(claims->roles == std::vector<std::string>{"admin", "writer"});
 }
+
+TEST_CASE("JWKS miss cooldown preserves Status::Mismatch diagnostics and resets on clearCache",
+          "[oidc][jwks][cooldown][hardening]") {
+    Pkey k1(EVP_EC_gen("P-256"));
+    CountingJwksServer server(jwks(ecJwk(k1.p, "ec-1", "P-256", 32)));
+    OIDCJWKSManager mgr;
+
+    // Trigger an unknown-kid miss to activate the cooldown window.
+    auto miss = mgr.getKey("missing-kid", JwsAlgorithm::ES256, server.url());
+    REQUIRE(miss.status == OIDCJWKSManager::KeyLookup::Status::NotFound);
+    REQUIRE(server.fetches() == 1);
+
+    // Asking for a cached key with the wrong algorithm must still return Mismatch
+    // with its accurate diagnostic message rather than "miss cooldown active".
+    auto mismatch = mgr.getKey("ec-1", JwsAlgorithm::RS256, server.url());
+    REQUIRE(mismatch.status == OIDCJWKSManager::KeyLookup::Status::Mismatch);
+    REQUIRE(mismatch.problem.find("does not match JWKS key 'ec-1'") != std::string::npos);
+    REQUIRE(server.fetches() == 1);
+
+    // Clearing the cache also clears the miss cooldown so a new fetch can run immediately.
+    mgr.clearCache(server.url());
+    auto after_clear = mgr.getKey("missing-kid-2", JwsAlgorithm::ES256, server.url());
+    REQUIRE(after_clear.status == OIDCJWKSManager::KeyLookup::Status::NotFound);
+    REQUIRE(server.fetches() == 2);
+}

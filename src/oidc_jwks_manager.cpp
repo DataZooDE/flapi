@@ -369,9 +369,11 @@ OIDCJWKSManager::KeyLookup OIDCJWKSManager::getKey(
     JwsAlgorithm alg,
     const std::string& jwks_url) {
 
+    std::optional<KeyLookup> cached_mismatch;
     const auto check_cache_or_cooldown =
         [&](bool& out_in_cooldown, std::chrono::steady_clock::time_point now) -> std::optional<KeyLookup> {
             std::lock_guard<std::mutex> lock(cache_mutex_);
+            cached_mismatch.reset();
             auto it = jwks_cache_.find(jwks_url);
             if (it != jwks_cache_.end() &&
                 now - it->second.refreshed_at < std::chrono::hours(cache_ttl_hours_)) {
@@ -380,11 +382,17 @@ OIDCJWKSManager::KeyLookup OIDCJWKSManager::getKey(
                     lookup.status == KeyLookup::Status::Ambiguous) {
                     return lookup;
                 }
+                if (lookup.status == KeyLookup::Status::Mismatch) {
+                    cached_mismatch = std::move(lookup);
+                }
             }
             if (miss_cooldown_ > std::chrono::milliseconds::zero()) {
                 auto cd_it = miss_cooldown_until_.find(jwks_url);
                 if (cd_it != miss_cooldown_until_.end() && now < cd_it->second) {
                     out_in_cooldown = true;
+                    if (cached_mismatch) {
+                        return *cached_mismatch;
+                    }
                     KeyLookup throttled;
                     throttled.problem =
                         "Key not found in JWKS: '" + kid + "' (miss cooldown active)";
@@ -460,12 +468,14 @@ bool OIDCJWKSManager::needsRefresh(const std::string& jwks_url) const {
 void OIDCJWKSManager::clearCache(const std::string& jwks_url) {
     std::lock_guard<std::mutex> lock(cache_mutex_);
     jwks_cache_.erase(jwks_url);
+    miss_cooldown_until_.erase(jwks_url);
     CROW_LOG_DEBUG << "Cleared JWKS cache for: " << jwks_url;
 }
 
 void OIDCJWKSManager::clearAllCaches() {
     std::lock_guard<std::mutex> lock(cache_mutex_);
     jwks_cache_.clear();
+    miss_cooldown_until_.clear();
     CROW_LOG_DEBUG << "Cleared all JWKS caches";
 }
 
