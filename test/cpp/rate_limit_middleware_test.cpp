@@ -535,5 +535,88 @@ TEST_CASE("RateLimitMiddleware: pre-auth IP backstop throttles repeated invalid 
     REQUIRE(res21.code == 429);
 }
 
+TEST_CASE("RateLimitMiddleware: trusted-proxies X-Forwarded-For extraction and spoof resistance",
+          "[rate_limit][observability]") {
+    namespace fs = std::filesystem;
+    const auto dir = fs::temp_directory_path() / "flapi_ratelimit_trusted_proxy_test";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir / "sqls");
+    {
+        std::ofstream f(dir / "sqls" / "test.sql");
+        f << "SELECT 1 AS n\n";
+    }
+    const auto cfg_path = dir / "flapi.yaml";
+    {
+        std::ofstream f(cfg_path);
+        f << "project-name: trusted-proxy-test\n"
+          << "project-description: test\n"
+          << "template:\n  path: " << (dir / "sqls").string() << "\n"
+          << "http:\n"
+          << "  trusted-proxies:\n"
+          << "    - \"127.0.0.1/32\"\n"
+          << "    - \"10.0.0.0/8\"\n";
+    }
+
+    auto config_manager = std::make_shared<ConfigManager>(cfg_path);
+    config_manager->loadConfig();
+    auto endpoint = RateLimitTestHelper::createEndpointWithRateLimit(2, 60);
+    config_manager->addEndpoint(endpoint);
+
+    RateLimitMiddleware middleware;
+    middleware.setConfig(config_manager);
+
+    // Trusted proxy (127.0.0.1) + multi-hop XFF with trusted intermediate (10.0.0.5)
+    // and forged left entry (198.51.100.1): right-most untrusted IP is 203.0.113.10.
+    for (int i = 0; i < 2; ++i) {
+        auto req = RateLimitTestHelper::createRequest("/test", "127.0.0.1");
+        req.add_header("X-Forwarded-For", "198.51.100." + std::to_string(i + 1) + ", 203.0.113.10, 10.0.0.5");
+        crow::response res;
+        RateLimitMiddleware::context ctx;
+        middleware.before_handle(req, res, ctx);
+        REQUIRE(res.code != 429);
+    }
+
+    // Spoofing another forged left-most IP still maps to 203.0.113.10 -> 429!
+    {
+        auto req = RateLimitTestHelper::createRequest("/test", "127.0.0.1");
+        req.add_header("X-Forwarded-For", "198.51.100.99, 203.0.113.10, 127.0.0.1");
+        crow::response res;
+        RateLimitMiddleware::context ctx;
+        middleware.before_handle(req, res, ctx);
+        REQUIRE(res.code == 429);
+    }
+
+    // A genuinely different client behind the same proxy gets its own bucket.
+    {
+        auto req = RateLimitTestHelper::createRequest("/test", "127.0.0.1");
+        req.add_header("X-Forwarded-For", "198.51.100.99, 203.0.113.11, 10.0.0.5");
+        crow::response res;
+        RateLimitMiddleware::context ctx;
+        middleware.before_handle(req, res, ctx);
+        REQUIRE(res.code != 429);
+    }
+
+    // Untrusted direct peer cannot spoof X-Forwarded-For at all.
+    for (int i = 0; i < 2; ++i) {
+        auto req = RateLimitTestHelper::createRequest("/test", "192.0.2.55");
+        req.add_header("X-Forwarded-For", "203.0.113." + std::to_string(50 + i));
+        crow::response res;
+        RateLimitMiddleware::context ctx;
+        middleware.before_handle(req, res, ctx);
+        REQUIRE(res.code != 429);
+    }
+    {
+        auto req = RateLimitTestHelper::createRequest("/test", "192.0.2.55");
+        req.add_header("X-Forwarded-For", "203.0.113.99");
+        crow::response res;
+        RateLimitMiddleware::context ctx;
+        middleware.before_handle(req, res, ctx);
+        REQUIRE(res.code == 429);
+    }
+
+    fs::remove_all(dir, ec);
+}
+
 } // namespace test
 } // namespace flapi
