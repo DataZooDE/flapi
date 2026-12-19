@@ -3,7 +3,13 @@
 #include "template_secrets.hpp"
 #include "request_context.hpp"
 #include "trace_context.hpp"
+#include "in_flight_registry.hpp"
+#include "cors_policy.hpp"
 
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <deque>
 #include <unordered_set>
 #include "json_utils.hpp"
 #include "arrow_metrics.hpp"
@@ -394,6 +400,7 @@ MCPRouteHandlers::MCPRouteHandlers(std::shared_ptr<ConfigManager> config_manager
     : config_manager_(config_manager), db_manager_(db_manager),
       session_manager_(session_manager), capabilities_detector_(capabilities_detector),
       config_tool_adapter_(std::move(config_tool_adapter)),
+      alive_flag_(std::make_shared<std::atomic<bool>>(true)),
       port_(port)
 {
     CROW_LOG_INFO << "MCPRouteHandlers constructor called - initializing MCP server components";
@@ -472,11 +479,22 @@ MCPRouteHandlers::MCPRouteHandlers(std::shared_ptr<ConfigManager> config_manager
     // Discover MCP entities from unified configuration
     // Note: This might fail if endpoints are not yet loaded. We'll retry later if needed.
     try {
-        discoverMCPEntitiesImpl();
+        discoverMCPEntitiesImpl(/*notify_changes=*/false);
         CROW_LOG_DEBUG << "MCP entities discovered successfully: " << tool_definitions_.size() << " tools, " << resource_definitions_.size() << " resources";
     } catch (const std::exception& e) {
         CROW_LOG_WARNING << "Failed to discover MCP entities during construction: " << e.what();
         CROW_LOG_DEBUG << "Will retry MCP entity discovery when routes are registered";
+    }
+
+    if (config_manager_) {
+        std::weak_ptr<std::atomic<bool>> alive_weak = alive_flag_;
+        config_manager_->addEndpointsChangedListener([this, alive_weak]() {
+            auto alive = alive_weak.lock();
+            if (!alive || !alive->load(std::memory_order_acquire)) {
+                return;
+            }
+            onEndpointsChanged();
+        });
     }
 
     CROW_LOG_INFO << "MCP Route Handlers initialized with " << tool_definitions_.size() << " tools and "
@@ -510,6 +528,280 @@ const char* knownMcpMethodOrUnknown(const std::string& method) {
 }
 
 }  // namespace
+
+namespace {
+
+using CrowTcpConnection = crow::Connection<
+    crow::SocketAdaptor,
+    flapi::FlapiApp,
+    RequestContextMiddleware,
+    FlapiCorsMiddleware,
+    crow::CORSHandler,
+    RateLimitMiddleware,
+    AuthMiddleware>;
+
+bool acceptsEventStream(const std::string& accept_header) {
+    std::string lower;
+    lower.reserve(accept_header.size());
+    for (unsigned char c : accept_header) {
+        lower.push_back(static_cast<char>(std::tolower(c)));
+    }
+    return lower.find("text/event-stream") != std::string::npos;
+}
+
+class SSEConnectionStream final
+    : public MCPRouteHandlers::SSEStreamBase,
+      public std::enable_shared_from_this<SSEConnectionStream> {
+public:
+    SSEConnectionStream(asio::io_context* io_ctx,
+                        std::shared_ptr<CrowTcpConnection> conn,
+                        crow::response* res,
+                        std::shared_ptr<MCPSessionManager> session_manager,
+                        std::function<void(const std::shared_ptr<MCPRouteHandlers::SSEStreamBase>&)> on_closed)
+        : io_ctx_(io_ctx),
+          conn_(std::move(conn)),
+          res_(res),
+          session_manager_(std::move(session_manager)),
+          keepalive_timer_(*io_ctx),
+          on_closed_(std::move(on_closed)) {}
+
+    bool start(const std::string& session_id, std::string initial_payload) {
+        std::weak_ptr<SSEConnectionStream> weak_self = weak_from_this();
+        sub_id_ = session_manager_->subscribeSSE(
+            session_id,
+            [weak_self]() {
+                if (auto self = weak_self.lock()) {
+                    self->postDrain();
+                }
+            });
+        if (sub_id_ == 0) {
+            return false;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            outbox_.push_back(std::move(initial_payload));
+        }
+        asio::post(*io_ctx_, [self = shared_from_this()]() {
+            self->startDisconnectWatch();
+            self->scheduleKeepAlive();
+            self->drainOnIoThread();
+        });
+        return true;
+    }
+
+    void requestClose() override {
+        asio::post(*io_ctx_, [self = shared_from_this()]() {
+            self->closeOnIoThread();
+        });
+    }
+
+private:
+    void postDrain() {
+        asio::post(*io_ctx_, [self = shared_from_this()]() {
+            self->drainOnIoThread();
+        });
+    }
+
+    void drainOnIoThread() {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (closed_) {
+                return;
+            }
+        }
+        if (session_manager_->isSSESubscriberClosed(sub_id_)) {
+            closeOnIoThread();
+            return;
+        }
+        while (auto frame = session_manager_->tryPopSSEEvent(sub_id_)) {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (closed_) {
+                return;
+            }
+            outbox_.push_back(std::move(*frame));
+        }
+        if (session_manager_->isSSESubscriberClosed(sub_id_)) {
+            closeOnIoThread();
+            return;
+        }
+        kickWriteOnIoThread();
+    }
+
+    void kickWriteOnIoThread() {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (closed_ || write_in_flight_ || outbox_.empty()) {
+                return;
+            }
+            write_in_flight_ = true;
+        }
+        // Front element stays alive while write_in_flight_ is true (only onWriteComplete pops).
+        const auto& front = outbox_.front();
+        asio::async_write(
+            conn_->socket(),
+            asio::buffer(front),
+            [self = shared_from_this()](const crow::error_code& ec, std::size_t) {
+                self->onWriteComplete(ec);
+            });
+    }
+
+    void onWriteComplete(const crow::error_code& ec) {
+        if (ec) {
+            closeOnIoThread();
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (closed_) {
+                return;
+            }
+            if (!outbox_.empty()) {
+                outbox_.pop_front();
+            }
+            write_in_flight_ = false;
+        }
+        drainOnIoThread();
+    }
+
+    void scheduleKeepAlive() {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (closed_) {
+                return;
+            }
+        }
+        const auto interval = session_manager_->getSSEKeepAliveInterval();
+        keepalive_timer_.expires_after(
+            interval > std::chrono::milliseconds::zero()
+                ? interval
+                : MCPSessionManager::kDefaultSSEKeepAliveInterval);
+        std::weak_ptr<SSEConnectionStream> weak_self = weak_from_this();
+        keepalive_timer_.async_wait([weak_self](const crow::error_code& ec) {
+            if (ec) {
+                return;
+            }
+            if (auto self = weak_self.lock()) {
+                self->onKeepAlive();
+            }
+        });
+    }
+
+    void onKeepAlive() {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (closed_) {
+                return;
+            }
+            if (outbox_.empty()) {
+                outbox_.push_back(": keepalive\n\n");
+            }
+        }
+        kickWriteOnIoThread();
+        scheduleKeepAlive();
+    }
+
+    void startDisconnectWatch() {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (closed_) {
+                return;
+            }
+        }
+        std::weak_ptr<SSEConnectionStream> weak_self = weak_from_this();
+        conn_->socket().async_read_some(
+            asio::buffer(read_buf_),
+            [weak_self](const crow::error_code& ec, std::size_t) {
+                auto self = weak_self.lock();
+                if (!self) {
+                    return;
+                }
+                if (ec) {
+                    self->closeOnIoThread();
+                    return;
+                }
+                self->startDisconnectWatch();
+            });
+    }
+
+    void closeOnIoThread() {
+        std::function<void(const std::shared_ptr<MCPRouteHandlers::SSEStreamBase>&)> on_closed;
+        MCPSessionManager::SSESubscriberId sub_to_remove = 0;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (closed_) {
+                return;
+            }
+            closed_ = true;
+            outbox_.clear();
+            write_in_flight_ = false;
+            sub_to_remove = sub_id_;
+            sub_id_ = 0;
+            on_closed = std::move(on_closed_);
+        }
+        keepalive_timer_.cancel();
+        if (session_manager_ && sub_to_remove != 0) {
+            session_manager_->unsubscribeSSE(sub_to_remove);
+        }
+        crow::error_code ignored;
+        conn_->socket().shutdown(asio::ip::tcp::socket::shutdown_both, ignored);
+        conn_->socket().close(ignored);
+        if (res_) {
+            res_->code = 200;
+            res_->end();
+            res_ = nullptr;
+        }
+        if (on_closed) {
+            on_closed(shared_from_this());
+        }
+    }
+
+    asio::io_context* io_ctx_;
+    std::shared_ptr<CrowTcpConnection> conn_;
+    crow::response* res_;
+    std::shared_ptr<MCPSessionManager> session_manager_;
+    MCPSessionManager::SSESubscriberId sub_id_ = 0;
+    asio::steady_timer keepalive_timer_;
+    std::array<char, 64> read_buf_{};
+    std::mutex mu_;
+    std::deque<std::string> outbox_;
+    bool write_in_flight_ = false;
+    bool closed_ = false;
+    std::function<void(const std::shared_ptr<MCPRouteHandlers::SSEStreamBase>&)> on_closed_;
+};
+
+}  // namespace
+
+MCPRouteHandlers::~MCPRouteHandlers() {
+    shutdown();
+}
+
+void MCPRouteHandlers::shutdown() {
+    if (alive_flag_) {
+        alive_flag_->store(false, std::memory_order_release);
+    }
+    if (session_manager_) {
+        session_manager_->shutdownSSE();
+    }
+    std::vector<std::shared_ptr<SSEStreamBase>> snapshot;
+    {
+        std::lock_guard<std::mutex> lock(sse_streams_mu_);
+        snapshot.reserve(active_sse_streams_.size());
+        for (const auto& s : active_sse_streams_) {
+            snapshot.push_back(s);
+        }
+    }
+    for (const auto& s : snapshot) {
+        s->requestClose();
+    }
+    std::unique_lock<std::mutex> lock(sse_streams_mu_);
+    sse_streams_cv_.wait_for(lock, std::chrono::milliseconds(1000), [&] {
+        return active_sse_streams_.empty();
+    });
+}
+
+void MCPRouteHandlers::onEndpointsChanged() {
+    ensureEntitiesFresh();
+}
 
 void MCPRouteHandlers::registerRoutes(flapi::FlapiApp& app, int port, bool service_routes) {
     port_ = port; // Update port if provided
@@ -789,13 +1081,108 @@ void MCPRouteHandlers::registerRoutes(flapi::FlapiApp& app, int port, bool servi
         });
     }
 
-    // GET on the MCP endpoint would be the legacy SSE stream, which flAPI does
-    // not implement; the 2026-07-28 transport also removed it. Respond 405.
-    const auto handle_get = []() -> crow::response {
-            crow::response resp(405);
-            resp.set_header("Allow", "POST, DELETE");
-            return resp;
-        };
+    // GET on the MCP endpoint opens a server-to-client SSE stream when the
+    // client sends `Accept: text/event-stream`; without it, respond 405.
+    const auto handle_get = [this, &app](const crow::request& req, crow::response& res) {
+        if (!acceptsEventStream(req.get_header_value("Accept"))) {
+            res = crow::response(405);
+            res.set_header("Allow", "POST, DELETE");
+            res.end();
+            return;
+        }
+
+        const bool mcp_auth_enabled = config_manager_ && config_manager_->getMCPConfig().auth.enabled;
+        if (mcp_auth_enabled && auth_handler_) {
+            auto auth_context = auth_handler_->authenticate(req);
+            if (!auth_context) {
+                CROW_LOG_WARNING << "MCP SSE stream rejected: authentication required";
+                notifyAuthFailed(req);
+                res = crow::response(401, mcpAuthFailureError(req, "SSE stream"));
+                res.set_header("Content-Type", "application/json");
+                res.set_header("WWW-Authenticate", buildWwwAuthenticate(req, /*insufficient_scope=*/false));
+                res.end();
+                return;
+            }
+        }
+
+        auto session_id = extractSessionIdFromRequest(req);
+        if (session_id && session_manager_) {
+            if (!session_manager_->isSessionValid(*session_id)) {
+                res = crow::response(404, formatJsonRpcError(-32000, "Session not found or expired"));
+                res.set_header("Content-Type", "application/json");
+                res.end();
+                return;
+            }
+            session_manager_->updateSessionActivity(*session_id);
+        }
+
+        if (app.ssl_used() || !req.io_context || !res.connection_keepalive || !session_manager_) {
+            res = crow::response(405);
+            res.set_header("Allow", "POST, DELETE");
+            res.end();
+            return;
+        }
+
+        auto conn = std::static_pointer_cast<CrowTcpConnection>(res.connection_keepalive);
+        std::ostringstream hdr;
+        hdr << "HTTP/1.1 200 OK\r\n"
+            << "Content-Type: text/event-stream\r\n"
+            << "Cache-Control: no-cache\r\n"
+            << "Connection: close\r\n"
+            << "X-Accel-Buffering: no\r\n";
+        if (session_id) {
+            hdr << "Mcp-Session-Id: " << *session_id << "\r\n";
+        }
+        if (const auto* rc = RequestContextScope::current()) {
+            hdr << "X-Request-Id: " << rc->requestIdView() << "\r\n";
+        }
+        if (config_manager_) {
+            const auto& cors_cfg = config_manager_->getCorsConfig();
+            const std::string origin = req.get_header_value("Origin");
+            const auto allowed_origin = CorsPolicy{}.resolveAllowedOrigin(origin, cors_cfg.allow_origins);
+            if (allowed_origin) {
+                hdr << "Access-Control-Allow-Origin: " << *allowed_origin << "\r\n";
+            }
+        }
+        hdr << "\r\n: connected\n\n";
+
+        auto stream = std::make_shared<SSEConnectionStream>(
+            req.io_context,
+            std::move(conn),
+            &res,
+            session_manager_,
+            [this](const std::shared_ptr<SSEStreamBase>& finished) {
+                std::lock_guard<std::mutex> lock(sse_streams_mu_);
+                active_sse_streams_.erase(finished);
+                if (active_sse_streams_.empty()) {
+                    sse_streams_cv_.notify_all();
+                }
+            });
+
+        {
+            std::lock_guard<std::mutex> lock(sse_streams_mu_);
+            active_sse_streams_.insert(stream);
+        }
+
+        if (!stream->start(session_id.value_or(""), hdr.str())) {
+            {
+                std::lock_guard<std::mutex> lock(sse_streams_mu_);
+                active_sse_streams_.erase(stream);
+            }
+            res = crow::response(503, "Server is shutting down");
+            res.set_header("Content-Type", "text/plain");
+            res.end();
+            return;
+        }
+
+        // Release stall-tracking and IO-thread ambient context now that this
+        // long-lived SSE stream owns the socket asynchronously.
+        auto& mw = app.get_context<RequestContextMiddleware>(req);
+        InFlightRegistry::end(mw.in_flight_slot);
+        mw.in_flight_slot = static_cast<std::size_t>(-1);
+        RequestContextScope::clearIf(&mw.rc);
+        mw.span.suspendActivation();
+    };
 
     // MCP session cleanup endpoint (DELETE request to close session)
     const auto handle_delete = [this](const crow::request& req) -> crow::response {
@@ -857,7 +1244,7 @@ void MCPRouteHandlers::registerRoutes(flapi::FlapiApp& app, int port, bool servi
     }
 
     // Try to refresh MCP entities now that configuration should be loaded
-    refreshMCPEntities();
+    discoverMCPEntitiesImpl(/*notify_changes=*/false);
 
     CROW_LOG_INFO << "MCP routes registered with application";
 }
@@ -967,7 +1354,7 @@ std::string MCPRouteHandlers::getCachedOutputSchema(const std::string& tool_name
 void MCPRouteHandlers::refreshMCPEntities() {
     try {
         // Clears learned output schemas and bumps the cursor generation too.
-        discoverMCPEntitiesImpl();
+        discoverMCPEntitiesImpl(/*notify_changes=*/true);
     } catch (const std::exception& e) {
         CROW_LOG_WARNING << "Failed to refresh MCP entities: " << e.what();
         CROW_LOG_DEBUG << "Continuing with existing MCP definitions";
@@ -1294,73 +1681,109 @@ std::vector<crow::json::wvalue> MCPRouteHandlers::getResourceDefinitionsFromConf
     return getResourceDefinitionsImpl();
 }
 
-void MCPRouteHandlers::discoverMCPEntitiesImpl() const {
+void MCPRouteHandlers::discoverMCPEntitiesImpl(bool notify_changes) const {
     CROW_LOG_DEBUG << "Starting MCP entity discovery...";
-    // Held for the whole rebuild, so two concurrent rediscoveries cannot finish
-    // out of order (an older snapshot's lists overwriting a newer one's), and a
-    // reader never sees a half-built list: the new lists are built aside and
-    // swapped in in one step.
-    std::lock_guard<std::mutex> lock(state_mutex_);
-
-    std::vector<crow::json::wvalue> tools;
-    std::vector<crow::json::wvalue> resources;
-
-    // The live table, not this thread's pinned one: a message pinned before a
-    // reload must not rebuild the shared lists from the table it replaced.
-    // Taken under state_mutex_, so the lists only ever move forward.
-    auto endpoints = config_manager_->liveEndpointsSnapshot();
-    CROW_LOG_DEBUG << "Found " << endpoints->size() << " total endpoints in config manager";
-
-    for (const auto& endpoint : *endpoints) {
-        if (endpoint.isMCPTool()) {
-            CROW_LOG_DEBUG << "Adding MCP tool: " << (endpoint.mcp_tool ? endpoint.mcp_tool->name : "null");
-            tools.push_back(endpointToMCPToolDefinition(endpoint));
-        }
-        // A uri-templated resource has no concrete uri to read: its flapi://<name>
-        // 404s. It is advertised in resources/templates/list only.
-        if (endpoint.isMCPResource() && endpoint.mcp_resource->uri_template.empty()) {
-            CROW_LOG_DEBUG << "Adding MCP resource: " << (endpoint.mcp_resource ? endpoint.mcp_resource->name : "null");
-            resources.push_back(endpointToMCPResourceDefinition(endpoint));
-        }
-    }
-
-    // Add the flapi_* config-service tools (independent of endpoints).
-    if (config_tool_adapter_) {
-        try {
-            auto config_tools = config_tool_adapter_->getRegisteredTools();
-            for (const auto& tool : config_tools) {
-                // Built as JSON, not concatenated into a literal. A name or
-                // description containing a quote or backslash made
-                // crow::json::load fail and the tool vanish from tools/list -
-                // fail-open by omission, the same shape this release has
-                // been closing elsewhere.
-                crow::json::wvalue tool_def;
-                tool_def["name"] = tool.name;
-                tool_def["description"] = tool.description;
-                tool_def["inputSchema"] = crow::json::load(tool.input_schema.dump());
-                tool_def["outputSchema"] = crow::json::load(tool.output_schema.dump());
-                tools.push_back(std::move(tool_def));
-            }
-            CROW_LOG_DEBUG << "Loaded " << config_tools.size() << " config tools";
-        } catch (const std::exception& e) {
-            CROW_LOG_WARNING << "Failed to load config tools: " << e.what();
-        }
-    }
-
-    tool_definitions_ = std::move(tools);
-    resource_definitions_ = std::move(resources);
+    bool tools_changed = false;
+    bool resources_changed = false;
+    bool prompts_changed = false;
     {
-        std::lock_guard<std::mutex> schema_lock(output_schema_mu_);
-        output_schema_cache_.clear();  // a tool's result shape may have changed
-        output_schema_snapshot_ = endpoints;
-    }
-    discovered_snapshot_ = std::move(endpoints);
-    // Invalidate outstanding pagination cursors: a cursor minted against the
-    // previous list must not silently page over a changed one.
-    entity_generation_.fetch_add(1, std::memory_order_relaxed);
+        // Held for the whole rebuild, so two concurrent rediscoveries cannot finish
+        // out of order (an older snapshot's lists overwriting a newer one's), and a
+        // reader never sees a half-built list: the new lists are built aside and
+        // swapped in in one step.
+        std::lock_guard<std::mutex> lock(state_mutex_);
 
-    CROW_LOG_INFO << "Discovered " << tool_definitions_.size() << " MCP tools and "
-                   << resource_definitions_.size() << " MCP resources";
+        std::vector<crow::json::wvalue> tools;
+        std::vector<crow::json::wvalue> resources;
+        std::vector<std::string> new_tool_sigs;
+        std::vector<std::string> new_resource_sigs;
+        std::vector<std::string> new_prompt_sigs;
+
+        // The live table, not this thread's pinned one: a message pinned before a
+        // reload must not rebuild the shared lists from the table it replaced.
+        // Taken under state_mutex_, so the lists only ever move forward.
+        auto endpoints = config_manager_->liveEndpointsSnapshot();
+        CROW_LOG_DEBUG << "Found " << endpoints->size() << " total endpoints in config manager";
+
+        for (const auto& endpoint : *endpoints) {
+            if (endpoint.isMCPTool()) {
+                CROW_LOG_DEBUG << "Adding MCP tool: " << (endpoint.mcp_tool ? endpoint.mcp_tool->name : "null");
+                auto def = endpointToMCPToolDefinition(endpoint);
+                new_tool_sigs.push_back(def.dump());
+                tools.push_back(std::move(def));
+            }
+            if (endpoint.isMCPResource()) {
+                if (endpoint.mcp_resource->uri_template.empty()) {
+                    CROW_LOG_DEBUG << "Adding MCP resource: " << (endpoint.mcp_resource ? endpoint.mcp_resource->name : "null");
+                    auto def = endpointToMCPResourceDefinition(endpoint);
+                    new_resource_sigs.push_back(def.dump());
+                    resources.push_back(std::move(def));
+                } else {
+                    new_resource_sigs.push_back(
+                        endpoint.mcp_resource->name + "|" +
+                        endpoint.mcp_resource->uri_template + "|" +
+                        endpoint.mcp_resource->description + "|" +
+                        endpoint.mcp_resource->mime_type);
+                }
+            }
+            if (endpoint.isMCPPrompt()) {
+                new_prompt_sigs.push_back(endpointToMCPPromptDefinition(endpoint).dump());
+            }
+        }
+
+        // Add the flapi_* config-service tools (independent of endpoints).
+        if (config_tool_adapter_) {
+            try {
+                auto config_tools = config_tool_adapter_->getRegisteredTools();
+                for (const auto& tool : config_tools) {
+                    crow::json::wvalue tool_def;
+                    tool_def["name"] = tool.name;
+                    tool_def["description"] = tool.description;
+                    tool_def["inputSchema"] = crow::json::load(tool.input_schema.dump());
+                    tool_def["outputSchema"] = crow::json::load(tool.output_schema.dump());
+                    new_tool_sigs.push_back(tool_def.dump());
+                    tools.push_back(std::move(tool_def));
+                }
+                CROW_LOG_DEBUG << "Loaded " << config_tools.size() << " config tools";
+            } catch (const std::exception& e) {
+                CROW_LOG_WARNING << "Failed to load config tools: " << e.what();
+            }
+        }
+
+        tools_changed = notify_changes && (new_tool_sigs != tool_signatures_);
+        resources_changed = notify_changes && (new_resource_sigs != resource_signatures_);
+        prompts_changed = notify_changes && (new_prompt_sigs != prompt_signatures_);
+
+        tool_definitions_ = std::move(tools);
+        resource_definitions_ = std::move(resources);
+        tool_signatures_ = std::move(new_tool_sigs);
+        resource_signatures_ = std::move(new_resource_sigs);
+        prompt_signatures_ = std::move(new_prompt_sigs);
+        {
+            std::lock_guard<std::mutex> schema_lock(output_schema_mu_);
+            output_schema_cache_.clear();  // a tool's result shape may have changed
+            output_schema_snapshot_ = endpoints;
+        }
+        discovered_snapshot_ = std::move(endpoints);
+        // Invalidate outstanding pagination cursors: a cursor minted against the
+        // previous list must not silently page over a changed one.
+        entity_generation_.fetch_add(1, std::memory_order_relaxed);
+
+        CROW_LOG_INFO << "Discovered " << tool_definitions_.size() << " MCP tools and "
+                       << resource_definitions_.size() << " MCP resources";
+    }
+
+    if (session_manager_) {
+        if (tools_changed) {
+            session_manager_->broadcastSSENotification("notifications/tools/list_changed");
+        }
+        if (resources_changed) {
+            session_manager_->broadcastSSENotification("notifications/resources/list_changed");
+        }
+        if (prompts_changed) {
+            session_manager_->broadcastSSENotification("notifications/prompts/list_changed");
+        }
+    }
 }
 
 void MCPRouteHandlers::ensureEntitiesFresh() const {
@@ -1371,17 +1794,8 @@ void MCPRouteHandlers::ensureEntitiesFresh() const {
             return;
         }
     }
-    // The table changed since tools/list was last built: an endpoint was
-    // created, updated, deleted or reloaded. These lists were built once at
-    // startup, so after a reload tools/list kept the old description and
-    // schema, and resources/list never showed a resource added at runtime.
-    //
-    // There is no notifications/tools/list_changed to send: flAPI has no
-    // server-to-client stream and advertises listChanged: false. Clients see
-    // the change on their next list call, and an old pagination cursor is
-    // rejected because the generation moves.
     try {
-        discoverMCPEntitiesImpl();
+        discoverMCPEntitiesImpl(/*notify_changes=*/true);
     } catch (const std::exception& e) {
         CROW_LOG_WARNING << "Failed to refresh MCP entities: " << e.what();
     }
@@ -1866,12 +2280,12 @@ MCPResponse MCPRouteHandlers::handleServerDiscoverRequest(const MCPRequest& requ
         }
         result["supportedVersions"] = std::move(versions);
 
-        // Honest capabilities: no listChanged transport; advertise the Tasks
+        // Advertise listChanged: true (pushed over GET SSE) and the Tasks
         // extension so clients can opt into asynchronous tool execution.
-        result["capabilities"]["tools"]["listChanged"] = false;
+        result["capabilities"]["tools"]["listChanged"] = true;
         result["capabilities"]["resources"]["subscribe"] = false;
-        result["capabilities"]["resources"]["listChanged"] = false;
-        result["capabilities"]["prompts"]["listChanged"] = false;
+        result["capabilities"]["resources"]["listChanged"] = true;
+        result["capabilities"]["prompts"]["listChanged"] = true;
         result["capabilities"]["completions"] = crow::json::wvalue::object();
         result["capabilities"]["extensions"][flapi::mcp::constants::EXTENSION_TASKS] =
             crow::json::wvalue::object();
@@ -2063,18 +2477,15 @@ MCPResponse MCPRouteHandlers::handleInitializeRequest(const MCPRequest& request,
         crow::json::wvalue result;
         result["protocolVersion"] = negotiated_version;
         result["capabilities"] = crow::json::wvalue();
-        // listChanged is advertised as false: flAPI has no server→client
-        // notification transport (no SSE/GET stream), so it never emits
-        // notifications/tools/list_changed et al. Advertising true while never
-        // emitting misleads clients into caching-with-invalidation they will
-        // never receive. Honest capability = false.
+        // listChanged is advertised as true: flAPI streams server-initiated
+        // notifications/*/list_changed over GET SSE (`Accept: text/event-stream`).
         result["capabilities"]["tools"] = crow::json::wvalue();
-        result["capabilities"]["tools"]["listChanged"] = false;
+        result["capabilities"]["tools"]["listChanged"] = true;
         result["capabilities"]["resources"] = crow::json::wvalue();
         result["capabilities"]["resources"]["subscribe"] = false;
-        result["capabilities"]["resources"]["listChanged"] = false;
+        result["capabilities"]["resources"]["listChanged"] = true;
         result["capabilities"]["prompts"] = crow::json::wvalue();
-        result["capabilities"]["prompts"]["listChanged"] = false;
+        result["capabilities"]["prompts"]["listChanged"] = true;
         result["capabilities"]["logging"] = crow::json::wvalue::object();  // NEW in 2025-11-25; must serialize as {} — null fails strict client schema validation (#100)
         result["serverInfo"]["name"] = server_info_.name;
         result["serverInfo"]["version"] = server_info_.version;

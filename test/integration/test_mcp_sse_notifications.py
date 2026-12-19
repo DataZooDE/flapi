@@ -219,13 +219,19 @@ class TestMcpSseNotifications:
         disc = _rpc(
             base_url,
             "server/discover",
-            {"_meta": {"protocolVersion": "2026-07-28", "clientCapabilities": {}}},
+            {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                }
+            },
             headers={
                 "MCP-Protocol-Version": "2026-07-28",
                 "Mcp-Method": "server/discover",
             },
         )
         assert disc.status_code == 200, disc.text
+        assert "result" in disc.json(), disc.text
         dcaps = disc.json()["result"]["capabilities"]
         assert dcaps["tools"]["listChanged"] is True
         assert dcaps["resources"]["listChanged"] is True
@@ -291,13 +297,14 @@ class TestMcpSseNotifications:
                     "connection: [inmem]\n"
                 )
             cfg_headers = {"X-Config-Token": CONFIG_TOKEN}
+            beta_yaml = os.path.join(sqls, "beta.yaml")
             rel = requests.post(
-                f"{base_url}/api/v1/_config/endpoints/reload",
+                f"{base_url}/api/v1/_config/endpoints/reload-file",
                 headers=cfg_headers,
-                params={"file": os.path.join(sqls, "beta.yaml")},
+                json={"file": beta_yaml},
                 timeout=10,
             )
-            assert rel.status_code == 200, rel.text
+            assert rel.status_code in (200, 201), rel.text
 
             deadline = time.time() + 2.0
             got_create = False
@@ -315,7 +322,41 @@ class TestMcpSseNotifications:
             names = [tool["name"] for tool in tools_res["result"]["tools"]]
             assert "beta_tool" in names
 
-            # 2. Delete the endpoint via Config Service -> another list_changed
+            # 2. Update the MCP tool description on disk & reload -> another list_changed
+            with open(beta_yaml, "w") as f:
+                f.write(
+                    "url-path: /beta\n"
+                    "method: GET\n"
+                    "mcp-tool:\n"
+                    "  name: beta_tool\n"
+                    "  description: Updated beta description\n"
+                    "template-source: beta.sql\n"
+                    "connection: [inmem]\n"
+                )
+            upd = requests.post(
+                f"{base_url}/api/v1/_config/endpoints/-beta/reload",
+                headers=cfg_headers,
+                timeout=10,
+            )
+            assert upd.status_code == 200, upd.text
+
+            deadline = time.time() + 2.0
+            got_update = False
+            while time.time() < deadline:
+                try:
+                    msg = ev_q.get(timeout=0.2)
+                    if msg.get("method") == "notifications/tools/list_changed":
+                        got_update = True
+                        break
+                except queue.Empty:
+                    pass
+            assert got_update, "Expected notifications/tools/list_changed after update/reload"
+
+            tools_upd = _rpc(base_url, "tools/list", headers={"Mcp-Session-Id": sid}).json()
+            beta_def = next(t for t in tools_upd["result"]["tools"] if t["name"] == "beta_tool")
+            assert beta_def["description"] == "Updated beta description"
+
+            # 3. Delete the endpoint via Config Service -> another list_changed
             del_res = requests.delete(
                 f"{base_url}/api/v1/_config/endpoints/-beta",
                 headers=cfg_headers,

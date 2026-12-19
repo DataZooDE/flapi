@@ -1187,6 +1187,9 @@ void APIServer::stop() {
             }
         }
         heartbeatWorker->stop();
+        if (mcpRouteHandlers) {
+            mcpRouteHandlers->shutdown();
+        }
 
     // Before app.stop(), not after. The pool's shutdown drains rather than
     // drops, and that promise is only worth anything while the io_services

@@ -170,14 +170,15 @@ mcp:
 
 > MCP has no port or host of its own: it shares the HTTP server's port and host
 > (`http-port`, `-p/--port`/`FLAPI_PORT`, `--host`/`FLAPI_HOST`). `listChanged` is
-> always advertised as `false` — flAPI has no server-to-client notification
-> transport. The lists themselves are current: `tools/list`, `resources/list` and
-> `prompts/list` are rebuilt on every endpoint change (create, update, delete,
-> reload; through REST or the `flapi_*` tools), so a client sees the change on its
-> next list call without a restart. Pagination cursors issued before a change are
-> rejected; start the listing again. The keys `mcp.port`, `mcp.host` and
-> `mcp.allow-list-changed-notifications` never took effect; flAPI now warns when
-> any of them is set.
+> advertised as `true`: `tools/list`, `resources/list` and `prompts/list` are
+> rebuilt on every endpoint change (create, update, delete, reload; through REST,
+> `Embedder::reloadEndpoints`, or the `flapi_*` tools), and connected SSE clients
+> (`GET /mcp` / `GET /mcp/jsonrpc` with `Accept: text/event-stream`) receive
+> `notifications/tools/list_changed` (or the resources/prompts equivalent).
+> Pagination cursors issued before a change are rejected; start the listing
+> again. The keys `mcp.port`, `mcp.host` and
+> `mcp.allow-list-changed-notifications` are ignored (flAPI warns when any of
+> them is set).
 
 #### Configuration Tools Availability
 
@@ -239,9 +240,9 @@ curl -X POST http://localhost:8080/mcp/jsonrpc \
   "result": {
     "protocolVersion": "2025-11-25",
     "capabilities": {
-      "tools": { "listChanged": false },
-      "resources": { "subscribe": false, "listChanged": false },
-      "prompts": { "listChanged": false },
+      "tools": { "listChanged": true },
+      "resources": { "subscribe": false, "listChanged": true },
+      "prompts": { "listChanged": true },
       "logging": {}
     },
     "serverInfo": {
@@ -438,9 +439,9 @@ Establishes a new MCP session and negotiates capabilities.
   "result": {
     "protocolVersion": "2025-11-25",
     "capabilities": {
-      "tools": { "listChanged": false },
-      "resources": { "subscribe": false, "listChanged": false },
-      "prompts": { "listChanged": false },
+      "tools": { "listChanged": true },
+      "resources": { "subscribe": false, "listChanged": true },
+      "prompts": { "listChanged": true },
       "logging": {}
     },
     "serverInfo": {
@@ -1730,8 +1731,9 @@ integers compare numerically. A missing required header or a mismatch is
 
 On the modern path flAPI never mints or echoes `Mcp-Session-Id` and ignores any
 inbound one. `ping` and `logging/setLevel` are removed (`-32601`); `GET`
-`/mcp/jsonrpc` returns `405`. The legacy path keeps sessions, `ping`,
-`logging/setLevel` and `initialize`.
+`/mcp/jsonrpc` returns `405` unless `Accept: text/event-stream` is sent (which
+opens the server-to-client SSE notification stream). The legacy path keeps
+sessions, `ping`, `logging/setLevel` and `initialize`.
 
 ### 11.6 OAuth discovery (RFC 9728)
 
@@ -1819,7 +1821,7 @@ visible to every intermediary.
   `nextCursor` on the list methods; a cursor minted before a config reload is
   rejected with `-32602`.
 - **Notifications:** a JSON-RPC request with no `id` gets HTTP 202 and no body.
-- **`listChanged`** is advertised as `false` (flAPI has no notification transport).
+- **`listChanged`** is advertised as `true`: clients holding an SSE stream (`GET /mcp` or `GET /mcp/jsonrpc` with `Accept: text/event-stream`) receive `notifications/tools/list_changed`, `notifications/resources/list_changed`, and `notifications/prompts/list_changed` when endpoints are created, updated, deleted, or reloaded.
 - **`completion/complete`** results are wrapped under a `completion` key.
 - **Resource templates:** `mcp-resource.uri-template` (e.g. `flapi://customers/{id}`)
   exposes a resource in `resources/templates/list` (and not in `resources/list`) and
