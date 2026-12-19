@@ -99,5 +99,96 @@ TEST_CASE("MCPSessionManager: the defaults are a 30 minute idle timeout and 1000
     REQUIRE(manager.getMaxSessions() == 1000);
 }
 
+TEST_CASE("MCPSessionManager: SSE subscribe, broadcast, and dead-client cleanup (#232)", "[mcp][session][sse]") {
+    MCPSessionManager manager;
+    std::atomic<int> wakes{0};
+    auto sub1 = manager.subscribeSSE("sess-1", [&] { ++wakes; });
+    auto sub2 = manager.subscribeSSE("sess-2", [&] { ++wakes; });
+    REQUIRE(sub1 > 0);
+    REQUIRE(sub2 > 0);
+    REQUIRE(manager.getSSESubscriberCount() == 2);
+
+    const auto sent = manager.broadcastSSENotification("notifications/tools/list_changed");
+    REQUIRE(sent == 2);
+    REQUIRE(wakes.load() >= 2);
+
+    std::string frame1;
+    std::string frame2;
+    REQUIRE(manager.popSSEEvent(sub1, frame1, 200ms));
+    REQUIRE(manager.popSSEEvent(sub2, frame2, 200ms));
+    REQUIRE(frame1.find("\"jsonrpc\":\"2.0\"") != std::string::npos);
+    REQUIRE(frame1.find("\"method\":\"notifications/tools/list_changed\"") != std::string::npos);
+    REQUIRE(frame1.find("data: ") != std::string::npos);
+    REQUIRE(frame1.find("\n\n") != std::string::npos);
+    REQUIRE(frame1 == frame2);
+
+    // Session-targeted notification only reaches matching subscriber
+    REQUIRE(manager.sendSSENotificationToSession("sess-1", "notifications/resources/list_changed") == 1);
+    REQUIRE(manager.popSSEEvent(sub1, frame1, 200ms));
+    REQUIRE(frame1.find("notifications/resources/list_changed") != std::string::npos);
+    REQUIRE_FALSE(manager.tryPopSSEEvent(sub2).has_value());
+
+    // Unsubscribing cleans up the subscriber immediately
+    manager.unsubscribeSSE(sub1);
+    REQUIRE(manager.getSSESubscriberCount() == 1);
+
+    // Removing a session closes and removes its SSE subscribers
+    manager.removeSession("sess-2");
+    REQUIRE(manager.getSSESubscriberCount() == 0);
+}
+
+TEST_CASE("MCPSessionManager: SSE bounded queue enforces backpressure (#232)", "[mcp][session][sse]") {
+    MCPSessionManager manager;
+    auto sub = manager.subscribeSSE("", {}, /*max_queue_size=*/3);
+    REQUIRE(sub > 0);
+
+    for (int i = 0; i < 6; ++i) {
+        manager.broadcastSSENotification("notifications/tools/list_changed",
+                                           "{\"seq\":" + std::to_string(i) + "}");
+    }
+
+    std::vector<std::string> frames;
+    while (auto f = manager.tryPopSSEEvent(sub)) {
+        frames.push_back(*f);
+    }
+    REQUIRE(frames.size() == 3);
+    // Oldest frames dropped; newest retained
+    REQUIRE(frames.front().find("\"seq\":3") != std::string::npos);
+    REQUIRE(frames.back().find("\"seq\":5") != std::string::npos);
+}
+
+TEST_CASE("MCPSessionManager: SSE keepalive and shutdown wakeup (#232)", "[mcp][session][sse]") {
+    MCPSessionManager manager;
+    auto sub = manager.subscribeSSE("sess-keepalive");
+    REQUIRE(sub > 0);
+
+    REQUIRE(manager.broadcastSSEKeepAlive() == 1);
+    std::string ka;
+    REQUIRE(manager.popSSEEvent(sub, ka, 200ms));
+    REQUIRE(ka == ": keepalive\n\n");
+
+    // Blocking waiter must wake immediately on shutdownSSE()
+    std::atomic<bool> waiter_returned{false};
+    std::atomic<bool> popped{true};
+    std::thread waiter([&] {
+        std::string unused;
+        popped = manager.popSSEEvent(sub, unused, 5000ms);
+        waiter_returned = true;
+    });
+
+    std::this_thread::sleep_for(30ms);
+    const auto t0 = std::chrono::steady_clock::now();
+    manager.shutdownSSE();
+    waiter.join();
+    const auto elapsed = std::chrono::steady_clock::now() - t0;
+
+    REQUIRE(waiter_returned.load());
+    REQUIRE_FALSE(popped.load());
+    REQUIRE(elapsed < 1000ms);
+    REQUIRE(manager.getSSESubscriberCount() == 0);
+    // Subscriptions after shutdown are refused
+    REQUIRE(manager.subscribeSSE("after-stop") == 0);
+}
+
 }  // namespace test
 }  // namespace flapi
