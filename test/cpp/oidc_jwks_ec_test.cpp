@@ -1,8 +1,19 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include <atomic>
+#include <barrier>
+#include <chrono>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
+#include <vector>
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #include <openssl/bn.h>
 #include <openssl/core_names.h>
@@ -10,6 +21,7 @@
 #include <openssl/evp.h>
 #include <openssl/rsa.h>
 
+#include "oidc_auth_handler.hpp"
 #include "oidc_jwks_manager.hpp"
 
 using namespace flapi;
@@ -326,4 +338,179 @@ TEST_CASE("only canonical unpadded base64url passes", "[oidc][jwks][security]") 
         std::string raw(n, '\xff');
         CHECK(IsCanonicalBase64Url(b64url(raw)));
     }
+}
+
+namespace {
+
+class CountingJwksServer {
+public:
+    explicit CountingJwksServer(std::string jwks_body) : body_(std::move(jwks_body)) {
+        listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+        REQUIRE(listen_fd_ >= 0);
+        int opt = 1;
+        ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        REQUIRE(::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        REQUIRE(::listen(listen_fd_, 64) == 0);
+
+        socklen_t len = sizeof(addr);
+        REQUIRE(::getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+        port_ = ntohs(addr.sin_port);
+
+        thread_ = std::thread([this]() { serveLoop(); });
+    }
+
+    ~CountingJwksServer() {
+        stop_ = true;
+        if (listen_fd_ >= 0) {
+            ::shutdown(listen_fd_, SHUT_RDWR);
+            ::close(listen_fd_);
+        }
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+    }
+
+    std::string url() const {
+        return "http://127.0.0.1:" + std::to_string(port_) + "/jwks";
+    }
+
+    int fetches() const {
+        return fetches_.load();
+    }
+
+    void setBody(std::string new_body) {
+        std::lock_guard<std::mutex> lock(body_mu_);
+        body_ = std::move(new_body);
+    }
+
+private:
+    void serveLoop() {
+        while (!stop_) {
+            sockaddr_in client{};
+            socklen_t len = sizeof(client);
+            int fd = ::accept(listen_fd_, reinterpret_cast<sockaddr*>(&client), &len);
+            if (fd < 0) {
+                break;
+            }
+            char buf[2048];
+            ::recv(fd, buf, sizeof(buf), 0);
+            fetches_.fetch_add(1);
+            std::string body_copy;
+            {
+                std::lock_guard<std::mutex> lock(body_mu_);
+                body_copy = body_;
+            }
+            std::string resp =
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: application/json\r\n"
+                "Content-Length: " + std::to_string(body_copy.size()) + "\r\n"
+                "Connection: close\r\n\r\n" + body_copy;
+            ::send(fd, resp.data(), resp.size(), 0);
+            ::close(fd);
+        }
+    }
+
+    int listen_fd_ = -1;
+    uint16_t port_ = 0;
+    std::atomic<bool> stop_{false};
+    std::atomic<int> fetches_{0};
+    std::mutex body_mu_;
+    std::string body_;
+    std::thread thread_;
+};
+
+std::string signEs256Jwt(EVP_PKEY* key, const std::string& header_json,
+                         const std::string& payload_json) {
+    const std::string signing_input = b64url(header_json) + "." + b64url(payload_json);
+    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+    REQUIRE(ctx != nullptr);
+    REQUIRE(EVP_DigestSignInit(ctx, nullptr, EVP_sha256(), nullptr, key) == 1);
+    size_t sig_len = 0;
+    REQUIRE(EVP_DigestSign(ctx, nullptr, &sig_len,
+                           reinterpret_cast<const unsigned char*>(signing_input.data()),
+                           signing_input.size()) == 1);
+    std::vector<unsigned char> der(sig_len);
+    REQUIRE(EVP_DigestSign(ctx, der.data(), &sig_len,
+                           reinterpret_cast<const unsigned char*>(signing_input.data()),
+                           signing_input.size()) == 1);
+    EVP_MD_CTX_free(ctx);
+
+    const unsigned char* p = der.data();
+    ECDSA_SIG* sig = d2i_ECDSA_SIG(nullptr, &p, static_cast<long>(sig_len));
+    REQUIRE(sig != nullptr);
+    const BIGNUM* r = nullptr;
+    const BIGNUM* s = nullptr;
+    ECDSA_SIG_get0(sig, &r, &s);
+    std::string raw(64, '\0');
+    REQUIRE(BN_bn2binpad(r, reinterpret_cast<unsigned char*>(raw.data()), 32) == 32);
+    REQUIRE(BN_bn2binpad(s, reinterpret_cast<unsigned char*>(raw.data() + 32), 32) == 32);
+    ECDSA_SIG_free(sig);
+    return signing_input + "." + b64url(raw);
+}
+
+}  // namespace
+
+TEST_CASE("unknown kid refreshes JWKS once per cooldown window across concurrent and sequential calls",
+          "[oidc][jwks][cooldown][hardening]") {
+    Pkey k1(EVP_EC_gen("P-256"));
+    CountingJwksServer server(jwks(ecJwk(k1.p, "known-1", "P-256", 32)));
+    OIDCJWKSManager mgr;
+
+    constexpr int kThreads = 20;
+    std::barrier start(kThreads);
+    std::vector<std::thread> threads;
+    for (int i = 0; i < kThreads; ++i) {
+        threads.emplace_back([&]() {
+            start.arrive_and_wait();
+            auto res = mgr.getKey("unknown-kid", JwsAlgorithm::ES256, server.url());
+            CHECK(res.status == OIDCJWKSManager::KeyLookup::Status::NotFound);
+        });
+    }
+    for (auto& t : threads) {
+        t.join();
+    }
+
+    // Immediate sequential retries for other unknown kids must also respect the cooldown.
+    for (int i = 0; i < 5; ++i) {
+        auto res = mgr.getKey("unknown-kid-" + std::to_string(i), JwsAlgorithm::ES256, server.url());
+        CHECK(res.status == OIDCJWKSManager::KeyLookup::Status::NotFound);
+    }
+
+    REQUIRE(server.fetches() == 1);
+}
+
+TEST_CASE("OIDCAuthHandler normalizes issuer trailing slash and resolves dotted flat roles-claim",
+          "[oidc][claims][hardening]") {
+    Pkey k1(EVP_EC_gen("P-256"));
+    CountingJwksServer server(jwks(ecJwk(k1.p, "k1", "P-256", 32)));
+
+    auto cache = std::make_shared<OIDCIssuerCache>(24);
+    OIDCProviderMetadata meta;
+    meta.issuer = "https://tenant.auth0.com/";
+    meta.jwks_uri = server.url();
+    cache->metadata = meta;
+
+    OIDCAuthHandler::Config cfg;
+    cfg.issuer_url = "https://tenant.auth0.com";  // no trailing slash
+    cfg.client_id = "my-client";
+    cfg.roles_claim = "https://app.example.com/roles";
+    cfg.verify_expiration = false;
+
+    OIDCAuthHandler handler(cfg, cache);
+
+    const std::string hdr = R"({"alg":"ES256","typ":"JWT","kid":"k1"})";
+    const std::string payload =
+        R"({"iss":"https://tenant.auth0.com/","sub":"auth0|123","aud":"my-client",)"
+        R"("https://app.example.com/roles":["admin","writer"]})";
+    const std::string token = signEs256Jwt(k1.p, hdr, payload);
+
+    auto claims = handler.validateToken(token);
+    REQUIRE(claims.has_value());
+    REQUIRE(claims->subject == "auth0|123");
+    REQUIRE(claims->roles == std::vector<std::string>{"admin", "writer"});
 }

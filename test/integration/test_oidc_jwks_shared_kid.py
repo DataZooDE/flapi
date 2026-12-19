@@ -90,6 +90,7 @@ class Issuer:
         # Counted under a lock: the handler threads run concurrently, and a lost
         # increment would hide a second discovery.
         self.discovery_fetches = 0
+        self.jwks_fetches = 0
         self._count_lock = threading.Lock()
         issuer = self
 
@@ -106,6 +107,7 @@ class Issuer:
                             "subject_types_supported": ["public"],
                             "id_token_signing_alg_values_supported": ["RS256", "ES256"]}
                 elif self.path == "/jwks":
+                    issuer.jwks_fetches += 1
                     body = {"keys": [k.jwk() for k in issuer.keys]}
                 else:
                     self.send_error(404)
@@ -308,3 +310,34 @@ def test_concurrent_first_requests_share_one_discovery(issuer, surface):
             srv.stop()
     assert fetches_per_server == [1] * FRESH_SERVERS, \
         f"discovery fetches per fresh server: {fetches_per_server}"
+
+
+def test_concurrent_unknown_kids_only_fetch_jwks_once_during_cooldown(issuer):
+    """#281: 20 concurrent requests with bogus kids trigger at most 1 JWKS fetch within cooldown."""
+    srv = Flapi(issuer, mcp=False, port=distinct_free_ports(1)[0])
+    try:
+        # Warm discovery & initial JWKS with known key first so discovery isn't counted.
+        warm = srv.get(issuer.token(issuer.ec_first[0], sub="warm"))
+        assert warm.status_code == 200, warm.text
+
+        bogus_keys = [EcKey(f"bogus-{i}") for i in range(20)]
+        tokens = [issuer.token(k, sub=f"u-{i}") for i, k in enumerate(bogus_keys)]
+        start = threading.Barrier(len(tokens))
+        codes = [None] * len(tokens)
+
+        def fire(i):
+            start.wait()
+            codes[i] = srv.get(tokens[i]).status_code
+
+        before = issuer.jwks_fetches
+        threads = [threading.Thread(target=fire, args=(i,)) for i in range(len(tokens))]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        fetches = issuer.jwks_fetches - before
+
+        assert codes == [401] * len(tokens), codes
+        assert fetches == 1, f"expected 1 JWKS fetch during cooldown, got {fetches}"
+    finally:
+        srv.stop()

@@ -435,5 +435,36 @@ TEST_CASE("RateLimitMiddleware: after_handle does nothing", "[rate_limit]") {
     }
 }
 
+TEST_CASE("RateLimitMiddleware: unauthenticated raw Authorization headers share fallback bucket",
+          "[rate_limit][hardening]") {
+    TempTestConfig temp("test_ratelimit_unauth_spoof");
+    auto config_manager = temp.createConfigManager();
+    auto endpoint = RateLimitTestHelper::createEndpointWithRateLimit(2, 60);
+    endpoint.rate_limit.key_strategy = "user-or-ip";
+    config_manager->addEndpoint(endpoint);
+
+    RateLimitMiddleware middleware;
+    middleware.setConfig(config_manager);
+
+    // Distinct forged/unverified Authorization headers from the same IP on an
+    // unauthenticated endpoint must fall back to the IP bucket, NOT mint fresh
+    // per-header buckets.
+    for (int i = 0; i < 2; ++i) {
+        auto req = RateLimitTestHelper::createRequest("/test", "10.0.0.5");
+        req.add_header("Authorization", "Bearer forged-" + std::to_string(i));
+        crow::response res;
+        RateLimitMiddleware::context ctx;
+        middleware.before_handle(req, res, ctx);
+        REQUIRE(res.code != 429);
+    }
+
+    auto req3 = RateLimitTestHelper::createRequest("/test", "10.0.0.5");
+    req3.add_header("Authorization", "Bearer forged-2");
+    crow::response res3;
+    RateLimitMiddleware::context ctx3;
+    middleware.before_handle(req3, res3, ctx3);
+    REQUIRE(res3.code == 429);
+}
+
 } // namespace test
 } // namespace flapi
