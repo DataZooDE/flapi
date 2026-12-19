@@ -238,9 +238,9 @@ public:
     ///   set.
     /// - MCP sessions stay open; tools/list, resources/list and prompts/list
     ///   answer from the new set, and an older pagination cursor is refused.
-    ///   flAPI cannot push notifications/tools/list_changed (it has no
-    ///   server-to-client stream and advertises listChanged: false), so
-    ///   clients see the change on their next list call.
+    ///   Over plain HTTP, flAPI pushes notifications/tools/list_changed (and
+    ///   resources/prompts list_changed) over GET SSE and advertises
+    ///   listChanged: true (false when TLS is enabled, where SSE GET returns 405).
     /// - Thread-safe; reloads are serialised. May be called before serve(),
     ///   while it runs, after stop() and from authorize_mcp_call.
     ///

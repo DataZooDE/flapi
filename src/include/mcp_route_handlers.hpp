@@ -69,7 +69,8 @@ public:
     class SSEStreamBase {
     public:
         virtual ~SSEStreamBase() = default;
-        virtual void requestClose() = 0;
+        virtual bool requestClose() = 0;
+        virtual void closeWithoutIo() = 0;
     };
 
     /**
@@ -122,7 +123,6 @@ public:
 
 private:
     // HTTP route handlers
-    crow::response handleInitialize(const crow::request& req);
     crow::response handleToolsList(const crow::request& req);
     crow::response handleToolsCall(const crow::request& req);
     crow::response handleResourcesList(const crow::request& req);
@@ -170,15 +170,21 @@ private:
     MCPResponse handleResourcesReadRequest(const MCPRequest& request, const crow::request& http_req) const;
 
     // Request parsing and validation
-    std::optional<MCPRequest> parseMCPRequest(const crow::request& req) const;
+    std::optional<MCPRequest> parseMCPRequest(const crow::request& req,
+                                              int& out_error_code,
+                                              std::string& out_error_message,
+                                              std::string& out_id_raw) const;
     MCPRequest extractRequestFields(const crow::json::wvalue& json_request) const;
-    bool validateMCPRequest(const MCPRequest& request) const;
+    bool validateMCPRequest(const crow::json::rvalue& raw_json,
+                            const MCPRequest& request,
+                            std::string& out_error_message) const;
 
     // Response creation
     crow::response createJsonRpcResponse(const MCPRequest& request, const MCPResponse& mcp_response,
                                          const std::optional<std::string>& session_id = std::nullopt) const;
     crow::response createJsonRpcErrorResponse(const std::string& id, int code, const std::string& message,
-                                              const std::optional<std::string>& session_id = std::nullopt) const;
+                                              const std::optional<std::string>& session_id = std::nullopt,
+                                              const std::string& id_raw = "") const;
 
     // Session management
     std::optional<std::string> extractSessionIdFromRequest(const crow::request& req) const;
@@ -243,11 +249,26 @@ private:
 
     // ========== Helper functions for reducing code duplication ==========
 
-    // Creates a JSON-RPC error string: {"code":<code>,"message":"<message>"}
-    static std::string formatJsonRpcError(int code, const std::string& message);
-
     // Initialize an MCPResponse with the request's ID
     static MCPResponse initResponse(const MCPRequest& request);
+
+    // Populate a 403 Permission denied response with WWW-Authenticate insufficient_scope.
+    void setPermissionDenied(MCPResponse& response,
+                             const crow::request& http_req,
+                             const std::string& message) const;
+
+    // Authenticated principal username (or "anonymous") for task ownership.
+    std::string taskPrincipalOf(const crow::request& http_req) const;
+
+    // Dashboards the caller is authorized to discover in tools/list and resources/list.
+    std::vector<DashboardConfig> getVisibleDashboards(const crow::request& http_req) const;
+
+    // True when plain-HTTP SSE notifications are supported (HTTPS/TLS disables GET SSE).
+    bool isSseSupported() const;
+
+    // Derive the external origin from trusted proxy headers (when remote_ip_address
+    // matches http.trusted-proxies) or a validated Host header.
+    std::string deriveExternalOrigin(const crow::request& http_req) const;
 
     // Layer-2 per-entity RBAC for resources and prompts (mirrors the per-tool
     // policy applied inside MCPToolHandler). Derives the caller's roles from the
@@ -361,9 +382,11 @@ private:
         mutable std::mutex mu;
         std::condition_variable cv;
         std::unordered_set<std::shared_ptr<SSEStreamBase>> active_streams;
+        bool shutting_down = false;
     };
 
     std::unique_ptr<ConfigToolAdapter> config_tool_adapter_;
+    const flapi::FlapiApp* registered_app_ = nullptr;
     std::shared_ptr<std::atomic<bool>> alive_flag_;
     std::shared_ptr<SSEStreamRegistry> sse_registry_;
     McpCallAuthorizer call_authorizer_;

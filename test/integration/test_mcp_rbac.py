@@ -424,7 +424,7 @@ mcp:
                 "initialize",
                 {
                     "protocolVersion": "2025-11-25",
-                    "capabilities": {"extensions": {"io.modelcontextprotocol/ui": {}}},
+                    "capabilities": {"extensions": {"io.modelcontextprotocol/ui": {"mimeTypes": ["text/html;profile=mcp-app"]}}},
                     "clientInfo": {"name": "app", "version": "1"},
                 },
             )
@@ -452,7 +452,7 @@ mcp:
                 "initialize",
                 {
                     "protocolVersion": "2025-11-25",
-                    "capabilities": {"extensions": {"io.modelcontextprotocol/ui": {}}},
+                    "capabilities": {"extensions": {"io.modelcontextprotocol/ui": {"mimeTypes": ["text/html;profile=mcp-app"]}}},
                     "clientInfo": {"name": "app", "version": "1"},
                 },
             )

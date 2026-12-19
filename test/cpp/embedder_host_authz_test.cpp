@@ -1480,7 +1480,7 @@ mcp:
     CHECK(www.find("spoofed.attacker.test") == std::string::npos);
     CHECK(www.find("evil.example") == std::string::npos);
     CHECK(www.find("https://") == std::string::npos);
-    CHECK(www.find("127.0.0.1:") != std::string::npos);
+    CHECK(www.find("http://localhost:" + std::to_string(served.port)) != std::string::npos);
 }
 
 TEST_CASE("JSON-RPC error escaping, Invalid Request vs Parse error, _dryRun+async, and completed task cancel (V-11, V-12, V-13)", "[embedder][mcp]") {

@@ -28,32 +28,56 @@ namespace flapi {
 
 // ========== Helper function implementations ==========
 
-std::string MCPRouteHandlers::formatJsonRpcError(int code, const std::string& message) {
-    // Escape quotes in message for JSON safety
-    std::string escaped_message;
-    escaped_message.reserve(message.size());
-    for (char c : message) {
-        if (c == '"') {
-            escaped_message += "\\\"";
-        } else if (c == '\\') {
-            escaped_message += "\\\\";
-        } else if (c == '\n') {
-            escaped_message += "\\n";
-        } else if (c == '\r') {
-            escaped_message += "\\r";
-        } else if (c == '\t') {
-            escaped_message += "\\t";
-        } else {
-            escaped_message += c;
-        }
-    }
-    return "{\"code\":" + std::to_string(code) + ",\"message\":\"" + escaped_message + "\"}";
-}
-
 MCPResponse MCPRouteHandlers::initResponse(const MCPRequest& request) {
     MCPResponse response;
     response.id = request.id;
     return response;
+}
+
+void MCPRouteHandlers::setPermissionDenied(MCPResponse& response,
+                                           const crow::request& http_req,
+                                           const std::string& message) const {
+    response.error = jsonRpcError(-32000, message);
+    response.http_status = 403;
+    response.www_authenticate = buildWwwAuthenticate(http_req, /*insufficient_scope=*/true);
+}
+
+std::string MCPRouteHandlers::taskPrincipalOf(const crow::request& http_req) const {
+    const McpPrincipal p = principalOf(http_req);
+    return p.subject.empty() ? std::string("anonymous") : p.subject;
+}
+
+std::vector<DashboardConfig> MCPRouteHandlers::getVisibleDashboards(const crow::request& http_req) const {
+    std::vector<DashboardConfig> visible;
+    if (!config_manager_) {
+        return visible;
+    }
+    const auto dashboards = config_manager_->liveDashboardsSnapshot();
+    if (!dashboards || dashboards->empty()) {
+        return visible;
+    }
+    const bool mcp_auth_enabled = config_manager_->getMCPConfig().auth.enabled;
+    if (host_authorizes_calls_ || !mcp_auth_enabled) {
+        return *dashboards;
+    }
+    const McpPrincipal principal = principalOf(http_req);
+    MCPAuthorizationPolicy policy;
+    for (const auto& d : *dashboards) {
+        if (policy.authorizeRoles(d.allowed_roles, "Dashboard '" + d.id + "'", principal.roles, true).allowed) {
+            visible.push_back(d);
+        }
+    }
+    return visible;
+}
+
+bool MCPRouteHandlers::isSseSupported() const {
+    if (registered_app_ && registered_app_->ssl_used()) {
+        return false;
+    }
+    if (config_manager_ && config_manager_->getHttpsConfig().enabled) {
+        return false;
+    }
+    return true;
 }
 
 bool MCPRouteHandlers::extractRequiredStringParam(const crow::json::wvalue& params,
@@ -62,7 +86,7 @@ bool MCPRouteHandlers::extractRequiredStringParam(const crow::json::wvalue& para
                                                    MCPResponse& response) const {
     // Check if parameter exists
     if (params.count(param_name) == 0) {
-        response.error = formatJsonRpcError(-32602, "Invalid params: missing " + param_name);
+        response.error = jsonRpcError(-32602, "Invalid params: missing " + param_name);
         return false;
     }
 
@@ -70,7 +94,7 @@ bool MCPRouteHandlers::extractRequiredStringParam(const crow::json::wvalue& para
 
     // Check for null
     if (JsonUtils::isNull(param_value)) {
-        response.error = formatJsonRpcError(-32602, "Invalid params: " + param_name + " cannot be null");
+        response.error = jsonRpcError(-32602, "Invalid params: " + param_name + " cannot be null");
         return false;
     }
 
@@ -176,16 +200,16 @@ bool MCPRouteHandlers::applyPagination(const MCPRequest& request, size_t total,
             && cur.has("gen") && cur["gen"].t() == crow::json::type::Number
             && cur.has("kind") && cur["kind"].t() == crow::json::type::String;
         if (!well_formed || cur["offset"].i() < 0 || cur["gen"].i() < 0) {
-            response.error = formatJsonRpcError(-32602, "Invalid pagination cursor");
+            response.error = jsonRpcError(-32602, "Invalid pagination cursor");
             return false;
         }
         if (std::string(cur["kind"].s()) != request.method) {
-            response.error = formatJsonRpcError(-32602,
+            response.error = jsonRpcError(-32602,
                 "Pagination cursor was issued for a different list method");
             return false;
         }
         if (static_cast<uint64_t>(cur["gen"].u()) != gen) {
-            response.error = formatJsonRpcError(-32602,
+            response.error = jsonRpcError(-32602,
                 "Pagination cursor is stale (the list changed); restart from the first page");
             return false;
         }
@@ -264,9 +288,142 @@ std::optional<std::string> MCPRouteHandlers::validateMirroredHeaders(
     return std::nullopt;
 }
 
+namespace {
+
+std::string trimAsciiWs(std::string_view sv) {
+    size_t start = 0;
+    while (start < sv.size() && (sv[start] == ' ' || sv[start] == '\t' || sv[start] == '\r' || sv[start] == '\n')) {
+        ++start;
+    }
+    size_t end = sv.size();
+    while (end > start && (sv[end - 1] == ' ' || sv[end - 1] == '\t' || sv[end - 1] == '\r' || sv[end - 1] == '\n')) {
+        --end;
+    }
+    return std::string(sv.substr(start, end - start));
+}
+
+std::string firstHeaderHop(const std::string& raw) {
+    const auto comma = raw.find(',');
+    return trimAsciiWs(comma == std::string::npos ? std::string_view(raw) : std::string_view(raw).substr(0, comma));
+}
+
+std::string validOriginScheme(const std::string& raw) {
+    std::string lower = firstHeaderHop(raw);
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    if (lower == "http" || lower == "https") {
+        return lower;
+    }
+    return "";
+}
+
+bool isValidOriginHost(const std::string& host) {
+    if (host.empty() || host.size() > 255) {
+        return false;
+    }
+    for (unsigned char c : host) {
+        const bool ok = std::isalnum(c) || c == '.' || c == ':' || c == '-' || c == '[' || c == ']';
+        if (!ok) {
+            return false;
+        }
+    }
+    if (host.front() == '.' || host.back() == '.' || host.find("..") != std::string::npos) {
+        return false;
+    }
+    if (host.front() == '[') {
+        const auto close = host.find(']');
+        if (close == std::string::npos || close == 1) {
+            return false;
+        }
+        if (close + 1 < host.size()) {
+            if (host[close + 1] != ':' || close + 2 >= host.size()) {
+                return false;
+            }
+            for (size_t i = close + 2; i < host.size(); ++i) {
+                if (!std::isdigit(static_cast<unsigned char>(host[i]))) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    if (host.find('[') != std::string::npos || host.find(']') != std::string::npos) {
+        return false;
+    }
+    const auto colon = host.find(':');
+    if (colon != std::string::npos) {
+        if (colon == 0 || colon + 1 >= host.size() || host.find(':', colon + 1) != std::string::npos) {
+            return false;
+        }
+        for (size_t i = colon + 1; i < host.size(); ++i) {
+            if (!std::isdigit(static_cast<unsigned char>(host[i]))) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+std::string sanitizeQuotedHeaderParam(const std::string& value) {
+    std::string out;
+    out.reserve(value.size());
+    for (unsigned char c : value) {
+        if (c < 0x20 || c == 0x7f) {
+            continue;
+        }
+        if (c == '"' || c == '\\') {
+            out += '\\';
+        }
+        out += static_cast<char>(c);
+    }
+    return out;
+}
+
+bool hasAuthorizationCredentials(const crow::request& http_req) {
+    // A scheme with nothing after it ("Bearer ", which a client sends when the
+    // variable holding its token is empty) is no credential at all.
+    const std::string header = http_req.get_header_value("Authorization");
+    const auto space = header.find(' ');
+    return space != std::string::npos && header.find_first_not_of(' ', space) != std::string::npos;
+}
+
+}  // namespace
+
+std::string MCPRouteHandlers::deriveExternalOrigin(const crow::request& http_req) const {
+    const bool https_enabled = config_manager_ && config_manager_->getHttpsConfig().enabled;
+    std::string scheme = https_enabled ? "https" : "http";
+    std::string host;
+
+    const bool trusted_proxy = config_manager_ &&
+        IsTrustedProxyIp(http_req.remote_ip_address, config_manager_->getHttpConfig().trusted_proxy_rules);
+
+    if (trusted_proxy) {
+        const std::string fwd_proto = validOriginScheme(http_req.get_header_value("X-Forwarded-Proto"));
+        if (!fwd_proto.empty()) {
+            scheme = fwd_proto;
+        }
+        const std::string fwd_host = firstHeaderHop(http_req.get_header_value("X-Forwarded-Host"));
+        if (isValidOriginHost(fwd_host)) {
+            host = fwd_host;
+        }
+    }
+
+    if (host.empty()) {
+        const std::string hdr_host = trimAsciiWs(http_req.get_header_value("Host"));
+        if (isValidOriginHost(hdr_host)) {
+            host = hdr_host;
+        }
+    }
+    if (host.empty()) {
+        host = "localhost:" + std::to_string(port_);
+    }
+    return scheme + "://" + host;
+}
+
 std::string MCPRouteHandlers::buildResourceMetadataUrl(const crow::request& http_req) const {
-    // Prefer an explicit canonical URI; else derive the origin from forwarded/
-    // Host headers so the URL is correct behind a reverse proxy.
+    // Prefer an explicit canonical URI; else derive the origin from trusted
+    // forwarded headers or validated Host header.
     const auto& auth = config_manager_->getMCPConfig().auth;
     std::string origin;
     if (!auth.canonical_resource_uri.empty()) {
@@ -278,18 +435,7 @@ std::string MCPRouteHandlers::buildResourceMetadataUrl(const crow::request& http
             origin = origin.substr(0, path_start);
         }
     } else {
-        std::string scheme = http_req.get_header_value("X-Forwarded-Proto");
-        if (scheme.empty()) {
-            scheme = "http";
-        }
-        std::string host = http_req.get_header_value("X-Forwarded-Host");
-        if (host.empty()) {
-            host = http_req.get_header_value("Host");
-        }
-        if (host.empty()) {
-            host = "localhost:" + std::to_string(port_);
-        }
-        origin = scheme + "://" + host;
+        origin = deriveExternalOrigin(http_req);
     }
     return origin + "/.well-known/oauth-protected-resource";
 }
@@ -303,7 +449,7 @@ std::string MCPRouteHandlers::buildWwwAuthenticate(const crow::request& http_req
     // Point clients at the metadata document only when there is an OAuth/OIDC
     // authorization server to discover.
     if (auth.type == "oidc" && auth.oidc.has_value()) {
-        value += " resource_metadata=\"" + buildResourceMetadataUrl(http_req) + "\"";
+        value += " resource_metadata=\"" + sanitizeQuotedHeaderParam(buildResourceMetadataUrl(http_req)) + "\"";
     }
     if (insufficient_scope) {
         value += (value == "Bearer" ? " " : ", ");
@@ -320,12 +466,7 @@ namespace {
 // authenticated looking for a missing header. Built with wvalue so a method
 // name cannot break out of the string.
 std::string mcpAuthFailureError(const crow::request& http_req, const std::string& what) {
-    // A scheme with nothing after it ("Bearer ", which a client sends when the
-    // variable holding its token is empty) is no credential at all.
-    std::string header = http_req.get_header_value("Authorization");
-    const auto space = header.find(' ');
-    const bool credentials_sent =
-        space != std::string::npos && header.find_first_not_of(' ', space) != std::string::npos;
+    const bool credentials_sent = hasAuthorizationCredentials(http_req);
     crow::json::wvalue err;
     err["code"] = -32000;
     err["message"] = credentials_sent ? std::string("The credentials sent were not accepted.")
@@ -547,14 +688,18 @@ class SSEConnectionStream final
     : public MCPRouteHandlers::SSEStreamBase,
       public std::enable_shared_from_this<SSEConnectionStream> {
 public:
+    static constexpr std::size_t kMaxOutboxFrames = 1;
+
     SSEConnectionStream(asio::io_context* io_ctx,
                         std::shared_ptr<FlapiTcpConnection> conn,
                         crow::response* res,
+                        RequestContext* rc,
                         std::shared_ptr<MCPSessionManager> session_manager,
                         std::function<void(const std::shared_ptr<MCPRouteHandlers::SSEStreamBase>&)> on_closed)
         : io_ctx_(io_ctx),
           conn_(std::move(conn)),
           res_(res),
+          rc_(rc),
           session_manager_(std::move(session_manager)),
           keepalive_timer_(*io_ctx),
           on_closed_(std::move(on_closed)) {}
@@ -583,10 +728,43 @@ public:
         return true;
     }
 
-    void requestClose() override {
+    bool requestClose() override {
+        if (!io_ctx_ || io_ctx_->stopped()) {
+            return false;
+        }
         asio::post(*io_ctx_, [self = shared_from_this()]() {
             self->closeOnIoThread();
         });
+        return true;
+    }
+
+    void closeWithoutIo() override {
+        std::function<void(const std::shared_ptr<MCPRouteHandlers::SSEStreamBase>&)> on_closed;
+        MCPSessionManager::SSESubscriberId sub_to_remove = 0;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (closed_) {
+                return;
+            }
+            closed_ = true;
+            outbox_.clear();
+            write_in_flight_ = false;
+            sub_to_remove = sub_id_;
+            sub_id_ = 0;
+            res_ = nullptr;
+            rc_ = nullptr;
+            on_closed = std::move(on_closed_);
+        }
+        keepalive_timer_.cancel();
+        if (session_manager_ && sub_to_remove != 0) {
+            session_manager_->unsubscribeSSE(sub_to_remove);
+        }
+        crow::error_code ignored;
+        conn_->socket().shutdown(asio::ip::tcp::socket::shutdown_both, ignored);
+        conn_->socket().close(ignored);
+        if (on_closed) {
+            on_closed(shared_from_this());
+        }
     }
 
 private:
@@ -597,22 +775,26 @@ private:
     }
 
     void drainOnIoThread() {
+        bool can_pull = false;
         {
             std::lock_guard<std::mutex> lock(mu_);
             if (closed_) {
                 return;
             }
+            can_pull = !write_in_flight_ && outbox_.size() < kMaxOutboxFrames;
         }
         if (session_manager_->isSSESubscriberClosed(sub_id_)) {
             closeOnIoThread();
             return;
         }
-        while (auto frame = session_manager_->tryPopSSEEvent(sub_id_)) {
-            std::lock_guard<std::mutex> lock(mu_);
-            if (closed_) {
-                return;
+        if (can_pull) {
+            if (auto frame = session_manager_->tryPopSSEEvent(sub_id_)) {
+                std::lock_guard<std::mutex> lock(mu_);
+                if (closed_) {
+                    return;
+                }
+                outbox_.push_back(std::move(*frame));
             }
-            outbox_.push_back(std::move(*frame));
         }
         if (session_manager_->isSSESubscriberClosed(sub_id_)) {
             closeOnIoThread();
@@ -622,19 +804,23 @@ private:
     }
 
     void kickWriteOnIoThread() {
+        std::shared_ptr<std::string> frame;
         {
             std::lock_guard<std::mutex> lock(mu_);
             if (closed_ || write_in_flight_ || outbox_.empty()) {
                 return;
             }
             write_in_flight_ = true;
+            // Move the in-flight frame out of outbox_ into a ref-counted buffer
+            // captured by the completion handler so closeOnIoThread() clearing
+            // outbox_ can never free an active async_write buffer (V-01).
+            frame = std::make_shared<std::string>(std::move(outbox_.front()));
+            outbox_.pop_front();
         }
-        // Front element stays alive while write_in_flight_ is true (only onWriteComplete pops).
-        const auto& front = outbox_.front();
         asio::async_write(
             conn_->socket(),
-            asio::buffer(front),
-            [self = shared_from_this()](const crow::error_code& ec, std::size_t) {
+            asio::buffer(*frame),
+            [self = shared_from_this(), frame](const crow::error_code& ec, std::size_t) {
                 self->onWriteComplete(ec);
             });
     }
@@ -648,9 +834,6 @@ private:
             std::lock_guard<std::mutex> lock(mu_);
             if (closed_) {
                 return;
-            }
-            if (!outbox_.empty()) {
-                outbox_.pop_front();
             }
             write_in_flight_ = false;
         }
@@ -686,7 +869,7 @@ private:
             if (closed_) {
                 return;
             }
-            if (outbox_.empty()) {
+            if (!write_in_flight_ && outbox_.empty()) {
                 outbox_.push_back(": keepalive\n\n");
             }
         }
@@ -720,6 +903,8 @@ private:
     void closeOnIoThread() {
         std::function<void(const std::shared_ptr<MCPRouteHandlers::SSEStreamBase>&)> on_closed;
         MCPSessionManager::SSESubscriberId sub_to_remove = 0;
+        crow::response* res = nullptr;
+        RequestContext* rc = nullptr;
         {
             std::lock_guard<std::mutex> lock(mu_);
             if (closed_) {
@@ -730,6 +915,10 @@ private:
             write_in_flight_ = false;
             sub_to_remove = sub_id_;
             sub_id_ = 0;
+            res = res_;
+            res_ = nullptr;
+            rc = rc_;
+            rc_ = nullptr;
             on_closed = std::move(on_closed_);
         }
         keepalive_timer_.cancel();
@@ -739,10 +928,15 @@ private:
         crow::error_code ignored;
         conn_->socket().shutdown(asio::ip::tcp::socket::shutdown_both, ignored);
         conn_->socket().close(ignored);
-        if (res_) {
-            res_->code = 200;
-            res_->end();
-            res_ = nullptr;
+        if (res) {
+            res->code = 200;
+            if (rc) {
+                RequestContextScope::activate(rc);
+            }
+            res->end();
+            if (rc) {
+                RequestContextScope::clearIf(rc);
+            }
         }
         if (on_closed) {
             on_closed(shared_from_this());
@@ -752,6 +946,7 @@ private:
     asio::io_context* io_ctx_;
     std::shared_ptr<FlapiTcpConnection> conn_;
     crow::response* res_;
+    RequestContext* rc_;
     std::shared_ptr<MCPSessionManager> session_manager_;
     MCPSessionManager::SSESubscriberId sub_id_ = 0;
     asio::steady_timer keepalive_timer_;
@@ -782,18 +977,26 @@ void MCPRouteHandlers::shutdown() {
     std::vector<std::shared_ptr<SSEStreamBase>> snapshot;
     {
         std::lock_guard<std::mutex> lock(sse_registry_->mu);
+        sse_registry_->shutting_down = true;
         snapshot.reserve(sse_registry_->active_streams.size());
         for (const auto& s : sse_registry_->active_streams) {
             snapshot.push_back(s);
         }
     }
+    std::size_t pending_close = 0;
     for (const auto& s : snapshot) {
-        s->requestClose();
+        if (s->requestClose()) {
+            ++pending_close;
+        } else {
+            s->closeWithoutIo();
+        }
     }
-    std::unique_lock<std::mutex> lock(sse_registry_->mu);
-    sse_registry_->cv.wait_for(lock, std::chrono::milliseconds(1000), [&] {
-        return sse_registry_->active_streams.empty();
-    });
+    if (pending_close > 0) {
+        std::unique_lock<std::mutex> lock(sse_registry_->mu);
+        sse_registry_->cv.wait_for(lock, std::chrono::milliseconds(1000), [&] {
+            return sse_registry_->active_streams.empty();
+        });
+    }
 }
 
 void MCPRouteHandlers::onEndpointsChanged() {
@@ -802,6 +1005,7 @@ void MCPRouteHandlers::onEndpointsChanged() {
 
 void MCPRouteHandlers::registerRoutes(flapi::FlapiApp& app, int port, bool service_routes) {
     port_ = port; // Update port if provided
+    registered_app_ = &app;
 
     CROW_LOG_INFO << "Registering MCP routes with application...";
     CROW_LOG_INFO << "MCP Route Handlers registerRoutes called - tools: " << tool_definitions_.size() << ", resources: " << resource_definitions_.size();
@@ -830,7 +1034,10 @@ void MCPRouteHandlers::registerRoutes(flapi::FlapiApp& app, int port, bool servi
                 auto session_id = extractSessionIdFromRequest(req);
 
                 // Parse and validate the request EARLY to determine if it's initialize
-                auto mcp_request = parseMCPRequest(req);
+                int parse_error_code = -32700;
+                std::string parse_error_msg;
+                std::string parse_id_raw;
+                auto mcp_request = parseMCPRequest(req, parse_error_code, parse_error_msg, parse_id_raw);
 
                 // The middleware already resolved trace context (including the
                 // SEP-414 _meta precedence, which it must do before the span is
@@ -850,19 +1057,9 @@ void MCPRouteHandlers::registerRoutes(flapi::FlapiApp& app, int port, bool servi
                 }
 
                 if (!mcp_request) {
-                    // Valid JSON that is not one request object - a batch (array), a
-                    // number, a string - is an Invalid Request. flAPI does not unpack
-                    // batches (the 2025-06-18 and later protocol revisions removed them).
-                    const auto body = crow::json::load(req.body);
-                    if (body && body.t() != crow::json::type::Object) {
-                        auto res = createJsonRpcErrorResponse(
-                            "", -32600, "Invalid Request: the body must be one JSON-RPC request object (batches are not supported)",
-                            session_id);
-                        res.code = 400;
-                        return res;
-                    }
-                    CROW_LOG_ERROR << "Failed to parse MCP request";
-                    return createJsonRpcErrorResponse("", -32700, "Parse error: Invalid JSON", session_id);
+                    CROW_LOG_ERROR << "Failed to parse MCP request: " << parse_error_msg;
+                    return createJsonRpcErrorResponse("", parse_error_code, parse_error_msg,
+                                                      session_id, parse_id_raw);
                 }
 
                 CROW_LOG_DEBUG << "MCP request: method=" << mcp_request->method << ", id=" << mcp_request->id;
@@ -913,7 +1110,7 @@ void MCPRouteHandlers::registerRoutes(flapi::FlapiApp& app, int port, bool servi
                     if (!mcp_request->meta_has_client_capabilities) {
                         MCPResponse mcp_response;
                         mcp_response.id = mcp_request->id;
-                        mcp_response.error = formatJsonRpcError(
+                        mcp_response.error = jsonRpcError(
                             -32602, "Missing required _meta clientCapabilities");
                         mcp_response.http_status = 400;
                         return createJsonRpcResponse(*mcp_request, mcp_response, std::nullopt);
@@ -1032,10 +1229,7 @@ void MCPRouteHandlers::registerRoutes(flapi::FlapiApp& app, int port, bool servi
             }
             crow::json::wvalue doc;
             doc["resource"] = auth.canonical_resource_uri.empty()
-                ? (std::string(req.get_header_value("X-Forwarded-Proto").empty() ? "http" : req.get_header_value("X-Forwarded-Proto"))
-                   + "://"
-                   + (req.get_header_value("Host").empty() ? ("localhost:" + std::to_string(port_)) : req.get_header_value("Host"))
-                   + config_manager_->getMCPConfig().path)
+                ? (deriveExternalOrigin(req) + config_manager_->getMCPConfig().path)
                 : auth.canonical_resource_uri;
             crow::json::wvalue servers = crow::json::wvalue::list();
             servers[0] = auth.oidc->issuer_url;
@@ -1086,16 +1280,24 @@ void MCPRouteHandlers::registerRoutes(flapi::FlapiApp& app, int port, bool servi
     // GET on the MCP endpoint opens a server-to-client SSE stream when the
     // client sends `Accept: text/event-stream`; without it, respond 405.
     const auto handle_get = [this, &app](const crow::request& req, crow::response& res) {
-        if (!acceptsEventStream(req.get_header_value("Accept"))) {
+        if (app.ssl_used() || !req.io_context || !res.connection_keepalive || !session_manager_) {
             res = crow::response(405);
             res.set_header("Allow", "POST, DELETE");
             res.end();
             return;
         }
 
+        if (!acceptsEventStream(req.get_header_value("Accept"))) {
+            res = crow::response(405);
+            res.set_header("Allow", "GET, POST, DELETE");
+            res.end();
+            return;
+        }
+
         const bool mcp_auth_enabled = config_manager_ && config_manager_->getMCPConfig().auth.enabled;
+        std::optional<MCPSession::AuthContext> auth_context;
         if (mcp_auth_enabled && auth_handler_) {
-            auto auth_context = auth_handler_->authenticate(req);
+            auth_context = auth_handler_->authenticate(req);
             if (!auth_context) {
                 CROW_LOG_WARNING << "MCP SSE stream rejected: authentication required";
                 notifyAuthFailed(req);
@@ -1110,19 +1312,24 @@ void MCPRouteHandlers::registerRoutes(flapi::FlapiApp& app, int port, bool servi
         auto session_id = extractSessionIdFromRequest(req);
         if (session_id && session_manager_) {
             if (!session_manager_->isSessionValid(*session_id)) {
-                res = crow::response(404, formatJsonRpcError(-32000, "Session not found or expired"));
+                res = crow::response(404, jsonRpcError(-32000, "Session not found or expired"));
                 res.set_header("Content-Type", "application/json");
                 res.end();
                 return;
             }
+            if (mcp_auth_enabled && auth_handler_) {
+                if (auto session_auth = session_manager_->getAuthContext(*session_id)) {
+                    if (!session_auth->username.empty() &&
+                        (!auth_context || auth_context->username != session_auth->username)) {
+                        res = crow::response(403, jsonRpcError(-32000, "Permission denied: session belongs to another principal"));
+                        res.set_header("Content-Type", "application/json");
+                        res.set_header("WWW-Authenticate", buildWwwAuthenticate(req, /*insufficient_scope=*/true));
+                        res.end();
+                        return;
+                    }
+                }
+            }
             session_manager_->updateSessionActivity(*session_id);
-        }
-
-        if (app.ssl_used() || !req.io_context || !res.connection_keepalive || !session_manager_) {
-            res = crow::response(405);
-            res.set_header("Allow", "POST, DELETE");
-            res.end();
-            return;
         }
 
         auto conn = std::static_pointer_cast<FlapiTcpConnection>(res.connection_keepalive);
@@ -1148,11 +1355,13 @@ void MCPRouteHandlers::registerRoutes(flapi::FlapiApp& app, int port, bool servi
         }
         hdr << "\r\n: connected\n\n";
 
+        auto& mw = app.get_context<RequestContextMiddleware>(req);
         auto registry = sse_registry_;
         auto stream = std::make_shared<SSEConnectionStream>(
             req.io_context,
             std::move(conn),
             &res,
+            &mw.rc,
             session_manager_,
             [registry](const std::shared_ptr<SSEStreamBase>& finished) {
                 if (!registry) {
@@ -1165,27 +1374,35 @@ void MCPRouteHandlers::registerRoutes(flapi::FlapiApp& app, int port, bool servi
                 }
             });
 
+        bool started = false;
         {
             std::lock_guard<std::mutex> lock(registry->mu);
-            registry->active_streams.insert(stream);
+            if (!registry->shutting_down && stream->start(session_id.value_or(""), hdr.str())) {
+                registry->active_streams.insert(stream);
+                started = true;
+            }
         }
 
-        if (!stream->start(session_id.value_or(""), hdr.str())) {
-            {
-                std::lock_guard<std::mutex> lock(registry->mu);
-                registry->active_streams.erase(stream);
-            }
+        if (!started) {
             res = crow::response(503, "Server is shutting down");
             res.set_header("Content-Type", "text/plain");
             res.end();
             return;
         }
 
-        // Release stall-tracking and IO-thread ambient context now that this
-        // long-lived SSE stream owns the socket asynchronously.
-        auto& mw = app.get_context<RequestContextMiddleware>(req);
+        // Release stall-tracking, handshake span, and IO-thread ambient context
+        // now that this long-lived SSE stream owns the socket asynchronously.
+        // Ending the handshake span here also ensures closeOnIoThread() does not
+        // run a blocking Tracing().forceFlush() on the Crow io_context thread (V-10).
         InFlightRegistry::end(mw.in_flight_slot);
         mw.in_flight_slot = static_cast<std::size_t>(-1);
+        mw.rc.audit_suppressed = true;
+        if (mw.span) {
+            mw.span.updateName("GET /mcp (sse)");
+            mw.span.setAttr("http.response.status_code", static_cast<std::int64_t>(200));
+            mw.span.end();
+            mw.span = SpanScope{};
+        }
         RequestContextScope::clearIf(&mw.rc);
         mw.span.suspendActivation();
     };
@@ -1194,6 +1411,23 @@ void MCPRouteHandlers::registerRoutes(flapi::FlapiApp& app, int port, bool servi
     const auto handle_delete = [this](const crow::request& req) -> crow::response {
             try {
                 CROW_LOG_DEBUG << "MCP session cleanup endpoint called";
+
+                const bool mcp_auth_enabled = config_manager_ && config_manager_->getMCPConfig().auth.enabled;
+                std::optional<MCPSession::AuthContext> auth_context;
+                if (mcp_auth_enabled && auth_handler_) {
+                    auth_context = auth_handler_->authenticate(req);
+                    if (!auth_context) {
+                        CROW_LOG_WARNING << "MCP DELETE rejected: authentication required";
+                        notifyAuthFailed(req);
+                        auto resp = crow::response(
+                            401,
+                            "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":" +
+                                mcpAuthFailureError(req, "session cleanup") + "}");
+                        resp.set_header("Content-Type", "application/json");
+                        resp.set_header("WWW-Authenticate", buildWwwAuthenticate(req, /*insufficient_scope=*/false));
+                        return resp;
+                    }
+                }
 
                 // Extract session ID from request
                 auto session_id = extractSessionIdFromRequest(req);
@@ -1204,7 +1438,25 @@ void MCPRouteHandlers::registerRoutes(flapi::FlapiApp& app, int port, bool servi
                     error_response["id"] = nullptr;
                     error_response["error"]["code"] = -32000;
                     error_response["error"]["message"] = "Missing Mcp-Session-Id header for session cleanup";
-                    return crow::response(400, error_response.dump());
+                    auto resp = crow::response(400, error_response.dump());
+                    resp.set_header("Content-Type", "application/json");
+                    return resp;
+                }
+
+                if (mcp_auth_enabled && auth_handler_ && session_manager_) {
+                    if (auto session_auth = session_manager_->getAuthContext(*session_id)) {
+                        if (!session_auth->username.empty() &&
+                            (!auth_context || auth_context->username != session_auth->username)) {
+                            CROW_LOG_WARNING << "MCP DELETE denied: session belongs to another principal";
+                            auto resp = crow::response(
+                                403,
+                                "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":" +
+                                    jsonRpcError(-32000, "Permission denied: session belongs to another principal") + "}");
+                            resp.set_header("Content-Type", "application/json");
+                            resp.set_header("WWW-Authenticate", buildWwwAuthenticate(req, /*insufficient_scope=*/true));
+                            return resp;
+                        }
+                    }
                 }
 
                 CROW_LOG_INFO << "Cleaning up session: " << session_id.value();
@@ -1233,7 +1485,9 @@ void MCPRouteHandlers::registerRoutes(flapi::FlapiApp& app, int port, bool servi
                 error_response["id"] = nullptr;
                 error_response["error"]["code"] = -32603;
                 error_response["error"]["message"] = std::string("Internal error during session cleanup: ") + e.what();
-                return crow::response(500, error_response.dump());
+                auto resp = crow::response(500, error_response.dump());
+                resp.set_header("Content-Type", "application/json");
+                return resp;
             }
         };
 
@@ -1368,7 +1622,14 @@ void MCPRouteHandlers::refreshMCPEntities() {
 }
 
 // Request parsing and validation methods
-std::optional<MCPRequest> MCPRouteHandlers::parseMCPRequest(const crow::request& req) const {
+std::optional<MCPRequest> MCPRouteHandlers::parseMCPRequest(const crow::request& req,
+                                                            int& out_error_code,
+                                                            std::string& out_error_message,
+                                                            std::string& out_id_raw) const {
+    out_error_code = -32700;
+    out_error_message = "Parse error: Invalid JSON";
+    out_id_raw.clear();
+
     // Parse JSON request
     auto json_request = crow::json::load(req.body);
     if (!json_request) {
@@ -1378,14 +1639,27 @@ std::optional<MCPRequest> MCPRouteHandlers::parseMCPRequest(const crow::request&
     }
     if (json_request.t() != crow::json::type::Object) {
         // Not one request object (a batch, a number, ...): the caller answers -32600.
+        out_error_code = -32600;
+        out_error_message = "Invalid Request: the body must be one JSON-RPC request object (batches are not supported)";
         return std::nullopt;
+    }
+
+    // Preserve a valid request id if present so -32600 errors can echo it.
+    if (json_request.has("id")) {
+        const auto id_t = json_request["id"].t();
+        if (id_t == crow::json::type::String || id_t == crow::json::type::Number || id_t == crow::json::type::Null) {
+            out_id_raw = crow::json::wvalue(json_request["id"]).dump();
+        }
     }
 
     // Extract fields from JSON
     MCPRequest mcp_request = extractRequestFields(json_request);
 
     // Validate the request
-    if (!validateMCPRequest(mcp_request)) {
+    std::string validation_error;
+    if (!validateMCPRequest(json_request, mcp_request, validation_error)) {
+        out_error_code = -32600;
+        out_error_message = validation_error;
         return std::nullopt;
     }
 
@@ -1514,17 +1788,28 @@ MCPRequest MCPRouteHandlers::extractRequestFields(const crow::json::wvalue& json
     return mcp_req;
 }
 
-bool MCPRouteHandlers::validateMCPRequest(const MCPRequest& request) const {
-    // Check if method is empty (was null)
-    if (request.method.empty()) {
-        CROW_LOG_ERROR << "Invalid Request: method cannot be null";
+bool MCPRouteHandlers::validateMCPRequest(const crow::json::rvalue& raw_json,
+                                            const MCPRequest& request,
+                                            std::string& out_error_message) const {
+    if (!raw_json.has("jsonrpc") || raw_json["jsonrpc"].t() != crow::json::type::String || request.jsonrpc != "2.0") {
+        out_error_message = "Invalid Request: jsonrpc must be '2.0'";
+        CROW_LOG_ERROR << out_error_message;
         return false;
     }
 
-    // Basic validation - method should not be empty and should be valid
-    if (request.method.empty()) {
-        CROW_LOG_ERROR << "Invalid Request: method cannot be empty";
+    if (!raw_json.has("method") || raw_json["method"].t() != crow::json::type::String || request.method.empty()) {
+        out_error_message = "Invalid Request: method must be a non-empty string";
+        CROW_LOG_ERROR << out_error_message;
         return false;
+    }
+
+    if (raw_json.has("id")) {
+        const auto id_t = raw_json["id"].t();
+        if (id_t != crow::json::type::String && id_t != crow::json::type::Number && id_t != crow::json::type::Null) {
+            out_error_message = "Invalid Request: id must be a string, number, or null";
+            CROW_LOG_ERROR << out_error_message;
+            return false;
+        }
     }
 
     return true;
@@ -1653,7 +1938,8 @@ crow::response MCPRouteHandlers::createJsonRpcResponse(const MCPRequest& request
 }
 
 crow::response MCPRouteHandlers::createJsonRpcErrorResponse(const std::string& id, int code, const std::string& message,
-                                                             const std::optional<std::string>& session_id) const {
+                                                             const std::optional<std::string>& session_id,
+                                                             const std::string& id_raw) const {
     crow::json::wvalue error_json;
     error_json["code"] = code;
     error_json["message"] = message;
@@ -1661,10 +1947,9 @@ crow::response MCPRouteHandlers::createJsonRpcErrorResponse(const std::string& i
     crow::json::wvalue response_json;
     response_json["jsonrpc"] = "2.0";
 
-    // Transport-level errors (parse/internal) cannot know the request id, so
-    // callers pass an empty id and the spec-correct echo is null. A non-empty id
-    // here is treated as a plain string (never re-parsed via std::stod).
-    if (id.empty()) {
+    if (!id_raw.empty()) {
+        response_json["id"] = crow::json::load(id_raw);
+    } else if (id.empty()) {
         response_json["id"] = nullptr;
     } else {
         response_json["id"] = id;
@@ -2048,12 +2333,9 @@ void classifyAuthFailure(const crow::request& http_req,
     out_issuer.clear();
 
     const std::string header = http_req.get_header_value("Authorization");
-    const auto space = header.find(' ');
-    const bool empty_or_scheme_only =
-        header.empty() ||
-        (space != std::string::npos && header.find_first_not_of(' ', space) == std::string::npos);
+    const bool has_creds = hasAuthorizationCredentials(http_req);
 
-    if (empty_or_scheme_only) {
+    if (!has_creds) {
         out_reason = "missing_token";
     } else if (auth.type == "basic") {
         out_reason = "invalid_credentials";
@@ -2093,6 +2375,81 @@ void classifyAuthFailure(const crow::request& http_req,
     }
 }
 
+// Match a concrete URI against a `flapi://.../{var}/...` template. On success,
+// fills `out` with each {var} -> the corresponding path segment and returns
+// true. Only simple single-segment {var} expansion is supported (no reserved
+// expansion, no query templates). A segment bound to a var must be non-empty
+// and contain no '/'.
+bool matchUriTemplate(const std::string& tmpl, const std::string& uri,
+                      std::map<std::string, std::string>& out) {
+    size_t ti = 0, ui = 0;
+    std::map<std::string, std::string> bound;
+    while (ti < tmpl.size()) {
+        if (tmpl[ti] == '{') {
+            size_t close = tmpl.find('}', ti);
+            if (close == std::string::npos) {
+                return false;
+            }
+            std::string var = tmpl.substr(ti + 1, close - ti - 1);
+            char delim = (close + 1 < tmpl.size()) ? tmpl[close + 1] : '\0';
+            size_t seg_end = (delim == '\0') ? uri.size() : uri.find(delim, ui);
+            if (seg_end == std::string::npos) {
+                seg_end = uri.size();
+            }
+            std::string value = uri.substr(ui, seg_end - ui);
+            if (value.empty() || value.find('/') != std::string::npos) {
+                return false;
+            }
+            bound[var] = value;
+            ui = seg_end;
+            ti = close + 1;
+        } else {
+            if (ui >= uri.size() || uri[ui] != tmpl[ti]) {
+                return false;
+            }
+            ++ti;
+            ++ui;
+        }
+    }
+    if (ui != uri.size()) {
+        return false;
+    }
+    out = std::move(bound);
+    return true;
+}
+
+const EndpointConfig* findResourceEndpointByURI(
+    const std::vector<EndpointConfig>& endpoints,
+    const std::string& uri,
+    std::map<std::string, std::string>& bound_params) {
+    bound_params.clear();
+    if (uri.find("flapi://") != 0) {
+        return nullptr;
+    }
+
+    // 1) Exact static match: flapi://<name>.
+    const std::string resource_name = uri.substr(8);
+    for (const auto& endpoint : endpoints) {
+        if (endpoint.isMCPResource() && endpoint.mcp_resource->uri_template.empty()
+            && endpoint.mcp_resource->name == resource_name) {
+            return &endpoint;
+        }
+    }
+
+    // 2) Templated match: bind {var} path segments into params.
+    for (const auto& endpoint : endpoints) {
+        if (endpoint.isMCPResource() && !endpoint.mcp_resource->uri_template.empty()) {
+            std::map<std::string, std::string> bound;
+            if (matchUriTemplate(endpoint.mcp_resource->uri_template, uri, bound)) {
+                bound_params = std::move(bound);
+                return &endpoint;
+            }
+        }
+    }
+
+    return nullptr;
+}
+
 }  // namespace
 
 MCPRouteHandlers::PreparedHostCall MCPRouteHandlers::prepareHostCall(const MCPRequest& request,
@@ -2125,17 +2482,17 @@ MCPRouteHandlers::PreparedHostCall MCPRouteHandlers::prepareHostCall(const MCPRe
             prepared.name = stringMember(prepared.params_storage, "taskId");
         }
         if (!prepared.name.empty()) {
-            const std::string resource_name =
-                prepared.name.rfind("flapi://", 0) == 0
-                    ? prepared.name.substr(std::string("flapi://").size())
-                    : std::string();
             const auto endpoint_table = config_manager_->getEndpoints();
-            for (const auto& e : *endpoint_table) {
-                if ((m == "tools/call" && e.isMCPTool() && e.mcp_tool->name == prepared.name)
-                    || (m == "prompts/get" && e.isMCPPrompt() && e.mcp_prompt->name == prepared.name)
-                    || (m == "resources/read" && e.isMCPResource() && e.mcp_resource->name == resource_name)) {
-                    prepared.endpoint = &e;
-                    break;
+            if (m == "resources/read") {
+                std::map<std::string, std::string> ignored_bound;
+                prepared.endpoint = findResourceEndpointByURI(*endpoint_table, prepared.name, ignored_bound);
+            } else {
+                for (const auto& e : *endpoint_table) {
+                    if ((m == "tools/call" && e.isMCPTool() && e.mcp_tool->name == prepared.name)
+                        || (m == "prompts/get" && e.isMCPPrompt() && e.mcp_prompt->name == prepared.name)) {
+                        prepared.endpoint = &e;
+                        break;
+                    }
                 }
             }
         }
@@ -2334,12 +2691,13 @@ MCPResponse MCPRouteHandlers::handleServerDiscoverRequest(const MCPRequest& requ
         }
         result["supportedVersions"] = std::move(versions);
 
-        // Advertise listChanged: true (pushed over GET SSE) and the Tasks
-        // extension so clients can opt into asynchronous tool execution.
-        result["capabilities"]["tools"]["listChanged"] = true;
+        // Advertise listChanged: true when plain-HTTP GET SSE is available
+        // (false under TLS, where GET returns 405), and the Tasks extension.
+        const bool list_changed = isSseSupported();
+        result["capabilities"]["tools"]["listChanged"] = list_changed;
         result["capabilities"]["resources"]["subscribe"] = false;
-        result["capabilities"]["resources"]["listChanged"] = true;
-        result["capabilities"]["prompts"]["listChanged"] = true;
+        result["capabilities"]["resources"]["listChanged"] = list_changed;
+        result["capabilities"]["prompts"]["listChanged"] = list_changed;
         result["capabilities"]["completions"] = crow::json::wvalue::object();
         result["capabilities"]["extensions"][flapi::mcp::constants::EXTENSION_TASKS] =
             crow::json::wvalue::object();
@@ -2357,7 +2715,7 @@ MCPResponse MCPRouteHandlers::handleServerDiscoverRequest(const MCPRequest& requ
 
         response.result = result.dump();
     } catch (const std::exception& e) {
-        response.error = formatJsonRpcError(-32603, "server/discover error: " + std::string(e.what()));
+        response.error = jsonRpcError(-32603, "server/discover error: " + std::string(e.what()));
     }
 
     return response;
@@ -2396,23 +2754,14 @@ MCPResponse MCPRouteHandlers::handleTasksGetRequest(const MCPRequest& request, c
         if (!extractRequiredStringParam(request.params, "taskId", task_id, response)) {
             return response;
         }
-        std::string principal;
-        if (auth_handler_) {
-            auto ac = auth_handler_->authenticate(http_req);
-            if (ac && !ac->username.empty()) {
-                principal = ac->username;
-            }
-        }
-        if (principal.empty()) {
-            principal = "anonymous";
-        }
+        const std::string principal = taskPrincipalOf(http_req);
 
         MCPTaskManager::Task task;
         bool found = false;
         if (!task_manager_ || !task_manager_->get(task_id, principal, task, found)) {
             // Not found and not-authorized are both reported as not found so a
             // task id cannot be probed across principals.
-            response.error = formatJsonRpcError(-32602, "Task not found: " + task_id);
+            response.error = jsonRpcError(-32602, "Task not found: " + task_id);
             return response;
         }
 
@@ -2425,7 +2774,7 @@ MCPResponse MCPRouteHandlers::handleTasksGetRequest(const MCPRequest& request, c
         }
         response.result = result.dump();
     } catch (const std::exception& e) {
-        response.error = formatJsonRpcError(-32603, "tasks/get error: " + std::string(e.what()));
+        response.error = jsonRpcError(-32603, "tasks/get error: " + std::string(e.what()));
     }
     return response;
 }
@@ -2437,56 +2786,42 @@ MCPResponse MCPRouteHandlers::handleTasksCancelRequest(const MCPRequest& request
         if (!extractRequiredStringParam(request.params, "taskId", task_id, response)) {
             return response;
         }
-        std::string principal;
-        if (auth_handler_) {
-            auto ac = auth_handler_->authenticate(http_req);
-            if (ac && !ac->username.empty()) {
-                principal = ac->username;
-            }
-        }
-        if (principal.empty()) {
-            principal = "anonymous";
-        }
+        const std::string principal = taskPrincipalOf(http_req);
 
         const bool ok = task_manager_ && task_manager_->cancel(task_id, principal);
         if (!ok) {
-            response.error = formatJsonRpcError(-32602, "Task not found: " + task_id);
+            response.error = jsonRpcError(-32602, "Task not found: " + task_id);
             return response;
         }
         crow::json::wvalue result;
         result["taskId"] = task_id;
-        result["status"] = "cancelling";
-        // Why the task may not stop at once, as the host said (McpTaskHooks::on_cancel).
+        // Why the task may not stop at once, as the host said (McpTaskHooks::on_cancel),
+        // and report actual terminal status if the task had already finished.
         MCPTaskManager::Task task;
         bool found = false;
-        if (task_manager_->get(task_id, principal, task, found) && !task.status_message.empty()) {
-            result["statusMessage"] = task.status_message;
+        if (task_manager_->get(task_id, principal, task, found)) {
+            switch (task.status) {
+                case MCPTaskManager::Status::Working:   result["status"] = "cancelling"; break;
+                case MCPTaskManager::Status::Completed: result["status"] = "completed"; break;
+                case MCPTaskManager::Status::Failed:    result["status"] = "failed"; break;
+                case MCPTaskManager::Status::Cancelled: result["status"] = "cancelled"; break;
+            }
+            if (!task.status_message.empty()) {
+                result["statusMessage"] = task.status_message;
+            }
+        } else {
+            result["status"] = "cancelling";
         }
         response.result = result.dump();
     } catch (const std::exception& e) {
-        response.error = formatJsonRpcError(-32603, "tasks/cancel error: " + std::string(e.what()));
+        response.error = jsonRpcError(-32603, "tasks/cancel error: " + std::string(e.what()));
     }
     return response;
 }
 
-MCPResponse MCPRouteHandlers::handleInitializeRequest(const MCPRequest& request, const crow::request& http_req) const {
+MCPResponse MCPRouteHandlers::handleInitializeRequest(const MCPRequest& request, const crow::request&) const {
     MCPResponse response;
     response.id = request.id;
-
-    // Layer 1: Protocol-level authentication (mcp.auth)
-    std::optional<MCPSession::AuthContext> auth_context;
-    if (auth_handler_ && auth_handler_->methodRequiresAuth("initialize")) {
-        auth_context = auth_handler_->authenticate(http_req);
-        if (!auth_context) {
-            CROW_LOG_WARNING << "MCP initialize: authentication required but failed";
-            notifyAuthFailed(http_req);
-            response.error = mcpAuthFailureError(http_req, "initialize");
-            response.http_status = 401;
-            response.www_authenticate = buildWwwAuthenticate(http_req, /*insufficient_scope=*/false);
-            return response;
-        }
-        CROW_LOG_INFO << "MCP initialize: authenticated as " << auth_context->username;
-    }
 
     try {
         // Extract client protocol version from request params
@@ -2534,15 +2869,16 @@ MCPResponse MCPRouteHandlers::handleInitializeRequest(const MCPRequest& request,
         crow::json::wvalue result;
         result["protocolVersion"] = negotiated_version;
         result["capabilities"] = crow::json::wvalue();
-        // listChanged is advertised as true: flAPI streams server-initiated
-        // notifications/*/list_changed over GET SSE (`Accept: text/event-stream`).
+        // listChanged is advertised as true when plain-HTTP GET SSE is available
+        // (false under TLS, where GET returns 405).
+        const bool list_changed = isSseSupported();
         result["capabilities"]["tools"] = crow::json::wvalue();
-        result["capabilities"]["tools"]["listChanged"] = true;
+        result["capabilities"]["tools"]["listChanged"] = list_changed;
         result["capabilities"]["resources"] = crow::json::wvalue();
         result["capabilities"]["resources"]["subscribe"] = false;
-        result["capabilities"]["resources"]["listChanged"] = true;
+        result["capabilities"]["resources"]["listChanged"] = list_changed;
         result["capabilities"]["prompts"] = crow::json::wvalue();
-        result["capabilities"]["prompts"]["listChanged"] = true;
+        result["capabilities"]["prompts"]["listChanged"] = list_changed;
         result["capabilities"]["logging"] = crow::json::wvalue::object();  // NEW in 2025-11-25; must serialize as {} — null fails strict client schema validation (#100)
         if (config_manager_ && !config_manager_->liveDashboardsSnapshot()->empty()) {
             result["capabilities"]["extensions"]["io.modelcontextprotocol/ui"] = crow::json::wvalue::object();
@@ -2574,6 +2910,44 @@ MCPResponse MCPRouteHandlers::handleToolsListRequest(const MCPRequest& request, 
     try {
         auto tool_definitions = getToolDefinitionsFromConfig();
         CROW_LOG_DEBUG << "Tools list request: found " << tool_definitions.size() << " tools";
+
+        // Filter dashboard tool descriptions (and omit dashboard tools when
+        // the caller has zero authorized dashboards) so restricted dashboard
+        // metadata is never leaked via tools/list (Dashboards V-05).
+        const auto all_dashboards = config_manager_ ? config_manager_->liveDashboardsSnapshot() : nullptr;
+        if (all_dashboards && !all_dashboards->empty()) {
+            const auto visible_dashboards = getVisibleDashboards(http_req);
+            if (visible_dashboards.size() < all_dashboards->size()) {
+                std::vector<crow::json::wvalue> filtered_tools;
+                filtered_tools.reserve(tool_definitions.size());
+                for (auto& def : tool_definitions) {
+                    auto parsed = crow::json::load(def.dump());
+                    const std::string name = parsed ? stringMember(parsed, "name") : std::string();
+                    const bool is_dash_tool =
+                        (name == "dashboard_panel" || name == "open_dashboard" ||
+                         name == "set_dashboard_view" || name == "render_dashboard_view");
+                    if (!is_dash_tool) {
+                        filtered_tools.push_back(std::move(def));
+                        continue;
+                    }
+                    if (visible_dashboards.empty()) {
+                        continue;
+                    }
+                    if (name == "dashboard_panel") {
+                        def["description"] = buildDashboardToolDescription(visible_dashboards);
+                    } else if (name == "open_dashboard") {
+                        def["description"] = buildOpenDashboardToolDescription(visible_dashboards);
+                    } else if (name == "set_dashboard_view") {
+                        def["description"] = buildSetDashboardViewToolDescription(visible_dashboards);
+                    } else if (name == "render_dashboard_view") {
+                        def["description"] = buildRenderDashboardViewToolDescription(visible_dashboards);
+                    }
+                    filtered_tools.push_back(std::move(def));
+                }
+                tool_definitions = std::move(filtered_tools);
+            }
+        }
+
         if (list_filter_) {
             // Before pagination: pages are cut from what this caller may see.
             const McpPrincipal principal = principalOf(http_req);
@@ -2628,7 +3002,7 @@ MCPResponse MCPRouteHandlers::handleToolsListRequest(const MCPRequest& request, 
         CROW_LOG_DEBUG << "Tools list response: " << response.result;
     } catch (const std::exception& e) {
         CROW_LOG_ERROR << "Tools list error: " << e.what();
-        response.error = formatJsonRpcError(-32603, "Tools list error: " + std::string(e.what()));
+        response.error = jsonRpcError(-32603, "Tools list error: " + std::string(e.what()));
     }
 
     return response;
@@ -2685,15 +3059,15 @@ MCPResponse MCPRouteHandlers::handleToolsCallRequest(const MCPRequest& request, 
                     // not an internal one: -32603 "Tool execution failed:
                     // Authentication validation failed" sent clients looking for
                     // a server bug. -32001 is the adapter's auth code.
-                    response.error = formatJsonRpcError(-32001, config_result.error_message);
+                    response.error = jsonRpcError(-32001, config_result.error_message);
                 } else {
                     // Config-service (flapi_*) tools are management operations;
                     // their failures stay JSON-RPC errors (isError is reserved for
                     // data/endpoint tool execution the model can self-correct).
-                    response.error = formatJsonRpcError(-32603, "Tool execution failed: " + config_result.error_message);
+                    response.error = jsonRpcError(-32603, "Tool execution failed: " + config_result.error_message);
                 }
             } else {
-                response.error = formatJsonRpcError(-32603, "Tool execution failed: Config tools not available");
+                response.error = jsonRpcError(-32603, "Tool execution failed: Config tools not available");
             }
         } else if ((tool_name == "open_dashboard" || tool_name == "set_dashboard_view") &&
                    config_manager_ && !config_manager_->getDashboards()->empty()) {
@@ -2708,29 +3082,27 @@ MCPResponse MCPRouteHandlers::handleToolsCallRequest(const MCPRequest& request, 
             auto args_r = crow::json::load(raw_args);
             if (!args_r || args_r.t() != crow::json::type::Object || !args_r.has("dashboard") ||
                 args_r["dashboard"].t() != crow::json::type::String) {
-                response.error = formatJsonRpcError(-32602, "Missing or invalid 'dashboard' parameter");
+                response.error = jsonRpcError(-32602, "Missing or invalid 'dashboard' parameter");
                 response.http_status = 400;
                 return response;
             }
             const std::string dash_id = args_r["dashboard"].s();
             const auto dash = config_manager_->getDashboardById(dash_id);
             if (!dash) {
-                response.error = formatJsonRpcError(-32602, "Unknown dashboard '" + dash_id + "'");
+                response.error = jsonRpcError(-32602, "Unknown dashboard '" + dash_id + "'");
                 response.http_status = 400;
                 return response;
             }
             if (auto denial = authorizeMCPEntity(
                     http_req, dash->allowed_roles, "Dashboard '" + dash->id + "'")) {
-                response.error = formatJsonRpcError(-32000, "Permission denied: " + *denial);
-                response.http_status = 403;
-                response.www_authenticate = buildWwwAuthenticate(http_req, /*insufficient_scope=*/true);
+                setPermissionDenied(response, http_req, "Permission denied: " + *denial);
                 return response;
             }
             if (args_r.has("view")) {
                 const auto vres = DashboardViewValidator::validateAndNormalize(
                     *dash, &args_r["view"], /*require_view=*/false);
                 if (!vres.valid) {
-                    response.error = formatJsonRpcError(vres.error_code, vres.error_message);
+                    response.error = jsonRpcError(vres.error_code, vres.error_message);
                     response.http_status = vres.http_status;
                     return response;
                 }
@@ -2746,11 +3118,9 @@ MCPResponse MCPRouteHandlers::handleToolsCallRequest(const MCPRequest& request, 
                                       : DashboardExecutor::execute(*dash, args_r, user_roles, enforce_rbac, *db_manager_);
             if (!exec_res.success) {
                 if (exec_res.http_status == 403) {
-                    response.error = formatJsonRpcError(-32000, "Permission denied: " + exec_res.error_message);
-                    response.http_status = 403;
-                    response.www_authenticate = buildWwwAuthenticate(http_req, /*insufficient_scope=*/true);
+                    setPermissionDenied(response, http_req, "Permission denied: " + exec_res.error_message);
                 } else if (exec_res.error_code == -32602) {
-                    response.error = formatJsonRpcError(-32602, exec_res.error_message);
+                    response.error = jsonRpcError(-32602, exec_res.error_message);
                     response.http_status = 400;
                 } else {
                     mcp::ContentResponse cr;
@@ -2811,8 +3181,13 @@ MCPResponse MCPRouteHandlers::handleToolsCallRequest(const MCPRequest& request, 
                 }
                 const bool tool_async = ep && ep->mcp_tool
                     && (ep->mcp_tool->async || ep->mcp_tool->async_after_ms > 0);
+                // `_dryRun: true` previews the rendered SQL inline and never submits
+                // an async task (V-13).
+                const auto parsed_args = crow::json::load(arguments.dump());
+                const bool is_dry_run_call = parsed_args && parsed_args.t() == crow::json::type::Object &&
+                    parsed_args.has("_dryRun") && parsed_args["_dryRun"].t() == crow::json::type::True;
                 if (request.modern_era && clientSupportsTasks(request) && tool_async
-                    && task_manager_ && tool_handler_) {
+                    && !is_dry_run_call && task_manager_ && tool_handler_) {
                     const auto& mcp_cfg = config_manager_->getMCPConfig();
                     // RBAC BEFORE submitting: otherwise a denied-but-authenticated
                     // caller would still get a taskId and consume a queue slot, and
@@ -2826,9 +3201,7 @@ MCPResponse MCPRouteHandlers::handleToolsCallRequest(const MCPRequest& request, 
                         MCPAuthorizationPolicy policy;
                         auto decision = policy.authorize(*ep, user_roles, mcp_auth_enabled);
                         if (!decision.allowed) {
-                            response.error = formatJsonRpcError(-32000, "Permission denied: " + decision.reason);
-                            response.http_status = 403;
-                            response.www_authenticate = buildWwwAuthenticate(http_req, /*insufficient_scope=*/true);
+                            setPermissionDenied(response, http_req, "Permission denied: " + decision.reason);
                             return response;
                         }
                     }
@@ -2846,11 +3219,11 @@ MCPResponse MCPRouteHandlers::handleToolsCallRequest(const MCPRequest& request, 
                         } catch (const std::exception& e) {
                             CROW_LOG_ERROR << "the host could not start a task for " << clientText(tool_name) << ": "
                                            << e.what();
-                            response.error = formatJsonRpcError(-32603, "Internal error: the host could not start the task");
+                            response.error = jsonRpcError(-32603, "Internal error: the host could not start the task");
                             return response;
                         } catch (...) {
                             CROW_LOG_ERROR << "the host could not start a task for " << clientText(tool_name);
-                            response.error = formatJsonRpcError(-32603, "Internal error: the host could not start the task");
+                            response.error = jsonRpcError(-32603, "Internal error: the host could not start the task");
                             return response;
                         }
                     }
@@ -2905,7 +3278,7 @@ MCPResponse MCPRouteHandlers::handleToolsCallRequest(const MCPRequest& request, 
                         mcp_cfg.tasks_default_ttl_ms, mcp_cfg.tasks_poll_interval_ms, work,
                         std::move(on_cancel), new_task_id);
                     if (task_id.empty()) {
-                        response.error = formatJsonRpcError(-32603,
+                        response.error = jsonRpcError(-32603,
                             "Task queue is full; retry shortly");
                         return response;
                     }
@@ -2973,15 +3346,13 @@ MCPResponse MCPRouteHandlers::handleToolsCallRequest(const MCPRequest& request, 
                     }
                 } else if (result.failure_kind == MCPToolExecutionResult::FailureKind::NotFound) {
                     // Unknown tool is a protocol-level error the model cannot fix.
-                    response.error = formatJsonRpcError(-32602, result.error_message);
+                    response.error = jsonRpcError(-32602, result.error_message);
                 } else if (result.failure_kind == MCPToolExecutionResult::FailureKind::PermissionDenied) {
                     // RBAC denial: the caller authenticated (Layer 1) but lacks
                     // the tool's role → HTTP 403 insufficient_scope (RFC 6750).
-                    response.error = formatJsonRpcError(-32000, result.error_message);
-                    response.http_status = 403;
-                    response.www_authenticate = buildWwwAuthenticate(http_req, /*insufficient_scope=*/true);
+                    setPermissionDenied(response, http_req, result.error_message);
                 } else if (result.failure_kind == MCPToolExecutionResult::FailureKind::ServiceUnavailable) {
-                    response.error = formatJsonRpcError(-32000, result.error_message);
+                    response.error = jsonRpcError(-32000, result.error_message);
                     response.http_status = 503;
                 } else {
                     // Tool-execution failures the model CAN act on (bad
@@ -3001,7 +3372,7 @@ MCPResponse MCPRouteHandlers::handleToolsCallRequest(const MCPRequest& request, 
                     response.result = mcp_result.dump();
                 }
             } else {
-                response.error = formatJsonRpcError(-32601, "Tool handler not available");
+                response.error = jsonRpcError(-32601, "Tool handler not available");
             }
         }
     } catch (const std::exception& e) {
@@ -3012,7 +3383,7 @@ MCPResponse MCPRouteHandlers::handleToolsCallRequest(const MCPRequest& request, 
         if (const auto* rc = RequestContextScope::current()) {
             message += " under request_id " + std::string(rc->requestIdView());
         }
-        response.error = formatJsonRpcError(-32603, message + ".");
+        response.error = jsonRpcError(-32603, message + ".");
     }
 
     return response;
@@ -3024,17 +3395,36 @@ MCPResponse MCPRouteHandlers::handleResourcesListRequest(const MCPRequest& reque
 
     try {
         auto resource_definitions = getResourceDefinitionsFromConfig();
-        if (sessionSupportsMcpApp(request, http_req) && config_manager_) {
-            auto dashboards = config_manager_->liveDashboardsSnapshot();
-            if (dashboards) {
-                for (const auto& d : *dashboards) {
-                    crow::json::wvalue ui_def;
-                    ui_def["name"] = d.id + "-ui";
-                    ui_def["description"] = "Interactive MCP App UI for dashboard " + d.id;
-                    ui_def["mimeType"] = "text/html;profile=mcp-app";
-                    ui_def["uri"] = d.uiResourceUri();
-                    resource_definitions.push_back(std::move(ui_def));
+        const auto all_dashboards = config_manager_ ? config_manager_->liveDashboardsSnapshot() : nullptr;
+        std::vector<DashboardConfig> visible_dashboards;
+        std::unordered_set<std::string> visible_dashboard_uris;
+        if (all_dashboards && !all_dashboards->empty()) {
+            visible_dashboards = getVisibleDashboards(http_req);
+            for (const auto& d : visible_dashboards) {
+                visible_dashboard_uris.insert(d.resourceUri());
+            }
+            if (visible_dashboards.size() < all_dashboards->size()) {
+                std::vector<crow::json::wvalue> filtered;
+                filtered.reserve(resource_definitions.size());
+                for (auto& def : resource_definitions) {
+                    auto parsed = crow::json::load(def.dump());
+                    const std::string uri = parsed ? stringMember(parsed, "uri") : std::string();
+                    if (uri.rfind("flapi://dashboards/", 0) == 0 && visible_dashboard_uris.count(uri) == 0) {
+                        continue;
+                    }
+                    filtered.push_back(std::move(def));
                 }
+                resource_definitions = std::move(filtered);
+            }
+        }
+        if (sessionSupportsMcpApp(request, http_req) && config_manager_) {
+            for (const auto& d : visible_dashboards) {
+                crow::json::wvalue ui_def;
+                ui_def["name"] = d.id + "-ui";
+                ui_def["description"] = "Interactive MCP App UI for dashboard " + d.id;
+                ui_def["mimeType"] = "text/html;profile=mcp-app";
+                ui_def["uri"] = d.uiResourceUri();
+                resource_definitions.push_back(std::move(ui_def));
             }
         }
         if (list_filter_) {
@@ -3081,7 +3471,7 @@ MCPResponse MCPRouteHandlers::handleResourcesListRequest(const MCPRequest& reque
 
         response.result = result.dump();
     } catch (const std::exception& e) {
-        response.error = formatJsonRpcError(-32603, "Resources list error: " + std::string(e.what()));
+        response.error = jsonRpcError(-32603, "Resources list error: " + std::string(e.what()));
     }
 
     return response;
@@ -3128,7 +3518,7 @@ MCPResponse MCPRouteHandlers::handleResourcesTemplatesListRequest(const MCPReque
         }
         response.result = result.dump();
     } catch (const std::exception& e) {
-        response.error = formatJsonRpcError(-32603, "Resource templates list error: " + std::string(e.what()));
+        response.error = jsonRpcError(-32603, "Resource templates list error: " + std::string(e.what()));
     }
 
     return response;
@@ -3152,16 +3542,14 @@ MCPResponse MCPRouteHandlers::handleResourcesReadRequest(const MCPRequest& reque
             const std::string dash_id = resource_uri.substr(sizeof(kDashboardUriPrefix) - 1);
             const auto dash = config_manager_ ? config_manager_->getDashboardById(dash_id) : std::nullopt;
             if (!dash) {
-                response.error = formatJsonRpcError(-32602, "Resource not found: " + resource_uri);
+                response.error = jsonRpcError(-32602, "Resource not found: " + resource_uri);
                 return response;
             }
             if (auto denial = authorizeMCPEntity(
                     http_req, dash->allowed_roles, "Dashboard '" + dash->id + "'")) {
                 CROW_LOG_WARNING << "MCP resources/read denied for dashboard '"
                                  << dash->id << "': " << *denial;
-                response.error = formatJsonRpcError(-32000, "Permission denied: " + *denial);
-                response.http_status = 403;
-                response.www_authenticate = buildWwwAuthenticate(http_req, /*insufficient_scope=*/true);
+                setPermissionDenied(response, http_req, "Permission denied: " + *denial);
                 return response;
             }
             crow::json::wvalue content;
@@ -3179,16 +3567,14 @@ MCPResponse MCPRouteHandlers::handleResourcesReadRequest(const MCPRequest& reque
             const std::string dash_id = resource_uri.substr(sizeof(kDashboardUiUriPrefix) - 1);
             const auto dash = config_manager_ ? config_manager_->getDashboardById(dash_id) : std::nullopt;
             if (!dash) {
-                response.error = formatJsonRpcError(-32602, "Resource not found: " + resource_uri);
+                response.error = jsonRpcError(-32602, "Resource not found: " + resource_uri);
                 return response;
             }
             if (auto denial = authorizeMCPEntity(
                     http_req, dash->allowed_roles, "Dashboard '" + dash->id + "'")) {
                 CROW_LOG_WARNING << "MCP resources/read ui:// denied for dashboard '"
                                  << dash->id << "': " << *denial;
-                response.error = formatJsonRpcError(-32000, "Permission denied: " + *denial);
-                response.http_status = 403;
-                response.www_authenticate = buildWwwAuthenticate(http_req, /*insufficient_scope=*/true);
+                setPermissionDenied(response, http_req, "Permission denied: " + *denial);
                 return response;
             }
             const std::string self_origin = DashboardAppHandler::buildSelfOriginFromRequest(
@@ -3211,7 +3597,7 @@ MCPResponse MCPRouteHandlers::handleResourcesReadRequest(const MCPRequest& reque
         std::map<std::string, std::string> bound_params;
         auto resource_config = findResourceByURI(resource_uri, bound_params);
         if (!resource_config) {
-            response.error = formatJsonRpcError(-32602, "Resource not found: " + resource_uri);
+            response.error = jsonRpcError(-32602, "Resource not found: " + resource_uri);
             return response;
         }
 
@@ -3227,9 +3613,7 @@ MCPResponse MCPRouteHandlers::handleResourcesReadRequest(const MCPRequest& reque
             // The caller already passed Layer-1 authentication to reach here, so
             // a role denial is an authorization failure: HTTP 403 with
             // error="insufficient_scope" (RFC 6750).
-            response.error = formatJsonRpcError(-32000, "Permission denied: " + *denial);
-            response.http_status = 403;
-            response.www_authenticate = buildWwwAuthenticate(http_req, /*insufficient_scope=*/true);
+            setPermissionDenied(response, http_req, "Permission denied: " + *denial);
             return response;
         }
 
@@ -3243,7 +3627,7 @@ MCPResponse MCPRouteHandlers::handleResourcesReadRequest(const MCPRequest& reque
         if (const auto invalid = validateMcpParams(*resource_config, bound_params); !invalid.empty()) {
             CROW_LOG_WARNING << "MCP resources/read rejected for '"
                              << resource_config->mcp_resource->name << "': " << invalid;
-            response.error = formatJsonRpcError(
+            response.error = jsonRpcError(
                 -32602, "Invalid parameters for resource '" + resource_config->mcp_resource->name +
                             "': " + invalid);
             return response;
@@ -3252,7 +3636,7 @@ MCPResponse MCPRouteHandlers::handleResourcesReadRequest(const MCPRequest& reque
         if (auto cache_manager = db_manager_->getCacheManager()) {
             if (auto readiness = cache_manager->readinessBlock(config_manager_, *resource_config)) {
                 auto body = CacheManager::readinessBlockJson(*readiness);
-                response.error = formatJsonRpcError(-32000, body.dump());
+                response.error = jsonRpcError(-32000, body.dump());
                 response.http_status = 503;
                 return response;
             }
@@ -3296,7 +3680,7 @@ MCPResponse MCPRouteHandlers::handleResourcesReadRequest(const MCPRequest& reque
             // Scrubbed before logging too - see the REST and tools/call paths.
             CROW_LOG_ERROR << "for resource "
                            << resource_config->mcp_resource->name << ": " << public_detail;
-            response.error = formatJsonRpcError(-32603, public_detail);
+            response.error = jsonRpcError(-32603, public_detail);
         }
     } catch (const std::exception& e) {
         // The OUTER catch. Only the inner one was scrubbed, so anything
@@ -3304,61 +3688,12 @@ MCPResponse MCPRouteHandlers::handleResourcesReadRequest(const MCPRequest& reque
         // There is no endpoint in scope here - the lookup may be what failed -
         // so there are no secrets to enumerate, and the detail goes to the log.
         CROW_LOG_ERROR << "Resource read error: " << e.what();
-        response.error = formatJsonRpcError(
+        response.error = jsonRpcError(
             -32603, "Resource read error: see the server log for details.");
     }
 
     return response;
 }
-
-namespace {
-
-// Match a concrete URI against a `flapi://.../{var}/...` template. On success,
-// fills `out` with each {var} -> the corresponding path segment and returns
-// true. Only simple single-segment {var} expansion is supported (no reserved
-// expansion, no query templates). A segment bound to a var must be non-empty
-// and contain no '/'.
-bool matchUriTemplate(const std::string& tmpl, const std::string& uri,
-                      std::map<std::string, std::string>& out) {
-    size_t ti = 0, ui = 0;
-    std::map<std::string, std::string> bound;
-    while (ti < tmpl.size()) {
-        if (tmpl[ti] == '{') {
-            size_t close = tmpl.find('}', ti);
-            if (close == std::string::npos) {
-                return false;
-            }
-            std::string var = tmpl.substr(ti + 1, close - ti - 1);
-            // The variable captures up to the next literal char in the template
-            // (or end of string).
-            char delim = (close + 1 < tmpl.size()) ? tmpl[close + 1] : '\0';
-            size_t seg_end = (delim == '\0') ? uri.size() : uri.find(delim, ui);
-            if (seg_end == std::string::npos) {
-                seg_end = uri.size();
-            }
-            std::string value = uri.substr(ui, seg_end - ui);
-            if (value.empty() || value.find('/') != std::string::npos) {
-                return false;
-            }
-            bound[var] = value;
-            ui = seg_end;
-            ti = close + 1;
-        } else {
-            if (ui >= uri.size() || uri[ui] != tmpl[ti]) {
-                return false;
-            }
-            ++ti;
-            ++ui;
-        }
-    }
-    if (ui != uri.size()) {
-        return false;
-    }
-    out = std::move(bound);
-    return true;
-}
-
-} // namespace
 
 ResponseShape resourceResponseShape(const EndpointConfig& endpoint) {
     ResponseShape shape;
@@ -3384,33 +3719,10 @@ ResponseShape resourceResponseShape(const EndpointConfig& endpoint) {
 // Resource functionality implementation
 std::optional<EndpointConfig> MCPRouteHandlers::findResourceByURI(
     const std::string& uri, std::map<std::string, std::string>& bound_params) const {
-    bound_params.clear();
-    if (uri.find("flapi://") != 0) {
-        return std::nullopt;
-    }
-
     const auto endpoints = config_manager_->getEndpoints();   // pinned snapshot
-
-    // 1) Exact static match: flapi://<name>.
-    std::string resource_name = uri.substr(8);
-    for (const auto& endpoint : *endpoints) {
-        if (endpoint.isMCPResource() && endpoint.mcp_resource->uri_template.empty()
-            && endpoint.mcp_resource->name == resource_name) {
-            return endpoint;
-        }
+    if (const EndpointConfig* found = findResourceEndpointByURI(*endpoints, uri, bound_params)) {
+        return *found;
     }
-
-    // 2) Templated match: bind {var} path segments into params.
-    for (const auto& endpoint : *endpoints) {
-        if (endpoint.isMCPResource() && !endpoint.mcp_resource->uri_template.empty()) {
-            std::map<std::string, std::string> bound;
-            if (matchUriTemplate(endpoint.mcp_resource->uri_template, uri, bound)) {
-                bound_params = std::move(bound);
-                return endpoint;
-            }
-        }
-    }
-
     return std::nullopt;
 }
 
@@ -3541,7 +3853,7 @@ MCPResponse MCPRouteHandlers::handlePromptsListRequest(const MCPRequest& request
         }
         response.result = result.dump();
     } catch (const std::exception& e) {
-        response.error = formatJsonRpcError(-32603, "Prompts list error: " + std::string(e.what()));
+        response.error = jsonRpcError(-32603, "Prompts list error: " + std::string(e.what()));
     }
 
     return response;
@@ -3563,7 +3875,7 @@ MCPResponse MCPRouteHandlers::handlePromptsGetRequest(const MCPRequest& request,
         // Find the prompt configuration by name
         auto prompt_config = findPromptByName(prompt_name);
         if (!prompt_config) {
-            response.error = formatJsonRpcError(-32602, "Prompt not found: " + prompt_name);
+            response.error = jsonRpcError(-32602, "Prompt not found: " + prompt_name);
             return response;
         }
 
@@ -3576,9 +3888,7 @@ MCPResponse MCPRouteHandlers::handlePromptsGetRequest(const MCPRequest& request,
             // The caller already passed Layer-1 authentication to reach here, so
             // a role denial is an authorization failure: HTTP 403 with
             // error="insufficient_scope" (RFC 6750).
-            response.error = formatJsonRpcError(-32000, "Permission denied: " + *denial);
-            response.http_status = 403;
-            response.www_authenticate = buildWwwAuthenticate(http_req, /*insufficient_scope=*/true);
+            setPermissionDenied(response, http_req, "Permission denied: " + *denial);
             return response;
         }
 
@@ -3592,7 +3902,7 @@ MCPResponse MCPRouteHandlers::handlePromptsGetRequest(const MCPRequest& request,
         crow::json::wvalue result = processPromptTemplate(*prompt_config, arguments_ptr);
         response.result = result.dump();
     } catch (const std::exception& e) {
-        response.error = formatJsonRpcError(-32603, "Prompt get error: " + std::string(e.what()));
+        response.error = jsonRpcError(-32603, "Prompt get error: " + std::string(e.what()));
     }
 
     return response;
@@ -3709,7 +4019,7 @@ MCPResponse MCPRouteHandlers::handleLoggingSetLevelRequest(const MCPRequest& req
     try {
         // Extract log level from params
         if (request.params.count("level") == 0) {
-            response.error = "{\"code\":-32602,\"message\":\"Invalid params: missing 'level' field\"}";
+            response.error = jsonRpcError(-32602, "Invalid params: missing 'level' field");
             return response;
         }
 
@@ -3719,7 +4029,7 @@ MCPResponse MCPRouteHandlers::handleLoggingSetLevelRequest(const MCPRequest& req
         if (JsonUtils::isString(level_value)) {
             log_level = JsonUtils::extractString(level_value);
         } else {
-            response.error = "{\"code\":-32602,\"message\":\"Invalid params: 'level' must be a string\"}";
+            response.error = jsonRpcError(-32602, "Invalid params: 'level' must be a string");
             return response;
         }
 
@@ -3769,7 +4079,7 @@ MCPResponse MCPRouteHandlers::handleCompletionCompleteRequest(const MCPRequest& 
         // value: partial value prefix
 
         if (request.params.count("ref") == 0 || request.params.count("argument") == 0) {
-            response.error = "{\"code\":-32602,\"message\":\"Invalid params: missing 'ref' or 'argument' field\"}";
+            response.error = jsonRpcError(-32602, "Invalid params: missing 'ref' or 'argument' field");
             return response;
         }
 
@@ -3779,7 +4089,7 @@ MCPResponse MCPRouteHandlers::handleCompletionCompleteRequest(const MCPRequest& 
         if (JsonUtils::isString(ref_value)) {
             ref_str = JsonUtils::extractString(ref_value);
         } else {
-            response.error = "{\"code\":-32602,\"message\":\"Invalid params: 'ref' must be a string\"}";
+            response.error = jsonRpcError(-32602, "Invalid params: 'ref' must be a string");
             return response;
         }
 
@@ -3789,7 +4099,7 @@ MCPResponse MCPRouteHandlers::handleCompletionCompleteRequest(const MCPRequest& 
         if (JsonUtils::isString(arg_value)) {
             argument_name = JsonUtils::extractString(arg_value);
         } else {
-            response.error = "{\"code\":-32602,\"message\":\"Invalid params: 'argument' must be a string\"}";
+            response.error = jsonRpcError(-32602, "Invalid params: 'argument' must be a string");
             return response;
         }
 
@@ -3908,14 +4218,14 @@ void MCPRouteHandlers::handleDashboardViewTool(const std::string& tool_name,
     auto args_r = crow::json::load(raw_args);
     if (!args_r || args_r.t() != crow::json::type::Object || !args_r.has("dashboard") ||
         args_r["dashboard"].t() != crow::json::type::String) {
-        response.error = formatJsonRpcError(-32602, "Missing or invalid 'dashboard' parameter");
+        response.error = jsonRpcError(-32602, "Missing or invalid 'dashboard' parameter");
         response.http_status = 400;
         return;
     }
     const std::string dash_id(args_r["dashboard"].s());
     const auto dash = config_manager_->getDashboardById(dash_id);
     if (!dash) {
-        response.error = formatJsonRpcError(-32602, "Unknown dashboard '" + dash_id + "'");
+        response.error = jsonRpcError(-32602, "Unknown dashboard '" + dash_id + "'");
         response.http_status = 400;
         return;
     }
@@ -3924,9 +4234,7 @@ void MCPRouteHandlers::handleDashboardViewTool(const std::string& tool_name,
             http_req, dash->allowed_roles, "Dashboard '" + dash->id + "'")) {
         CROW_LOG_WARNING << "MCP " << tool_name << " denied for dashboard '"
                          << dash->id << "': " << *denial;
-        response.error = formatJsonRpcError(-32000, "Permission denied: " + *denial);
-        response.http_status = 403;
-        response.www_authenticate = buildWwwAuthenticate(http_req, /*insufficient_scope=*/true);
+        setPermissionDenied(response, http_req, "Permission denied: " + *denial);
         return;
     }
 
@@ -3934,7 +4242,7 @@ void MCPRouteHandlers::handleDashboardViewTool(const std::string& tool_name,
     const crow::json::rvalue* maybe_view = args_r.has("view") ? &args_r["view"] : nullptr;
     const auto vres = DashboardViewValidator::validateAndNormalize(*dash, maybe_view, require_view);
     if (!vres.valid) {
-        response.error = formatJsonRpcError(vres.error_code, vres.error_message);
+        response.error = jsonRpcError(vres.error_code, vres.error_message);
         response.http_status = vres.http_status;
         return;
     }

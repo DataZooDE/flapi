@@ -1,5 +1,7 @@
 #include "include/mcp_session_manager.hpp"
 #include "include/mcp_constants.hpp"
+#include <crow/json.h>
+#include <crow/logging.h>
 #include <random>
 #include <sstream>
 #include <iomanip>
@@ -63,52 +65,76 @@ std::size_t MCPSessionManager::getMaxSessions() const {
     return max_sessions_;
 }
 
-void MCPSessionManager::makeRoomLocked() {
+std::vector<std::string> MCPSessionManager::makeRoomLocked() {
+    std::vector<std::string> evicted;
     if (sessions_.size() < max_sessions_) {
-        return;
+        return evicted;
     }
     for (auto it = sessions_.begin(); it != sessions_.end();) {
-        it = isSessionExpired(it->second) ? sessions_.erase(it) : std::next(it);
+        if (isSessionExpired(it->second)) {
+            evicted.push_back(it->first);
+            it = sessions_.erase(it);
+        } else {
+            ++it;
+        }
     }
     while (sessions_.size() >= max_sessions_) {
         auto idlest = std::min_element(sessions_.begin(), sessions_.end(), [](const auto& a, const auto& b) {
             return a.second.last_activity < b.second.last_activity;
         });
+        evicted.push_back(idlest->first);
         sessions_.erase(idlest);
     }
+    return evicted;
 }
 
 std::string MCPSessionManager::createSession(
     const std::string& client_version,
     const std::optional<MCPSession::AuthContext>& auth_context) {
-    std::lock_guard<std::mutex> lock(sessions_mutex_);
+    std::string session_id;
+    std::vector<std::string> evicted;
+    {
+        std::lock_guard<std::mutex> lock(sessions_mutex_);
 
-    std::string session_id = generateSessionId();
-    makeRoomLocked();
+        session_id = generateSessionId();
+        evicted = makeRoomLocked();
 
-    MCPSession session;
-    session.session_id = session_id;
-    session.client_version = client_version;
-    session.auth_context = auth_context;
+        MCPSession session;
+        session.session_id = session_id;
+        session.client_version = client_version;
+        session.auth_context = auth_context;
 
-    sessions_[session_id] = session;
+        sessions_[session_id] = session;
+    }
+    for (const auto& sid : evicted) {
+        closeSubscribersForSession(sid);
+    }
     return session_id;
 }
 
 std::optional<MCPSession> MCPSessionManager::getSession(const std::string& session_id) {
-    std::lock_guard<std::mutex> lock(sessions_mutex_);
+    bool expired = false;
+    std::optional<MCPSession> result;
+    {
+        std::lock_guard<std::mutex> lock(sessions_mutex_);
 
-    auto it = sessions_.find(session_id);
-    if (it == sessions_.end()) {
+        auto it = sessions_.find(session_id);
+        if (it == sessions_.end()) {
+            return std::nullopt;
+        }
+
+        if (isSessionExpired(it->second)) {
+            sessions_.erase(it);
+            expired = true;
+        } else {
+            result = it->second;
+        }
+    }
+    if (expired) {
+        closeSubscribersForSession(session_id);
         return std::nullopt;
     }
-
-    if (isSessionExpired(it->second)) {
-        sessions_.erase(it);
-        return std::nullopt;
-    }
-
-    return it->second;
+    return result;
 }
 
 void MCPSessionManager::updateSessionActivity(const std::string& session_id) {
@@ -259,11 +285,18 @@ std::string MCPSessionManager::formatSSEDataNotification(const std::string& meth
         switch (c) {
             case '"': escaped += "\\\""; break;
             case '\\': escaped += "\\\\"; break;
+            case '\b': escaped += "\\b"; break;
+            case '\f': escaped += "\\f"; break;
             case '\n': escaped += "\\n"; break;
             case '\r': escaped += "\\r"; break;
             case '\t': escaped += "\\t"; break;
             default:
-                if (c >= 0x20) {
+                if (c < 0x20) {
+                    static constexpr char kHex[] = "0123456789abcdef";
+                    escaped += "\\u00";
+                    escaped += kHex[(c >> 4) & 0x0f];
+                    escaped += kHex[c & 0x0f];
+                } else {
                     escaped += static_cast<char>(c);
                 }
                 break;
@@ -271,10 +304,29 @@ std::string MCPSessionManager::formatSSEDataNotification(const std::string& meth
     }
     std::string frame = "data: {\"jsonrpc\":\"2.0\",\"method\":\"" + escaped + "\"";
     if (!params_json.empty()) {
-        frame += ",\"params\":" + params_json;
+        // Normalize params JSON to a single line so raw newlines/CR cannot split SSE framing.
+        auto parsed = crow::json::load(params_json);
+        if (parsed) {
+            frame += ",\"params\":" + crow::json::wvalue(parsed).dump();
+        } else {
+            CROW_LOG_WARNING << "Dropping non-JSON SSE params for method '" << escaped << "'";
+        }
     }
     frame += "}\n\n";
     return frame;
+}
+
+void MCPSessionManager::closeSubscriber(const std::shared_ptr<SSESubscriber>& sub) {
+    std::function<void()> wake;
+    {
+        std::lock_guard<std::mutex> slock(sub->mu);
+        sub->closed = true;
+        wake = std::move(sub->on_wake);
+    }
+    sub->cv.notify_all();
+    if (wake) {
+        wake();
+    }
 }
 
 MCPSessionManager::SSESubscriberId MCPSessionManager::subscribeSSE(
@@ -308,16 +360,7 @@ void MCPSessionManager::unsubscribeSSE(SSESubscriberId id) {
         sub = std::move(it->second);
         sse_subscribers_.erase(it);
     }
-    std::function<void()> wake;
-    {
-        std::lock_guard<std::mutex> slock(sub->mu);
-        sub->closed = true;
-        wake = std::move(sub->on_wake);
-    }
-    sub->cv.notify_all();
-    if (wake) {
-        wake();
-    }
+    closeSubscriber(sub);
 }
 
 void MCPSessionManager::closeSubscribersForSession(const std::string& session_id) {
@@ -337,16 +380,7 @@ void MCPSessionManager::closeSubscribersForSession(const std::string& session_id
         }
     }
     for (const auto& sub : removed) {
-        std::function<void()> wake;
-        {
-            std::lock_guard<std::mutex> slock(sub->mu);
-            sub->closed = true;
-            wake = std::move(sub->on_wake);
-        }
-        sub->cv.notify_all();
-        if (wake) {
-            wake();
-        }
+        closeSubscriber(sub);
     }
 }
 
@@ -422,15 +456,33 @@ std::size_t MCPSessionManager::pushFrameToSubscribers(
     for (const auto& sub : targets) {
         std::function<void()> wake;
         bool pushed = false;
+        bool dropped = false;
+        std::size_t q_cap = 0;
         {
             std::lock_guard<std::mutex> slock(sub->mu);
             if (!sub->closed && !(skip_if_nonempty && !sub->queue.empty())) {
                 if (sub->queue.size() >= sub->max_queue_size) {
-                    sub->queue.pop_front();
+                    // Coalesce an identical queued frame before evicting an unrelated notification.
+                    auto dup = std::find(sub->queue.begin(), sub->queue.end(), frame);
+                    if (dup != sub->queue.end()) {
+                        sub->queue.erase(dup);
+                    } else {
+                        sub->queue.pop_front();
+                        dropped = true;
+                        q_cap = sub->max_queue_size;
+                    }
                 }
                 sub->queue.push_back(frame);
                 wake = sub->on_wake;
                 pushed = true;
+            }
+        }
+        if (dropped) {
+            const auto total_dropped = sse_dropped_frames_.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (total_dropped == 1 || (total_dropped & (total_dropped - 1)) == 0) {
+                CROW_LOG_WARNING << "MCP SSE subscriber queue full (id=" << sub->id
+                                 << ", cap=" << q_cap << "), dropped oldest frame (total_dropped="
+                                 << total_dropped << ")";
             }
         }
         if (pushed) {
@@ -473,16 +525,7 @@ void MCPSessionManager::shutdownSSE() {
         sse_subscribers_.clear();
     }
     for (const auto& sub : all) {
-        std::function<void()> wake;
-        {
-            std::lock_guard<std::mutex> slock(sub->mu);
-            sub->closed = true;
-            wake = std::move(sub->on_wake);
-        }
-        sub->cv.notify_all();
-        if (wake) {
-            wake();
-        }
+        closeSubscriber(sub);
     }
 }
 
@@ -494,6 +537,10 @@ void MCPSessionManager::setSSEKeepAliveInterval(std::chrono::milliseconds interv
 std::chrono::milliseconds MCPSessionManager::getSSEKeepAliveInterval() const {
     std::lock_guard<std::mutex> lock(sse_mutex_);
     return sse_keepalive_interval_;
+}
+
+std::uint64_t MCPSessionManager::getDroppedSSEFrameCount() const {
+    return sse_dropped_frames_.load(std::memory_order_relaxed);
 }
 
 } // namespace flapi
