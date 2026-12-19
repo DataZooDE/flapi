@@ -430,6 +430,7 @@ Configures the embedded DuckDB database engine.
 | `duckdb.max_memory` | string | auto | Memory limit (e.g., `4GB`, `512MB`) |
 | `duckdb.default_order` | string | - | Default sort order: `ASC` or `DESC`. With `ducklake.enabled` it is set per flAPI connection, not globally, because DuckLake's own catalog queries need the ascending default |
 | `duckdb.default-extensions` | list | `[httpfs, ducklake, fts, json, postgres, sqlite, parquet]` | Extensions installed and loaded at startup. Extensions built into the binary (`core_functions`, `parquet`, `json`, `icu`) are skipped: nothing is downloaded for them. `[]` loads none. A scalar is refused. |
+| `duckdb.allow-unsigned-extensions` | boolean | `true` | Passed as DuckDB's `allow_unsigned_extensions` at engine initialization. Defaults to `true` so custom/third-party extensions (such as ERPL or URL-repository extensions) can load; emits a startup/`--validate-config` warning when `true` while `external-access: restricted`. Set `false` to disallow unsigned extensions. |
 | `duckdb.TimeZone` | string | `UTC` | The session time zone (IANA name). Defaults to `UTC` whatever the host `TZ` is; the key is matched case-insensitively (`timezone:` works). Applied with `SET GLOBAL` once the engine is open (the setting belongs to ICU, which is not loaded when the config is read) and logged at startup as `DuckDB TimeZone: UTC`. If that fails, each connection retries with its own `SET` and a warning says so |
 | `duckdb.<setting>` | any | - | Any DuckDB configuration setting |
 
@@ -587,6 +588,7 @@ The policy is logged once at startup:
   with flAPI's credentials). That includes **`flapi.yaml` itself** when the config directory is local: a template can
   overwrite it with `external-access: full` for the next start. With a process running as root, the allowed CA
   bundle is writable as well. Keep flAPI's credentials and files read-only where the deployment allows it.
+- **Symlinked `data/` directories:** flAPI normalises local entries in `allowed-directories` lexically without resolving symlinks, while DuckDB's file access check resolves symlinks against the real target path. If `data/` (or a sub-path read by templates) is a symlink pointing outside the config or working directory, reads under `restricted` fail with `Permission Error` unless the symlink target directory is also listed in `duckdb-hardening.allowed-directories`.
 - **HTTP redirects are followed without re-checking the allow list** (DuckDB checks the first URL only). Do not
   allow an http(s) origin that redirects, or one whose redirects you do not control.
 - An endpoint YAML `{{include}}` outside the config/template prefix fails on a hot reload under `restricted` (the

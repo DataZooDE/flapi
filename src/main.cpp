@@ -263,6 +263,15 @@ int validateConfiguration(std::shared_ptr<ConfigManager> config_manager, const s
     int warnings_count = 0;
     int errors_count = 0;
 
+    const auto& load_warnings = config_manager->getLoadWarnings();
+    if (!load_warnings.empty()) {
+        std::cout << "\n⚠ Configuration" << std::endl;
+        for (const auto& warning : load_warnings) {
+            std::cout << "  WARNING: " << flapi::RedactUrlsInText(warning) << std::endl;
+            warnings_count++;
+        }
+    }
+
     // Endpoint files that did not load at all (a Mustache syntax error, a
     // malformed endpoint): every one, not just the first.
     const auto& load_errors = config_manager->getLoadErrors();

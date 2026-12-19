@@ -557,3 +557,67 @@ TEST_CASE_METHOD(TestFixture, "CacheManager refuses write endpoint refresh witho
     auto row = crow::json::load(check.data[0].dump());
     CHECK(row["cnt"].i() == 0);
 }
+
+TEST_CASE_METHOD(TestFixture, "executeWrite uses DuckDB AST for RETURNING instead of substring search (#277)",
+                 "[database_manager][write][277]") {
+    db_manager->executeQuery("CREATE TABLE returning_literal_items (id INTEGER, name VARCHAR)", {}, false);
+
+    EndpointConfig endpoint;
+    endpoint.urlPath = "/items";
+    endpoint.method = "POST";
+    endpoint.templateSource = (templates_dir / "insert_returning_literal.sql").string();
+    endpoint.operation.type = OperationConfig::Write;
+    endpoint.operation.returns_data = false;
+    endpoint.operation.transaction = false;
+    endpoint.connection.push_back("default");
+
+    {
+        std::ofstream template_file(templates_dir / "insert_returning_literal.sql");
+        template_file << "INSERT INTO returning_literal_items VALUES (1, 'RETURNING'), (2, 'PLAIN');";
+    }
+
+    std::map<std::string, std::string> params;
+    auto result = db_manager->executeWrite(endpoint, params);
+    REQUIRE(result.rows_affected == 2);
+    REQUIRE_FALSE(result.returned_data.has_value());
+
+    // Genuine RETURNING clause still returns rows.
+    endpoint.operation.returns_data = true;
+    {
+        std::ofstream template_file(templates_dir / "insert_returning_literal.sql");
+        template_file << "INSERT INTO returning_literal_items VALUES (3, 'GENUINE') RETURNING id, name;";
+    }
+    auto returning_res = db_manager->executeWrite(endpoint, params);
+    REQUIRE(returning_res.rows_affected == 1);
+    REQUIRE(returning_res.returned_data.has_value());
+    REQUIRE(returning_res.returned_data->size() == 1);
+}
+
+TEST_CASE("Missing SQLite file in connection init ATTACH fails fast at startup (#278)",
+          "[database_manager][sqlite][278]") {
+    const auto temp_dir = std::filesystem::temp_directory_path() / "flapi_missing_sqlite_test";
+    std::filesystem::remove_all(temp_dir);
+    std::filesystem::create_directories(temp_dir / "sqls");
+    {
+        std::ofstream(temp_dir / "sqls" / "q.sql") << "SELECT 1";
+        std::ofstream(temp_dir / "flapi.yaml")
+            << "project-name: sqlite-missing\n"
+            << "project-description: missing sqlite check\n"
+            << "template:\n  path: " << (temp_dir / "sqls").string() << "\n"
+            << "connections:\n  shop:\n    init: |\n"
+            << "      INSTALL sqlite;\n"
+            << "      LOAD sqlite;\n"
+            << "      ATTACH IF NOT EXISTS '" << (temp_dir / "does_not_exist.sqlite").string()
+            << "' AS shop (TYPE sqlite);\n";
+    }
+    auto cm = std::make_shared<ConfigManager>(temp_dir / "flapi.yaml");
+    cm->loadConfig();
+    auto db = flapi::test::SharedDatabaseManager();
+    db->reset();
+    REQUIRE_THROWS_WITH(
+        db->initializeDBManagerFromConfig(cm),
+        Catch::Matchers::ContainsSubstring("does_not_exist.sqlite"));
+    REQUIRE_FALSE(std::filesystem::exists(temp_dir / "does_not_exist.sqlite"));
+    db->reset();
+    std::filesystem::remove_all(temp_dir);
+}

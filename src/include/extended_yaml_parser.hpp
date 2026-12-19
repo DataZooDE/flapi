@@ -65,9 +65,14 @@ public:
         YAML::Node node;
         std::vector<std::string> included_files;
         std::unordered_map<std::string, std::string> resolved_variables;
+        std::vector<std::string> warnings;
         bool success = false;
         std::string error_message;
     };
+
+    /// Warn on literal `${VAR}` references (outside YAML comments) that users
+    /// sometimes write instead of `{{env.VAR}}`.
+    static std::vector<std::string> findDollarEnvVarWarnings(const std::string& input);
 
     /**
      * @brief Constructor
@@ -209,6 +214,7 @@ public:
 private:
     IncludeConfig config_;
     mutable std::unordered_map<std::string, std::string> resolved_variables_;
+    mutable std::vector<std::string> warnings_;
 
     /**
      * @brief Process scalar node for includes

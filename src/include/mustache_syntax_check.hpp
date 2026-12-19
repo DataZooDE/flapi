@@ -46,6 +46,8 @@ struct MustacheVariable {
     std::size_t column = 1;  // 1-based
     std::string detail;      // FindUnquotedAuthVariables: where the tag sits
     std::size_t offset = 0;  // FindUnquotedAuthVariables: byte offset in the text
+    bool html_escaped = false;  // true for plain `{{ x }}` value tags (not `{{{ x }}}`, `{{& x }}`, or sections)
+    bool is_section = false;    // true for `{{# x }}` or `{{^ x }}`
 };
 
 // A placeholder rendered in place of an auth.* value (see NewAuthMarkerPrefix).

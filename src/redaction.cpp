@@ -165,6 +165,53 @@ void ReplaceAll(std::string& text, const std::string& needle, const std::string&
     }
 }
 
+bool isWordChar(char c) {
+    const unsigned char u = static_cast<unsigned char>(c);
+    return std::isalnum(u) != 0 || c == '_';
+}
+
+bool looksLikeSharedLibraryName(std::string_view sv) {
+    if (sv.find("://") != std::string_view::npos || sv.find('?') != std::string_view::npos ||
+        sv.find('@') != std::string_view::npos || sv.find('=') != std::string_view::npos ||
+        sv.find('&') != std::string_view::npos) {
+        return false;
+    }
+    for (const char c : sv) {
+        if (std::isspace(static_cast<unsigned char>(c)) != 0) {
+            return false;
+        }
+    }
+    std::string lower(sv);
+    std::transform(lower.begin(), lower.end(), lower.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    for (const std::string_view suffix : {".so", ".dylib", ".dll", ".duckdb_extension"}) {
+        if (lower.size() > suffix.size() &&
+            lower.compare(lower.size() - suffix.size(), suffix.size(), suffix) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void ReplaceAllTokenBounded(std::string& text, const std::string& needle, const std::string& with) {
+    if (needle.empty()) {
+        return;
+    }
+    const bool starts_word = isWordChar(needle.front());
+    const bool ends_word = isWordChar(needle.back());
+    std::size_t pos = 0;
+    while ((pos = text.find(needle, pos)) != std::string::npos) {
+        const bool left_glued = starts_word && pos > 0 && isWordChar(text[pos - 1]);
+        const bool right_glued = ends_word && pos + needle.size() < text.size() && isWordChar(text[pos + needle.size()]);
+        if (left_glued || right_glued) {
+            pos += needle.size();
+            continue;
+        }
+        text.replace(pos, needle.size(), with);
+        pos += with.size();
+    }
+}
+
 }  // namespace
 
 std::string redactSqlErrorMessage(std::string_view message, std::string_view statement) {
@@ -178,12 +225,16 @@ std::string redactSqlErrorMessage(std::string_view message, std::string_view sta
     while (!out.empty() && (out.back() == '\n' || out.back() == ' ')) {
         out.pop_back();
     }
-    // Every quoted piece of the statement (4+ bytes), wherever the message
-    // repeats it - quoted, double-quoted, nested in another message, or bare.
+    // Every quoted literal of the statement (4+ bytes) that is not a bare
+    // shared-library/extension filename, replaced on word/token boundaries so
+    // non-secret literals like `'snowflake'` never mangle `libadbc_driver_snowflake.so`.
     std::vector<std::string> pieces;
     for (const auto& token : TokeniseQuoted(statement)) {
+        if (token.kind == '"') {
+            continue;   // an identifier names something; it is not a secret literal
+        }
         std::string raw(statement.substr(token.begin, token.end - token.begin));
-        if (raw.size() >= 4) {
+        if (raw.size() >= 4 && !looksLikeSharedLibraryName(raw)) {
             std::string unescaped = raw;
             const std::string doubled(2, token.kind == '$' ? '\0' : token.kind);
             ReplaceAll(unescaped, doubled, std::string(1, token.kind));
@@ -195,7 +246,7 @@ std::string redactSqlErrorMessage(std::string_view message, std::string_view sta
     }
     std::sort(pieces.begin(), pieces.end(), [](const auto& a, const auto& b) { return a.size() > b.size(); });
     for (const auto& piece : pieces) {
-        ReplaceAll(out, piece, "<redacted>");
+        ReplaceAllTokenBounded(out, piece, "<redacted>");
     }
     // A syntax error names the token it stopped at - with an unescaped secret,
     // a piece of the secret that is in no literal. The rest of that line goes.

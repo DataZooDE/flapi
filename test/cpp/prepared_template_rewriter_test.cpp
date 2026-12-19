@@ -471,5 +471,46 @@ TEST_CASE("PreparedTemplateRewriter: param names not starting with 'params.' are
     REQUIRE(r.bindings.empty());
 }
 
+TEST_CASE("PreparedTemplateRewriter: double-brace enum, literal, time-travel, and non-value sites stay raw (#277)",
+          "[security][prepared][rewriter][277]") {
+    PreparedTemplateRewriter rewriter;
+    SqlParameterClassifier classifier;
+
+    SECTION("enum validator in ORDER BY {{ params.sort }} stays raw") {
+        auto r = rewriter.rewrite(
+            "SELECT * FROM t ORDER BY {{ params.sort }}",
+            {typedField("sort", "enum")},
+            classifier);
+        REQUIRE(r.rewritten_template == "SELECT * FROM t ORDER BY {{ params.sort }}");
+        REQUIRE(r.bindings.empty());
+    }
+
+    SECTION("double braces inside a quoted literal or DATE literal stay raw") {
+        auto quoted = rewriter.rewrite(
+            "SELECT * FROM t WHERE name = '{{ params.name }}' AND d = DATE '{{ params.d }}'",
+            {typedField("name", "string"), typedField("d", "date")},
+            classifier);
+        REQUIRE(quoted.rewritten_template ==
+                "SELECT * FROM t WHERE name = '{{ params.name }}' AND d = DATE '{{ params.d }}'");
+        REQUIRE(quoted.bindings.empty());
+    }
+
+    SECTION("double braces at non-value and time-travel sites stay raw") {
+        auto from_tbl = rewriter.rewrite(
+            "SELECT * FROM {{ params.tbl }}",
+            {typedField("tbl", "string")},
+            classifier);
+        REQUIRE(from_tbl.rewritten_template == "SELECT * FROM {{ params.tbl }}");
+        REQUIRE(from_tbl.bindings.empty());
+
+        auto time_travel = rewriter.rewrite(
+            "SELECT * FROM cache.main.t AT (VERSION => {{ params.ver }})",
+            {typedField("ver", "int")},
+            classifier);
+        REQUIRE(time_travel.rewritten_template == "SELECT * FROM cache.main.t AT (VERSION => {{ params.ver }})");
+        REQUIRE(time_travel.bindings.empty());
+    }
+}
+
 } // namespace test
 } // namespace flapi

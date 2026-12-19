@@ -299,3 +299,54 @@ TEST_CASE("DefaultExtensions is what duckdb.default-extensions defaults to", "[e
     auto cm = temp.createConfigManager();
     REQUIRE(cm->getDuckDBConfig().default_extensions == DefaultExtensions());
 }
+
+TEST_CASE("Extension URL repositories are parsed, extracted, and formatted (#278)", "[extensions][278]") {
+    SECTION("ParseExtensionSpec accepts http/https URLs and refuses malformed specs") {
+        auto http_spec = ParseExtensionSpec("erpl@http://get.erpl.io");
+        REQUIRE(http_spec.has_value());
+        REQUIRE(http_spec->name == "erpl");
+        REQUIRE(http_spec->repository == "http://get.erpl.io");
+
+        auto https_spec = ParseExtensionSpec("erpl@https://repo.example.com/duckdb/ext");
+        REQUIRE(https_spec.has_value());
+        REQUIRE(https_spec->name == "erpl");
+        REQUIRE(https_spec->repository == "https://repo.example.com/duckdb/ext");
+
+        REQUIRE_FALSE(ParseExtensionSpec("erpl@http://bad url").has_value());
+        REQUIRE_FALSE(ParseExtensionSpec("erpl@http://").has_value());
+        REQUIRE_FALSE(ParseExtensionSpec("erpl@ftp://unsupported.example.com").has_value());
+    }
+
+    SECTION("BuildInstallStatement quotes URL repositories as SQL literals") {
+        REQUIRE(BuildInstallStatement({"erpl", "http://get.erpl.io"}) ==
+                "INSTALL \"erpl\" FROM 'http://get.erpl.io';");
+        REQUIRE(BuildInstallStatement({"bigquery", "community"}) ==
+                "INSTALL \"bigquery\" FROM community;");
+    }
+
+    SECTION("ExtractInstallSpecs extracts quoted and unquoted URL repositories") {
+        const std::string init = R"(
+            INSTALL 'erpl' FROM 'http://get.erpl.io';
+            INSTALL foo FROM 'https://ext.example.com/v1';
+        )";
+        auto specs = ExtractInstallSpecs(init);
+        REQUIRE(specs.size() == 2);
+        REQUIRE(specs[0].name == "erpl");
+        REQUIRE(specs[0].repository == "http://get.erpl.io");
+        REQUIRE(specs[1].name == "foo");
+        REQUIRE(specs[1].repository == "https://ext.example.com/v1");
+    }
+}
+
+TEST_CASE("duckdb.allow-unsigned-extensions controls DuckDB config (#278)", "[extensions][278]") {
+    TempTestConfig temp(baseConfig("duckdb:\n  allow-unsigned-extensions: false\n"), "ext_unsigned_false");
+    auto cm = temp.createConfigManager();
+    auto db = flapi::test::SharedDatabaseManager();
+    db->reset();
+    REQUIRE_NOTHROW(db->initializeDBManagerFromConfig(cm));
+    auto res = db->executeQuery("SELECT current_setting('allow_unsigned_extensions') AS v", {}, false);
+    REQUIRE(res.data.size() == 1);
+    auto row = crow::json::load(res.data[0].dump());
+    REQUIRE(row["v"].b() == false);
+    db->reset();
+}

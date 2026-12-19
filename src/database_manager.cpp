@@ -15,6 +15,13 @@
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/statement/attach_statement.hpp"
 #include "duckdb/parser/statement/detach_statement.hpp"
+#include "duckdb/parser/statement/insert_statement.hpp"
+#include "duckdb/parser/statement/update_statement.hpp"
+#include "duckdb/parser/statement/delete_statement.hpp"
+#include "duckdb/parser/query_node/insert_query_node.hpp"
+#include "duckdb/parser/query_node/update_query_node.hpp"
+#include "duckdb/parser/query_node/delete_query_node.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/parsed_data/attach_info.hpp"
 #include "duckdb/parser/parsed_data/detach_info.hpp"
 
@@ -993,8 +1000,9 @@ int64_t DefaultAsyncThreads(const ConfigManager& config) {
 void DatabaseManager::createAndInitializeDuckDBConfig(std::shared_ptr<ConfigManager> config_manager, duckdb_config& config) {
     duckdb_create_config(&config);
 
-    // Allow unsigned extensions
-    if (duckdb_set_config(config, "allow_unsigned_extensions", "true") == DuckDBError) {
+    // Honor duckdb.allow-unsigned-extensions (defaults to true for custom/ERPL extensions).
+    const char* allow_unsigned = config_manager->getDuckDBConfig().allow_unsigned_extensions ? "true" : "false";
+    if (duckdb_set_config(config, "allow_unsigned_extensions", allow_unsigned) == DuckDBError) {
         duckdb_destroy_config(&config);
         throw std::runtime_error("Failed to set DuckDB configuration: allow_unsigned_extensions");
     }
@@ -1145,6 +1153,124 @@ void DatabaseManager::loadDefaultExtensions(std::shared_ptr<ConfigManager> confi
     CROW_LOG_INFO << "Successfully loaded " << loaded_count << " out of " << extensions.size() << " extensions";
 }
 
+namespace {
+
+std::string LowerSqlAscii(std::string value) {
+    std::transform(value.begin(), value.end(), value.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return value;
+}
+
+// Fail fast when a connection init script attaches a missing local SQLite file
+// unless the init script creates schema objects or explicitly asks for READ_WRITE:
+// otherwise DuckDB's sqlite_scanner silently creates a 0-byte empty file and
+// queries fail on the first HTTP request instead of at startup (#278).
+void ValidateSqliteAttachmentsExist(const std::string& init_sql) {
+    duckdb::vector<duckdb::unique_ptr<duckdb::SQLStatement>> stmts;
+    try {
+        auto parser = duckdb::Parser::GetBuiltinParser();
+        parser.ParseQuery(init_sql);
+        stmts = std::move(parser.statements);
+    } catch (const std::exception&) {
+        return;  // Parse errors are surfaced with redaction by executeInitStatement
+    }
+
+    const bool creates_schema = std::any_of(stmts.begin(), stmts.end(), [](const auto& s) {
+        return s && s->type == duckdb::StatementType::CREATE_STATEMENT;
+    });
+    if (creates_schema) {
+        return;
+    }
+
+    for (const auto& stmt : stmts) {
+        if (!stmt || stmt->type != duckdb::StatementType::ATTACH_STATEMENT) {
+            continue;
+        }
+        const auto& info = stmt->Cast<duckdb::AttachStatement>().info;
+        if (!info) {
+            continue;
+        }
+        std::string raw_path = info->path;
+        if (raw_path.empty() && info->parsed_path &&
+            info->parsed_path->GetExpressionType() == duckdb::ExpressionType::VALUE_CONSTANT) {
+            const auto& lit = info->parsed_path->Cast<duckdb::ConstantExpression>().GetLiteral();
+            if (lit.kind == duckdb::LiteralKind::STRING) {
+                raw_path = lit.text;
+            }
+        }
+        if (raw_path.empty() || raw_path == ":memory:") {
+            continue;
+        }
+        bool is_sqlite = false;
+        bool explicit_read_write = false;
+        auto inspect_option = [&](const std::string& raw_key, const std::string& raw_val) {
+            const std::string key = LowerSqlAscii(raw_key);
+            const std::string val = LowerSqlAscii(raw_val);
+            if (key == "type" && val.find("sqlite") != std::string::npos) {
+                is_sqlite = true;
+            } else if ((key == "read_write" || key == "readwrite") && val != "false" && val != "0") {
+                explicit_read_write = true;
+            } else if (key == "access_mode" && val.find("read_write") != std::string::npos) {
+                explicit_read_write = true;
+            }
+        };
+        for (const auto& [opt_name, opt_expr] : info->parsed_options) {
+            inspect_option(opt_name, opt_expr ? opt_expr->ToString() : "");
+        }
+        for (const auto& [opt_name, opt_val] : info->options) {
+            inspect_option(opt_name, opt_val.ToString());
+        }
+        if (!is_sqlite || explicit_read_write) {
+            continue;
+        }
+        if (raw_path.rfind("sqlite:", 0) == 0) {
+            raw_path = raw_path.substr(7);
+        }
+        if (raw_path.empty() || raw_path == ":memory:" ||
+            PathSchemeUtils::IsRemotePath(raw_path) || raw_path.find("://") != std::string::npos) {
+            continue;
+        }
+        std::error_code ec;
+        if (!std::filesystem::exists(std::filesystem::path(raw_path), ec)) {
+            throw std::runtime_error(
+                "SQLite database file does not exist for ATTACH: '" +
+                RedactUrlsInText(raw_path) +
+                "' (ensure the file exists, pass READ_WRITE, or include CREATE TABLE in init)");
+        }
+    }
+}
+
+bool HasReturningClause(const std::string& sql) {
+    try {
+        auto parser = duckdb::Parser::GetBuiltinParser();
+        parser.ParseQuery(sql);
+        if (parser.statements.size() != 1 || !parser.statements[0]) {
+            return false;
+        }
+        const auto& statement = *parser.statements[0];
+        switch (statement.type) {
+            case duckdb::StatementType::INSERT_STATEMENT: {
+                const auto& node = statement.Cast<duckdb::InsertStatement>().node;
+                return node && !node->returning_list.empty();
+            }
+            case duckdb::StatementType::UPDATE_STATEMENT: {
+                const auto& node = statement.Cast<duckdb::UpdateStatement>().node;
+                return node && !node->returning_list.empty();
+            }
+            case duckdb::StatementType::DELETE_STATEMENT: {
+                const auto& node = statement.Cast<duckdb::DeleteStatement>().node;
+                return node && !node->returning_list.empty();
+            }
+            default:
+                return false;
+        }
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+}  // namespace
+
 void DatabaseManager::initializeConnections(std::shared_ptr<ConfigManager> config_manager) {
     const auto& connections = config_manager->getConnections();
     for (const auto& [connection_name, connection_config] : connections) {
@@ -1154,6 +1280,7 @@ void DatabaseManager::initializeConnections(std::shared_ptr<ConfigManager> confi
             // Named: with several connections, "IO Error: Extension ... not
             // found" at startup did not say whose init failed.
             try {
+                ValidateSqliteAttachmentsExist(init);
                 executeInitStatement(init);
             } catch (const std::exception& e) {
                 throw std::runtime_error("connection '" + connection_name + "' init: " + e.what());
@@ -2636,10 +2763,7 @@ WriteResult DatabaseManager::executeWrite(QueryExecutor& executor, const Endpoin
     for (size_t i = 0; i < statementsToExecute; ++i) {
         runStatement(i, "write operation statement " + std::to_string(i + 1));
 
-        std::string currentStatement = trim(statements[i]);
-        std::string upperStatement = currentStatement;
-        std::transform(upperStatement.begin(), upperStatement.end(), upperStatement.begin(), ::toupper);
-        bool hasReturningClause = upperStatement.find("RETURNING") != std::string::npos;
+        const bool hasReturningClause = HasReturningClause(statements[i]);
 
         // rows_affected is what the DML changed, summed over the statements.
         // It used to be the RESULT's row count - and a DML statement without

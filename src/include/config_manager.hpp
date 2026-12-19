@@ -580,6 +580,7 @@ struct DuckDBConfig {
     std::string db_path;  // New field for database path
     std::vector<std::string> default_extensions;
     bool offline_extensions = false;  // FLAPI_EXTENSIONS_OFFLINE: never download, fail fast on a missing extension
+    bool allow_unsigned_extensions = true;  // duckdb.allow-unsigned-extensions (defaults to true for custom/ERPL extensions)
 };
 
 // duckdb-hardening (#253): what SQL templates may reach. A top-level block, not under
@@ -739,6 +740,7 @@ public:
     // a file it could not load. Set before loadConfig().
     void setCollectLoadErrors(bool collect) { collect_load_errors_ = collect; }
     const std::vector<std::string>& getLoadErrors() const { return load_errors_; }
+    const std::vector<std::string>& getLoadWarnings() const { return load_warnings_; }
 
     // Getters for configuration values
     std::string getProjectName() const;
@@ -1100,6 +1102,8 @@ public:
     /// removed GET and POST alike.
     bool removeEndpoint(const EndpointConfig& endpoint);
 
+    std::vector<std::string> collectHtmlEscapingWarnings(const EndpointConfig& config,
+                                                         const std::string& source) const;
     void warnOnUnknownTopLevelKeys() const;
     // Warns about keys that are parsed but acted on by nothing (server-name,
     // storage: with a local template path, connections.*.log-queries /
@@ -1114,6 +1118,7 @@ protected:
     // Set while the startup scan of template.path loads endpoint files: a template-source outside it is refused.
     bool enforce_template_containment_ = false;
     std::vector<std::string> load_errors_;
+    mutable std::vector<std::string> load_warnings_;
     YAML::Node config;
     std::string project_name;
     TracingConfig tracing_config;
