@@ -171,3 +171,22 @@ TEST_CASE("SQL error redaction: what the message alone gives away", "[redaction]
         REQUIRE(out.find("abc123def") == std::string::npos);
     }
 }
+
+TEST_CASE("SQL error redaction preserves driver filenames like libadbc_driver_snowflake.so (#278)",
+          "[redaction][security][278]") {
+    const std::string init =
+        "INSTALL snowflake FROM community;\n"
+        "LOAD snowflake;\n"
+        "CREATE OR REPLACE SECRET sf_dwh (TYPE snowflake, ACCOUNT 'snowflake', USER 'app', PASSWORD 's3cr3t_pw');\n"
+        "ATTACH '' AS sf (TYPE snowflake, SECRET sf_dwh, driver 'libadbc_driver_snowflake.so', READ_ONLY);";
+
+    const std::string err =
+        "IO Error: Failed to load ADBC driver libadbc_driver_snowflake.so: "
+        "libadbc_driver_snowflake.so: cannot open shared object file (password=s3cr3t_pw)";
+
+    const std::string out = redactSqlErrorMessage(err, init);
+    INFO("redacted error = " << out);
+    REQUIRE(out.find("libadbc_driver_snowflake.so") != std::string::npos);
+    REQUIRE(out.find("libadbc_driver_<redacted>.so") == std::string::npos);
+    REQUIRE(out.find("s3cr3t_pw") == std::string::npos);
+}
