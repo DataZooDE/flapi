@@ -442,17 +442,23 @@ PreparedRewriteResult PreparedTemplateRewriter::rewrite(
                 // Both `{{{ params.x }}}` and `{{ params.x }}` at unquoted value sites
                 // obey site safety checks (#277): never bind inside sections, comments,
                 // unrewritten literals (including typed literals like DATE '...'),
-                // time-travel clauses, or non-value identifier/keyword positions (FROM, ORDER BY).
-                // Triple-brace enum tags also stay raw for identifier/keyword slots; double-brace
-                // enum tags at value sites (e.g. `WHERE status = {{ params.status }}`) bind as VARCHAR.
+                // or non-value identifier/keyword positions (FROM, ORDER BY).
+                // Triple-brace tags also stay raw inside `AT (VERSION|TIMESTAMP => ...)`
+                // (#217) and for `enum` fields (identifier/keyword slots); bare double-brace
+                // typed tags inside `AT (...)` (e.g. `AT (TIMESTAMP => {{ params.day }})`
+                // with `type: date`, or `AT (VERSION => {{ params.version }})` with `type: int`)
+                // bind as typed parameters so DuckDB/DuckLake receives the DATE/BIGINT value
+                // instead of an unquoted arithmetic expression like `2100-01-01`.
                 const std::string name = paramName(tag.inner);
                 const RequestFieldConfig* field = name.empty() ? nullptr : findField(name, request_fields);
                 const Bindability bindability = field != nullptr ? classifier.classify(*field) : Bindability{};
                 const bool enum_raw =
                     (tag.kind == TagKind::TripleBrace) && field != nullptr && hasValidatorType(*field, "enum");
+                const bool triple_time_travel =
+                    (tag.kind == TagKind::TripleBrace) && within(time_travel, tag.start);
                 if (section_depth > 0 || field == nullptr || !bindability.bindable || enum_raw ||
                     within(literals, tag.start) || within(comments, tag.start) ||
-                    within(time_travel, tag.start) || !unquotedIsAValue(template_text, tag)) {
+                    triple_time_travel || !unquotedIsAValue(template_text, tag)) {
                     appendRange(result.rewritten_template, template_text, tag.start, tag.end);
                     break;
                 }

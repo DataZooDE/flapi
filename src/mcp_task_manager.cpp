@@ -214,7 +214,9 @@ std::string MCPTaskManager::submit(const std::string& tool_name, const std::stri
         snapshot.t0 = rc->t0;
         snapshot.http_method = rc->http_method;
         snapshot.auth_kind = rc->auth_kind;
+        snapshot.client_ip = rc->client_ip;
         snapshot.principal = rc->principal;
+        snapshot.authenticated = rc->authenticated;
         snapshot.mcp_method = rc->mcp_method;
         snapshot.mcp_tool = rc->mcp_tool;
         snapshot.mcp_session_id = rc->mcp_session_id;
@@ -313,6 +315,12 @@ void MCPTaskManager::workerLoop() {
         };
 
         std::optional<RequestContext> worker_rc = entry->request_context;
+        if (worker_rc) {
+            // Reset the execution clock when the worker actually starts running;
+            // queue wait time is tracked separately on the task lifecycle, not as
+            // tool execution duration.
+            worker_rc->t0 = std::chrono::steady_clock::now();
+        }
         RequestContextScope rc_scope(worker_rc ? &*worker_rc : nullptr);
 
         std::string result;

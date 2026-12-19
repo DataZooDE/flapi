@@ -20,10 +20,21 @@ FLAPII_JS = os.path.join(REPO_ROOT, "cli", "dist", "index.js")
 TOKEN = "wave3-cfg-token"
 
 
+def _flapii_cmd(trace_deprecation=True):
+    flapii_bin = os.environ.get("FLAPII_BIN")
+    if flapii_bin and os.path.exists(flapii_bin):
+        if flapii_bin.endswith(".js"):
+            return ["node", *(["--trace-deprecation"] if trace_deprecation else []), flapii_bin]
+        return [flapii_bin]
+    if os.path.exists(FLAPII_JS):
+        return ["node", *(["--trace-deprecation"] if trace_deprecation else []), FLAPII_JS]
+    pytest.skip("flapii CLI binary not found (set FLAPII_BIN or build cli/dist/index.js)")
+
+
 def _run_cli(args, cwd=None, env=None, input_text=None, timeout=20):
     merged_env = {**os.environ, "NO_COLOR": "1", **(env or {})}
     return subprocess.run(
-        ["node", "--trace-deprecation", FLAPII_JS, *args],
+        [*_flapii_cmd(trace_deprecation=True), *args],
         cwd=cwd,
         env=merged_env,
         input=input_text,
@@ -219,7 +230,7 @@ def test_endpoints_create_validate_update_and_delete_roundtrip(cli_server):
     master_fd, slave_fd = pty.openpty()
     try:
         proc = subprocess.Popen(
-            ["node", FLAPII_JS, *base_args, "endpoints", "validate", "/hello"],
+            [*_flapii_cmd(trace_deprecation=False), *base_args, "endpoints", "validate", "/hello"],
             stdin=slave_fd,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

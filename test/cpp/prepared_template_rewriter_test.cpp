@@ -495,7 +495,7 @@ TEST_CASE("PreparedTemplateRewriter: double-brace enum, literal, time-travel, an
         REQUIRE(quoted.bindings.empty());
     }
 
-    SECTION("double braces at non-value and time-travel sites stay raw") {
+    SECTION("double braces at non-value sites stay raw; bare typed time-travel double braces stay bound") {
         auto from_tbl = rewriter.rewrite(
             "SELECT * FROM {{ params.tbl }}",
             {typedField("tbl", "string")},
@@ -503,12 +503,21 @@ TEST_CASE("PreparedTemplateRewriter: double-brace enum, literal, time-travel, an
         REQUIRE(from_tbl.rewritten_template == "SELECT * FROM {{ params.tbl }}");
         REQUIRE(from_tbl.bindings.empty());
 
-        auto time_travel = rewriter.rewrite(
+        auto time_travel_ver = rewriter.rewrite(
             "SELECT * FROM cache.main.t AT (VERSION => {{ params.ver }})",
             {typedField("ver", "int")},
             classifier);
-        REQUIRE(time_travel.rewritten_template == "SELECT * FROM cache.main.t AT (VERSION => {{ params.ver }})");
-        REQUIRE(time_travel.bindings.empty());
+        REQUIRE(time_travel_ver.rewritten_template == "SELECT * FROM cache.main.t AT (VERSION => ?)");
+        REQUIRE(time_travel_ver.bindings.size() == 1);
+        REQUIRE(time_travel_ver.bindings[0].type == SqlParameterType::Int64);
+
+        auto time_travel_day = rewriter.rewrite(
+            "SELECT * FROM cache.main.t AT (TIMESTAMP => {{ params.day }})",
+            {typedField("day", "date")},
+            classifier);
+        REQUIRE(time_travel_day.rewritten_template == "SELECT * FROM cache.main.t AT (TIMESTAMP => ?)");
+        REQUIRE(time_travel_day.bindings.size() == 1);
+        REQUIRE(time_travel_day.bindings[0].type == SqlParameterType::Date);
     }
 }
 

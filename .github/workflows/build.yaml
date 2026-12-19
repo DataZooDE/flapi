@@ -431,7 +431,7 @@ jobs:
   # Integration Tests (Linux AMD64)
   # -------------------------------------------------------------------------------------------------
   integration-tests:
-    needs: [linux-build]
+    needs: [linux-build, flapii-build]
     runs-on: ubuntu-24.04
     # The job limit must cover the 35-minute test step plus setup.
     timeout-minutes: 45
@@ -452,8 +452,14 @@ jobs:
         name: embed-host-linux-amd64
         path: build/release/examples/embed_host
 
+    - name: Download flapii binary
+      uses: actions/download-artifact@v4
+      with:
+        name: flapii-linux-amd64
+        path: build/release
+
     - name: Make binary executable
-      run: chmod +x build/release/flapi build/release/examples/embed_host/embed_host
+      run: chmod +x build/release/flapi build/release/flapii build/release/examples/embed_host/embed_host
 
     # The previous release, for the upgrade test (state it wrote must keep working) and the
     # byte-for-byte differential. Without it both skip, and the CHANGELOG's "tested" claim is not.
@@ -510,6 +516,7 @@ jobs:
         FLAPI_BUILD_TYPE: release
         FLAPI_OLD_BINARY: ${{ github.workspace }}/build/previous/flapi
         FLAPI_REFERENCE_BINARY: ${{ github.workspace }}/build/previous/flapi
+        FLAPII_BIN: ${{ github.workspace }}/build/release/flapii
       run: |
         # pipefail matters: without it the step's exit code is tee's, so a failing
         # pytest run reports success. Combined with the continue-on-error that used

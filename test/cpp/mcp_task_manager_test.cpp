@@ -222,9 +222,11 @@ TEST_CASE("MCPTaskManager: propagates RequestContext onto worker thread (#275)",
     origin.setTraceId("4bf92f3577b34da6a3ce929d0e0e4736");
     origin.setSpanId("00f067aa0ba902b7");
     origin.sampled = true;
+    origin.t0 = std::chrono::steady_clock::now() - std::chrono::seconds(5);
 
     std::string observed_req_id;
     std::string observed_trace_id;
+    std::int64_t observed_elapsed_ms = -1;
     std::string id;
     {
         RequestContextScope scope(&origin);
@@ -233,6 +235,7 @@ TEST_CASE("MCPTaskManager: propagates RequestContext onto worker thread (#275)",
                           if (const auto* rc = RequestContextScope::current()) {
                               observed_req_id = std::string(rc->requestIdView());
                               observed_trace_id = std::string(rc->traceIdView());
+                              observed_elapsed_ms = rc->elapsedMs();
                           }
                           return std::string("{}");
                       });
@@ -240,6 +243,9 @@ TEST_CASE("MCPTaskManager: propagates RequestContext onto worker thread (#275)",
     REQUIRE(waitFor(m, id, "alice", Status::Completed));
     CHECK(observed_req_id == expected_req_id);
     CHECK(observed_trace_id == "4bf92f3577b34da6a3ce929d0e0e4736");
+    // Worker resets t0 at execution start so queue wait is not counted as execution time.
+    CHECK(observed_elapsed_ms >= 0);
+    CHECK(observed_elapsed_ms < 2000);
 }
 
 TEST_CASE("MCPTaskManager: concurrent submit enforces queue_depth across persistTask (V-06)", "[mcp][tasks]") {

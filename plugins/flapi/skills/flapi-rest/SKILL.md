@@ -26,8 +26,10 @@ becomes a route.
   parameters** when the field has a typed validator (`int`, `number`, `boolean`,
   `date`, `time`, `string`, `enum`, `email`, `uuid`). Unquoted `{{ params.x }}` and
   `{{{ params.x }}}` share site-safety checks: neither binds inside sections,
-  comments, unrewritten typed literals (`DATE '...'`), `AT (...)` time-travel
-  clauses, or non-value positions (`FROM`, `ORDER BY`). Unquoted `{{{ params.x }}}`
+  comments, unrewritten typed literals (`DATE '...'`), or non-value positions
+  (`FROM`, `ORDER BY`). Inside DuckLake `AT (...)` time-travel clauses,
+  `{{{ params.x }}}` and quoted literals stay raw while bare typed `{{ params.x }}`
+  (e.g. `type: date` or `type: int`) binds as a typed parameter. Unquoted `{{{ params.x }}}`
   on an `enum` field stays raw for identifier/keyword slots (such as `ORDER BY`).
   Inside a single-quoted SQL string literal outside sections, `'{{{ params.x }}}'`
   IS bound as `?` (`bindLiteral` drops the quotes, and `'%{{{ params.x }}}%'`

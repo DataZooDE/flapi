@@ -201,18 +201,16 @@ These sites stay **text**, and the validator is your only defence there:
 | Where a name is expected | `FROM {{{ params.t }}}`, `JOIN`, `INTO`, `AS`, `BY`, `ORDER BY {{ params.sort }}` |
 | Glued to an identifier | `sales_{{{ params.year }}}` |
 | An `enum` field without quotes (`{{{ }}}` only) | `ORDER BY {{{ params.sort }}}` (`{{ params.sort }}` binds as `VARCHAR` at value sites) |
-| A DuckLake time-travel clause | `AT (VERSION => {{{ params.v }}})` |
+| A DuckLake time-travel clause (`{{{ }}}` / quoted) | `AT (VERSION => {{{ params.v }}})` (bare typed `{{ params.day }}` / `{{ params.v }}` binds as a typed parameter) |
 | A SQL comment | `-- {{ params.x }}` |
 | Every variable that is not `params.*` | `{{{ conn.path }}}`, `{{{ auth.username }}}`, `{{{ env.X }}}` |
 
 Both `{{ params.x }}` and `{{{ params.x }}}` share the same site-safety checks:
 neither is rewritten to `?` inside sections, comments, unrewritten single-quoted
-literals (`'{{ params.x }}'`), typed literals, DuckLake time-travel clauses, or
-non-value positions such as `ORDER BY`. The two differences are single-quoted
-literals—`'{{{ params.x }}}'` outside sections is rewritten to `?` (stripping
-the quotes), whereas `'{{ params.x }}'` is left unrewritten and warns about HTML
-escaping—and unquoted `enum` fields, which stay raw text with `{{{ }}}` (useful
-for whitelisted column names) and bind as `VARCHAR` with `{{ }}` at value sites.
+literals (`'{{ params.x }}'`), typed literals, or non-value positions such as `ORDER BY`.
+The differences are: single-quoted literals (`'{{{ params.x }}}'` outside sections is rewritten to `?`, stripping
+the quotes, whereas `'{{ params.x }}'` is left unrewritten and warns about HTML
+escaping); unquoted `enum` fields (raw text with `{{{ }}}` for whitelisted column names, bound as `VARCHAR` with `{{ }}` at value sites); and DuckLake `AT (...)` time-travel clauses (`{{{ }}}` and quoted literals stay raw, while bare typed `{{ params.day }}` / `{{ params.v }}` bind as typed `DATE` / `BIGINT`).
 
 Binding is also the fast path. A bound template renders to the same SQL text
 for every value, and each request thread keeps up to 64 prepared `SELECT`s keyed

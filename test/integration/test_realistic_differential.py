@@ -64,6 +64,16 @@ EXPECTED = [
     ("INTERVAL as DuckDB text (#241); the reference printed months:days.millis",
      lambda req: req.path == "/types" or "type_showcase" in req.name,
      lambda d: d["kind"] == "value" and ("day" in d["detail"] or "mon" in d["detail"] or "year" in d["detail"])),
+    # Pagination next / X-Next links omit path parameters (#270); reference leaked &id=42 into the query string.
+    ("pagination next/X-Next omits path params (#270); reference echoed &id=... in query string",
+     lambda req: req.path.startswith("/customers/") and req.path.endswith("/orders"),
+     lambda d: (d["kind"] == "header:x-next" or (d["kind"] == "value" and d["detail"].startswith("$.next:")))
+               and "&id=" in d["detail"]),
+    # Pagination next / X-Next links percent-encode UTF-8 query values (#270); reference emitted raw/corrupted UTF-8.
+    ("pagination next/X-Next percent-encodes UTF-8 query values (#270); reference emitted raw UTF-8",
+     lambda req: req.path == "/documents",
+     lambda d: (d["kind"] == "header:x-next" or (d["kind"] == "value" and d["detail"].startswith("$.next:")))
+               and "Stra%C3%9Fe" in d["detail"]),
 ]
 
 

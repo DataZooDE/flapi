@@ -1932,7 +1932,7 @@ parameter, so the value can never change the SQL — but only when all of these 
 - the field is declared under `request:` and has a validator whose `type` is one of `int`/`integer`,
   `number`/`float`/`double`, `boolean`/`bool`, `date`, `time`, `string`, `uuid`, `email` or `enum`. A
   field without such a validator is rendered as text;
-- the reference is **not** inside a SQL string literal, comment, time-travel clause (`AT (VERSION|TIMESTAMP => ...)`), or non-value identifier/keyword position (`FROM`, `JOIN`, `ORDER BY`, etc.) (`#277`). `PreparedTemplateRewriter` applies the same site-safety checks to double-brace `{{ params.x }}` as to unquoted `{{{ params.x }}}`, so `'{{ params.x }}'` and `AT (TIMESTAMP => {{ params.ts }})` stay **unrewritten** and are rendered via Mustache instead of becoming `'?'`. Because `{{ }}` HTML-escapes characters like `'` and `<` when rendered as text, write `WHERE name = {{ params.name }}` (unquoted) to bind as a prepared parameter (`VARCHAR` for string-like validators) or `'{{{ params.name }}}'` when a literal string site is required (which also binds via `bindLiteral` outside sections/time-travel). flAPI logs a warning when double braces appear in quoted/non-bound sites where HTML escaping may corrupt string values.
+- the reference is **not** inside a SQL string literal, comment, or non-value identifier/keyword position (`FROM`, `JOIN`, `ORDER BY`, etc.) (`#277`). `PreparedTemplateRewriter` applies these site-safety checks to double-brace `{{ params.x }}` as well as `{{{ params.x }}}`, so `'{{ params.x }}'` and `FROM {{ params.tbl }}` stay **unrewritten** and are rendered via Mustache instead of becoming `'?'`. (Inside a DuckLake time-travel clause `AT (VERSION|TIMESTAMP => ...)`, triple-brace tags and quoted literals stay raw literals, whereas bare typed double-brace tags such as `AT (TIMESTAMP => {{ params.day }})` with `type: date` or `AT (VERSION => {{ params.version }})` with `type: int` bind as typed parameters.) Because `{{ }}` HTML-escapes characters like `'` and `<` when rendered as text, write `WHERE name = {{ params.name }}` (unquoted) to bind as a prepared parameter (`VARCHAR` for string-like validators) or `'{{{ params.name }}}'` when a literal string site is required (which also binds via `bindLiteral` outside sections/time-travel). flAPI logs a warning when double braces appear in quoted/non-bound sites where HTML escaping may corrupt string values.
 
 ```sql
 -- bound: outside a section, typed field, no quotes
@@ -2498,10 +2498,10 @@ WHERE id = {{ params.id }}        -- with `validators: [{type: int}]` → bound 
 ```
 
 The placeholder is only used **outside** `{{#...}}`/`{{^...}}` sections, **outside** SQL string
-literals, comments, time-travel clauses (`AT (VERSION|TIMESTAMP => ...)`), and non-value identifier/keyword
-positions (`#277`). Inside any of those sites (such as `'{{ params.x }}'` or `AT (...)`), `{{ params.x }}`
+literals, comments, and non-value identifier/keyword
+positions (`#277`). Inside any of those sites (such as `'{{ params.x }}'` or `FROM {{ params.tbl }}`), `{{ params.x }}`
 stays unrewritten and is rendered by Mustache as HTML-escaped text (flAPI warns when double braces risk
-HTML-escaping in SQL). See [§5.9](#59-the-sql-injection-screen-is-a-safety-net-not-the-defence).
+HTML-escaping in SQL). Inside `AT (VERSION|TIMESTAMP => ...)`, bare typed `{{ params.x }}` (e.g. `type: date` or `type: int`) still binds as a typed parameter while triple-brace and quoted forms stay raw literals. See [§5.9](#59-the-sql-injection-screen-is-a-safety-net-not-the-defence).
 
 **Triple Braces `{{{ }}}`** - Renders the raw value with no HTML entity escaping. For a typed field at a plain value site outside every section (`= {{{ params.x }}}`, `= '{{{ params.x }}}'`, `LIKE '%{{{ params.x }}}%'`) the rewriter binds the value just like `{{ }}` does (see [§5.9](#59-the-sql-injection-screen-is-a-safety-net-not-the-defence)); everywhere else (inside sections, identifiers, typed literals such as `DATE '...'`, `AT (VERSION|TIMESTAMP => ...)`) it is raw text:
 
