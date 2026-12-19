@@ -647,21 +647,31 @@ TEST_CASE("OIDCAuthHandler::getClientCredentialsToken percent-encodes form param
     const std::string base_url = "http://127.0.0.1:" + std::to_string(ntohs(addr.sin_port));
 
     std::thread srv([&]() {
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < 4; ++i) {
             int conn = ::accept(listen_fd, nullptr, nullptr);
             if (conn < 0) break;
             char buf[4096];
             std::string req;
             ssize_t n = ::recv(conn, buf, sizeof(buf), 0);
             if (n > 0) req.assign(buf, static_cast<std::size_t>(n));
-            const auto header_end = req.find("\r\n\r\n");
-            if (header_end != std::string::npos && req.rfind("POST ", 0) == 0) {
-                captured_body = req.substr(header_end + 4);
-                const std::string body = R"({"access_token":"tok123","token_type":"Bearer","expires_in":60})";
+            if (req.rfind("GET /.well-known/openid-configuration", 0) == 0) {
+                const std::string body =
+                    R"({"issuer":")" + base_url + R"(","jwks_uri":")" + base_url +
+                    R"(/jwks","token_endpoint":")" + base_url + R"(/token"})";
                 const std::string resp =
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
                     "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
                 (void)::send(conn, resp.data(), resp.size(), 0);
+            } else {
+                const auto header_end = req.find("\r\n\r\n");
+                if (header_end != std::string::npos && req.rfind("POST ", 0) == 0) {
+                    captured_body = req.substr(header_end + 4);
+                    const std::string body = R"({"access_token":"tok123","token_type":"Bearer","expires_in":60})";
+                    const std::string resp =
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
+                        "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+                    (void)::send(conn, resp.data(), resp.size(), 0);
+                }
             }
             ::close(conn);
         }

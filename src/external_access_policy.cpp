@@ -11,12 +11,17 @@
 #include "duckdb.hpp"
 #include "duckdb/function/scalar_macro_function.hpp"
 #include "duckdb/function/table_macro_function.hpp"
+#include "duckdb/parser/constraints/check_constraint.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/expression/subquery_expression.hpp"
 #include "duckdb/parser/parsed_data/alter_info.hpp"
+#include "duckdb/parser/parsed_data/alter_table_info.hpp"
+#include "duckdb/parser/parsed_data/create_index_info.hpp"
 #include "duckdb/parser/parsed_data/create_info.hpp"
 #include "duckdb/parser/parsed_data/create_macro_info.hpp"
+#include "duckdb/parser/parsed_data/create_schema_info.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
+#include "duckdb/parser/parsed_data/create_type_info.hpp"
 #include "duckdb/parser/parsed_data/create_view_info.hpp"
 #include "duckdb/parser/parsed_data/drop_info.hpp"
 #include "duckdb/parser/parsed_data/load_info.hpp"
@@ -25,6 +30,7 @@
 #include "duckdb/parser/query_node/delete_query_node.hpp"
 #include "duckdb/parser/query_node/merge_query_node.hpp"
 #include "duckdb/parser/query_node/update_query_node.hpp"
+#include "duckdb/parser/result_modifier.hpp"
 #include "duckdb/parser/statement/alter_statement.hpp"
 #include "duckdb/parser/statement/call_statement.hpp"
 #include "duckdb/parser/statement/copy_statement.hpp"
@@ -135,8 +141,9 @@ std::optional<std::string> RefusedSet(const duckdb::SetStatement& set) {
 
 // Forward declarations for recursive AST check (write_log spoofing #259).
 bool QueryNodeContainsRefusedCall(duckdb::QueryNode& node);
+std::optional<std::string> RefusedStatement(duckdb::SQLStatement& statement);
 
-bool ExpressionContainsRefusedCall(duckdb::ParsedExpression& expr) {
+bool ExpressionContainsRefusedCall(const duckdb::ParsedExpression& expr) {
     if (expr.GetExpressionClass() == duckdb::ExpressionClass::FUNCTION) {
         const auto& fn = expr.Cast<duckdb::FunctionExpression>();
         if (Lowered(fn.FunctionName().GetIdentifierName()) == "write_log") {
@@ -144,19 +151,235 @@ bool ExpressionContainsRefusedCall(duckdb::ParsedExpression& expr) {
         }
     }
     if (expr.GetExpressionClass() == duckdb::ExpressionClass::SUBQUERY) {
-        auto& subq = expr.Cast<duckdb::SubqueryExpression>();
-        if (subq.Subquery() && subq.Subquery()->node && QueryNodeContainsRefusedCall(*subq.Subquery()->node)) {
+        const auto& subq = expr.Cast<duckdb::SubqueryExpression>();
+        if (subq.Subquery() && subq.Subquery()->node &&
+            QueryNodeContainsRefusedCall(const_cast<duckdb::QueryNode&>(*subq.Subquery()->node))) {
             return true;
         }
     }
     bool found = false;
     duckdb::ParsedExpressionIterator::EnumerateChildren(
-        expr, [&](duckdb::ParsedExpression& child) {
+        expr, [&](const duckdb::ParsedExpression& child) {
             if (!found && ExpressionContainsRefusedCall(child)) {
                 found = true;
             }
         });
     return found;
+}
+
+template <typename MapT>
+bool ExpressionMapContainsRefusedCall(const MapT& entries) {
+    for (const auto& kv : entries) {
+        if (kv.second && ExpressionContainsRefusedCall(*kv.second)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+template <typename VecT>
+bool ExpressionListContainsRefusedCall(const VecT& exprs) {
+    for (const auto& expr : exprs) {
+        if (expr && ExpressionContainsRefusedCall(*expr)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ColumnDefinitionContainsRefusedCall(const duckdb::ColumnDefinition& col) {
+    if (col.HasDefaultValue() && ExpressionContainsRefusedCall(col.DefaultValue())) {
+        return true;
+    }
+    if (col.HasGeneratedExpression() && ExpressionContainsRefusedCall(col.GeneratedExpression())) {
+        return true;
+    }
+    return false;
+}
+
+bool ConstraintContainsRefusedCall(const duckdb::Constraint& constraint) {
+    if (constraint.type == duckdb::ConstraintType::CHECK) {
+        const auto& check = constraint.Cast<duckdb::CheckConstraint>();
+        return check.expression && ExpressionContainsRefusedCall(*check.expression);
+    }
+    return false;
+}
+
+std::optional<std::string> RefusedExpressionCallsInCreate(const duckdb::CreateInfo& info) {
+    switch (info.type) {
+        case duckdb::CatalogType::TABLE_ENTRY: {
+            const auto& table = info.Cast<duckdb::CreateTableInfo>();
+            if (table.query && table.query->node && QueryNodeContainsRefusedCall(*table.query->node)) {
+                return std::string("write_log");
+            }
+            for (const auto& col : table.columns.Logical()) {
+                if (ColumnDefinitionContainsRefusedCall(col)) {
+                    return std::string("write_log");
+                }
+            }
+            for (const auto& constraint : table.constraints) {
+                if (constraint && ConstraintContainsRefusedCall(*constraint)) {
+                    return std::string("write_log");
+                }
+            }
+            if (ExpressionListContainsRefusedCall(table.partition_keys) ||
+                ExpressionListContainsRefusedCall(table.sort_keys) ||
+                ExpressionMapContainsRefusedCall(table.options)) {
+                return std::string("write_log");
+            }
+            return std::nullopt;
+        }
+        case duckdb::CatalogType::VIEW_ENTRY: {
+            const auto& view = info.Cast<duckdb::CreateViewInfo>();
+            if (view.query && view.query->node && QueryNodeContainsRefusedCall(*view.query->node)) {
+                return std::string("write_log");
+            }
+            return std::nullopt;
+        }
+        case duckdb::CatalogType::MACRO_ENTRY:
+        case duckdb::CatalogType::TABLE_MACRO_ENTRY: {
+            const auto& macro = info.Cast<duckdb::CreateMacroInfo>();
+            for (const auto& fn : macro.macros) {
+                if (!fn) {
+                    continue;
+                }
+                if (ExpressionListContainsRefusedCall(fn->parameters) ||
+                    ExpressionMapContainsRefusedCall(fn->default_parameters)) {
+                    return std::string("write_log");
+                }
+                if (fn->type == duckdb::MacroType::SCALAR_MACRO) {
+                    const auto& scalar = fn->Cast<duckdb::ScalarMacroFunction>();
+                    if (scalar.expression && ExpressionContainsRefusedCall(*scalar.expression)) {
+                        return std::string("write_log");
+                    }
+                } else if (fn->type == duckdb::MacroType::TABLE_MACRO) {
+                    const auto& tbl = fn->Cast<duckdb::TableMacroFunction>();
+                    if (tbl.query_node && QueryNodeContainsRefusedCall(*tbl.query_node)) {
+                        return std::string("write_log");
+                    }
+                }
+            }
+            return std::nullopt;
+        }
+        case duckdb::CatalogType::INDEX_ENTRY: {
+            const auto& idx = info.Cast<duckdb::CreateIndexInfo>();
+            if (ExpressionListContainsRefusedCall(idx.expressions) ||
+                ExpressionListContainsRefusedCall(idx.parsed_expressions)) {
+                return std::string("write_log");
+            }
+            return std::nullopt;
+        }
+        case duckdb::CatalogType::SCHEMA_ENTRY: {
+            const auto& schema = info.Cast<duckdb::CreateSchemaInfo>();
+            if (ExpressionMapContainsRefusedCall(schema.options)) {
+                return std::string("write_log");
+            }
+            return std::nullopt;
+        }
+        case duckdb::CatalogType::TYPE_ENTRY: {
+            const auto& type_info = info.Cast<duckdb::CreateTypeInfo>();
+            if (type_info.query) {
+                return RefusedStatement(*type_info.query);
+            }
+            return std::nullopt;
+        }
+        case duckdb::CatalogType::SEQUENCE_ENTRY:
+            return std::nullopt;
+        default:
+            return std::string("CREATE of this object type");
+    }
+}
+
+std::optional<std::string> RefusedExpressionCallsInAlterTable(const duckdb::AlterTableInfo& alter_table) {
+    using duckdb::AlterTableType;
+    switch (alter_table.alter_table_type) {
+        case AlterTableType::ADD_COLUMN: {
+            const auto& add_col = static_cast<const duckdb::AddColumnInfo&>(alter_table);
+            if (ColumnDefinitionContainsRefusedCall(add_col.new_column)) {
+                return std::string("write_log");
+            }
+            return std::nullopt;
+        }
+        case AlterTableType::ADD_FIELD: {
+            const auto& add_field = static_cast<const duckdb::AddFieldInfo&>(alter_table);
+            if (ColumnDefinitionContainsRefusedCall(add_field.new_field)) {
+                return std::string("write_log");
+            }
+            return std::nullopt;
+        }
+        case AlterTableType::ALTER_COLUMN_TYPE: {
+            const auto& chg = static_cast<const duckdb::ChangeColumnTypeInfo&>(alter_table);
+            if (chg.expression && ExpressionContainsRefusedCall(*chg.expression)) {
+                return std::string("write_log");
+            }
+            return std::nullopt;
+        }
+        case AlterTableType::SET_DEFAULT: {
+            const auto& def = static_cast<const duckdb::SetDefaultInfo&>(alter_table);
+            if (def.expression && ExpressionContainsRefusedCall(*def.expression)) {
+                return std::string("write_log");
+            }
+            return std::nullopt;
+        }
+        case AlterTableType::ADD_CONSTRAINT: {
+            const auto& add_con = static_cast<const duckdb::AddConstraintInfo&>(alter_table);
+            if (add_con.constraint && ConstraintContainsRefusedCall(*add_con.constraint)) {
+                return std::string("write_log");
+            }
+            return std::nullopt;
+        }
+        case AlterTableType::SET_PARTITIONED_BY: {
+            const auto& part = static_cast<const duckdb::SetPartitionedByInfo&>(alter_table);
+            if (ExpressionListContainsRefusedCall(part.partition_keys)) {
+                return std::string("write_log");
+            }
+            return std::nullopt;
+        }
+        case AlterTableType::SET_SORTED_BY: {
+            const auto& sort = static_cast<const duckdb::SetSortedByInfo&>(alter_table);
+            for (const auto& order : sort.orders) {
+                if (order.expression && ExpressionContainsRefusedCall(*order.expression)) {
+                    return std::string("write_log");
+                }
+            }
+            return std::nullopt;
+        }
+        case AlterTableType::SET_TABLE_OPTIONS: {
+            const auto& opts = static_cast<const duckdb::SetTableOptionsInfo&>(alter_table);
+            if (ExpressionMapContainsRefusedCall(opts.table_options)) {
+                return std::string("write_log");
+            }
+            return std::nullopt;
+        }
+        case AlterTableType::RENAME_COLUMN:
+        case AlterTableType::RENAME_TABLE:
+        case AlterTableType::REMOVE_COLUMN:
+        case AlterTableType::FOREIGN_KEY_CONSTRAINT:
+        case AlterTableType::SET_NOT_NULL:
+        case AlterTableType::DROP_NOT_NULL:
+        case AlterTableType::SET_COLUMN_COMMENT:
+        case AlterTableType::REMOVE_FIELD:
+        case AlterTableType::RENAME_FIELD:
+        case AlterTableType::RESET_TABLE_OPTIONS:
+            return std::nullopt;
+        default:
+            return std::string("ALTER TABLE");
+    }
+}
+
+std::optional<std::string> RefusedExpressionCallsInAlter(const duckdb::AlterInfo& alter_info) {
+    using duckdb::AlterType;
+    switch (alter_info.type) {
+        case AlterType::ALTER_TABLE:
+            return RefusedExpressionCallsInAlterTable(static_cast<const duckdb::AlterTableInfo&>(alter_info));
+        case AlterType::ALTER_VIEW:
+        case AlterType::CHANGE_OWNERSHIP:
+        case AlterType::SET_COMMENT:
+        case AlterType::SET_COLUMN_COMMENT:
+            return std::nullopt;
+        default:
+            return std::string("ALTER of this object type");
+    }
 }
 
 bool QueryNodeContainsRefusedCall(duckdb::QueryNode& node) {
@@ -223,6 +446,9 @@ std::optional<std::string> RefusedExpressionCallsInStatement(duckdb::SQLStatemen
                     ExpressionContainsRefusedCall(*copy.info->file_path_expression)) {
                     return std::string("write_log");
                 }
+                if (ExpressionMapContainsRefusedCall(copy.info->parsed_options)) {
+                    return std::string("write_log");
+                }
             }
             return std::nullopt;
         }
@@ -258,37 +484,14 @@ std::optional<std::string> RefusedExpressionCallsInStatement(duckdb::SQLStatemen
             if (!create.info) {
                 return std::nullopt;
             }
-            if (create.info->type == duckdb::CatalogType::TABLE_ENTRY) {
-                auto& table = create.info->Cast<duckdb::CreateTableInfo>();
-                if (table.query && table.query->node && QueryNodeContainsRefusedCall(*table.query->node)) {
-                    return std::string("write_log");
-                }
-            } else if (create.info->type == duckdb::CatalogType::VIEW_ENTRY) {
-                auto& view = create.info->Cast<duckdb::CreateViewInfo>();
-                if (view.query && view.query->node && QueryNodeContainsRefusedCall(*view.query->node)) {
-                    return std::string("write_log");
-                }
-            } else if (create.info->type == duckdb::CatalogType::MACRO_ENTRY ||
-                       create.info->type == duckdb::CatalogType::TABLE_MACRO_ENTRY) {
-                auto& macro = create.info->Cast<duckdb::CreateMacroInfo>();
-                for (auto& fn : macro.macros) {
-                    if (!fn) {
-                        continue;
-                    }
-                    if (fn->type == duckdb::MacroType::SCALAR_MACRO) {
-                        auto& scalar = fn->Cast<duckdb::ScalarMacroFunction>();
-                        if (scalar.expression && ExpressionContainsRefusedCall(*scalar.expression)) {
-                            return std::string("write_log");
-                        }
-                    } else if (fn->type == duckdb::MacroType::TABLE_MACRO) {
-                        auto& tbl = fn->Cast<duckdb::TableMacroFunction>();
-                        if (tbl.query_node && QueryNodeContainsRefusedCall(*tbl.query_node)) {
-                            return std::string("write_log");
-                        }
-                    }
-                }
+            return RefusedExpressionCallsInCreate(*create.info);
+        }
+        case StatementType::ALTER_STATEMENT: {
+            auto& alter = statement.Cast<duckdb::AlterStatement>();
+            if (!alter.info) {
+                return std::string("ALTER");
             }
-            return std::nullopt;
+            return RefusedExpressionCallsInAlter(*alter.info);
         }
         default:
             return std::nullopt;
@@ -337,7 +540,7 @@ std::optional<std::string> RefusedStatement(duckdb::SQLStatement& statement) {
         case StatementType::ALTER_STATEMENT: {
             const auto& alter = statement.Cast<duckdb::AlterStatement>();
             if (alter.info && AllowedCatalogType(alter.info->GetCatalogType())) {
-                return std::nullopt;
+                return RefusedExpressionCallsInStatement(statement);
             }
             return std::string("ALTER of this object type");
         }

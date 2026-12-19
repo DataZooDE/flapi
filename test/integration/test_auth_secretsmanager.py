@@ -1163,6 +1163,9 @@ def test_deleting_and_readding_secret_endpoint_evicts_stale_users(secretsmanager
                                 headers=cfg_headers, timeout=10)
         assert r_del.status_code in (200, 204), r_del.text
 
+        # Restore ok.sql (RemoveEndpointFile removes unused .sql files on delete).
+        put(workdir, "sqls/ok.sql", "SELECT 1 AS ok")
+
         FakeSecretsManager.secrets[ep_secret] = json.dumps({
             "auth": [{"username": "v2_user", "password": pbkdf2_hash("V2_PASS"), "roles": ["reader"]}]
         })

@@ -345,7 +345,7 @@ After authentication the template sees who is calling:
 |---|---|---|
 | `auth.username` | the user name, token `sub`, or OIDC `username-claim` | every authenticated request |
 | `auth.roles` | the roles, **joined with commas**: `sales,building,furniture` | every authenticated request |
-| `auth.email` | the OIDC `email-claim`; over MCP also a bearer token's `email` | OIDC, MCP bearer; empty otherwise |
+| `auth.email` | the OIDC `email-claim` or a Bearer token's `email` claim | OIDC, bearer (REST and MCP); empty for basic |
 | `auth.type` | `basic`, `bearer` or `oidc` | every authenticated request |
 | `auth.authenticated` | `true` | every authenticated request |
 
@@ -825,8 +825,9 @@ A token is accepted when:
 - `aud` holds one of `allowed-audiences`, or matches `client-id` when
   `allowed-audiences` is empty and `client-id` is set;
 - it has an `exp` no older than `clock-skew-seconds` (default 300). A token
-  without `exp` is refused unless `verify-expiration: false`;
-- it has a `sub`.
+  without `exp` is refused unless `verify-expiration: false`. When `nbf` or
+  `iat` is present, it must not be more than `clock-skew-seconds` in the future;
+- it has a non-empty `sub`.
 
 To see which keys flAPI will use, look at the issuer's JWKS and at the log of
 the first OIDC request. Each key flAPI loads is listed at INFO, each key it
@@ -853,10 +854,10 @@ Claims become template variables like this:
 | `auth.email` | `email-claim` | `email` |
 | `auth.roles` | `role-claim-path` if set, else `roles-claim` | `roles` |
 
-A dot in `role-claim-path` or `roles-claim` means nesting (`realm_access.roles`),
-so a claim name that itself contains a dot cannot be read. `groups-claim` is
-read but grants nothing: only the roles claim counts for `roles:` and
-`allowed-roles`.
+Flat dotted claim names (e.g. `https://app.example.com/roles`) are matched
+literally first; if absent, a dot in `role-claim-path` or `roles-claim`
+traverses nested JSON objects (`realm_access.roles`). `groups-claim` is read but
+grants nothing: only the roles claim counts for `roles:` and `allowed-roles`.
 
 `provider-type` fills in `issuer-url` and claim defaults:
 
@@ -864,15 +865,16 @@ read but grants nothing: only the roles claim counts for `roles:` and
 |---|---|---|
 | `microsoft` (aliases `azure`, `azure-ad`, `entra`) | `https://login.microsoftonline.com/{tenant}/v2.0` | `tenant-id`: the tenant GUID |
 | `keycloak` | `https://{domain}/realms/{realm}` | `domain`: the full host; `realm` |
-| `auth0` | `https://{domain}.auth0.com` | `domain`: the tenant subdomain. Auth0's `iss` ends in `/`, so set `issuer-url: https://<tenant>.auth0.com/` yourself |
+| `auth0` | `https://{domain}.auth0.com/` | `domain`: the tenant subdomain (trailing slashes on `issuer-url` and `iss` are normalized during comparison) |
 | `okta` | `https://{domain}.okta.com/oauth2/default` | `domain`: the tenant subdomain |
 | `google` | `https://accounts.google.com` | none |
 | `generic` | none: set `issuer-url` | none |
 
-A placeholder left unfilled stops startup with an error naming the key. The
-presets replace `username-claim: sub` with their own default even when you
-write it, and Keycloak's always sets `role-claim-path: realm_access.roles`, so
-`roles-claim` has no effect there; set `role-claim-path` to change it.
+A placeholder left unfilled stops startup with an error naming the key.
+Explicit `username-claim: sub` or `roles-claim` overrides in YAML are preserved
+by the presets rather than overwritten; `role-claim-path` overrides
+`roles-claim` when set (or when Keycloak's default `realm_access.roles` applies
+without an explicit `roles-claim`).
 `github` is accepted as a value but cannot validate tokens: GitHub publishes no
 OIDC discovery document. flAPI only validates tokens: `client-secret`,
 `scopes`, `enable-client-credentials` and `enable-refresh-tokens` do not take
@@ -1026,17 +1028,22 @@ server.
 
 ## Limits you should know
 
-- Bearer checks no `aud`, and a token without `exp` never expires.
+- Bearer checks `aud` only when `allowed-audiences` is set, and accepts tokens
+  without `exp` unless `require-exp: true` is configured. When `exp`, `nbf`, or
+  `iat` are present, Bearer enforces them with `0s` leeway (not configurable,
+  unlike OIDC's `clock-skew-seconds`).
 - OIDC accepts RS256, RS384, RS512, ES256 and ES384 only (no PS256, ES512 or
   EdDSA), and exactly one `iss` per block, so it cannot accept tokens from
   several Entra ID tenants.
 - An OIDC `groups` claim grants nothing.
 - Only `sub`/user name, email and roles reach templates; custom claims such as
   `tid` do not.
-- flAPI does not read `X-Forwarded-For`: behind a load balancer every caller
-  has the balancer's address, so `key: ip` puts everyone in one bucket.
-- Rate-limit buckets are keyed on the raw `Authorization` header per route: a
-  new token is a new bucket. They live in memory, per replica.
+- `X-Forwarded-For` is ignored unless `http.trusted-proxies` is configured:
+  behind an unconfigured load balancer every caller has the balancer's address,
+  so `key: ip` puts everyone in one bucket.
+- Rate-limit buckets for `key: user` and `user-or-ip` are keyed per route on
+  the verified authenticated principal (`auth.username` / `sub`), with a per-IP
+  backstop of `10 × max`; they live in memory, per replica.
 
 ## Common mistakes
 
@@ -1077,8 +1084,9 @@ server.
 
 ## How it works
 
-Every REST request passes the middleware chain: CORS, then rate limiting, then
-authentication, then the handler. The auth middleware looks up the endpoint by
+Every REST request passes the middleware chain: RequestContext, CORS,
+authentication, rate limiting, then the handler (with `ip` and `user`/`user-or-ip`
+backstop limits checked pre-auth before credential verification). The auth middleware looks up the endpoint by
 path and method; if its `auth` is enabled it verifies the `Authorization`
 header against the endpoint's scheme, then checks `roles`. On failure it writes
 the `401` or `403` and ends the request: no SQL runs. On success it stores user

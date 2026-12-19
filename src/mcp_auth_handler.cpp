@@ -79,86 +79,50 @@ bool MCPAuthHandler::authorizeMethod(
 std::optional<MCPSession::AuthContext> MCPAuthHandler::authenticateBasic(
     const std::string& auth_header) {
 
-    // Check for "Basic " prefix
-    if (auth_header.substr(0, 6) != "Basic ") {
-        CROW_LOG_DEBUG << "Authorization header does not start with 'Basic '";
+    const auto parsed = AuthMiddleware::parseBasicHeader(auth_header);
+    if (!parsed) {
+        CROW_LOG_DEBUG << "Invalid Basic auth header";
         return std::nullopt;
     }
-
-    // Decode base64 (simplified - in production would use proper base64 library)
-    std::string encoded = auth_header.substr(6);
-
-    // Use Crow's base64 decoding utility
-    std::string decoded = crow::utility::base64decode(encoded);
-    size_t colon_pos = decoded.find(':');
-    if (colon_pos == std::string::npos) {
-        CROW_LOG_DEBUG << "Invalid Basic auth format: missing colon separator";
-        return std::nullopt;
-    }
-
-    std::string username = decoded.substr(0, colon_pos);
-    std::string password = decoded.substr(colon_pos + 1);
 
     const auto& mcp_auth = config_manager_->getMCPConfig().auth;
-
-    // Validate against configured users (reusing REST pattern)
-    for (const auto& user : mcp_auth.users) {
-        if (user.username == username) {
-            // Use AuthMiddleware's password verification (supports MD5 hashing)
-            if (AuthMiddleware::verifyCredentials(username, password, user.password)) {
-                MCPSession::AuthContext ctx;
-                ctx.authenticated = true;
-                ctx.username = username;
-                ctx.roles = user.roles;
-                ctx.auth_type = "basic";
-                ctx.auth_time = std::chrono::steady_clock::now();
-                CROW_LOG_INFO << "MCP Basic authentication successful for user: " << username;
-                return ctx;
-            }
-        }
+    const auto principal =
+        AuthMiddleware::authenticateBasicUsers(parsed->first, parsed->second, mcp_auth.users);
+    if (!principal) {
+        CROW_LOG_WARNING << "MCP Basic authentication failed for user: " << parsed->first;
+        return std::nullopt;
     }
 
-    CROW_LOG_WARNING << "MCP Basic authentication failed for user: " << username;
-    return std::nullopt;
+    MCPSession::AuthContext ctx;
+    ctx.authenticated = true;
+    ctx.username = principal->username;
+    ctx.roles = principal->roles;
+    ctx.auth_type = "basic";
+    ctx.auth_time = std::chrono::steady_clock::now();
+    CROW_LOG_INFO << "MCP Basic authentication successful for user: " << ctx.username;
+    return ctx;
 }
 
 std::optional<MCPSession::AuthContext> MCPAuthHandler::authenticateBearer(
     const std::string& auth_header) {
 
-    // Check for "Bearer " prefix
-    if (auth_header.substr(0, 7) != "Bearer ") {
-        CROW_LOG_DEBUG << "Authorization header does not start with 'Bearer '";
-        return std::nullopt;
-    }
-
-    const std::string token = auth_header.substr(7);
     const auto& mcp_auth = config_manager_->getMCPConfig().auth;
-
-    if (mcp_auth.jwt_secret.empty()) {
-        CROW_LOG_ERROR << "Refusing MCP bearer authentication: jwt-secret is empty, "
-                          "so any token would verify. Check that the environment "
-                          "variable it interpolates is set.";
-        return std::nullopt;
-    }
-
     BearerVerifyConfig verify_cfg{
         mcp_auth.jwt_secret,
         mcp_auth.jwt_issuer,
         mcp_auth.allowed_audiences,
         mcp_auth.require_exp,
     };
-    std::string error;
-    const auto verified = VerifyBearerJwt(token, verify_cfg, &error);
-    if (!verified) {
-        CROW_LOG_DEBUG << "JWT verification failed: " << error;
+    const auto principal = AuthMiddleware::authenticateBearerHeader(auth_header, verify_cfg, "MCP");
+    if (!principal) {
         return std::nullopt;
     }
 
     MCPSession::AuthContext ctx;
     ctx.authenticated = true;
-    ctx.username = verified->username;
-    ctx.email = verified->email;
-    ctx.roles = verified->roles;
+    ctx.username = principal->username;
+    ctx.email = principal->email;
+    ctx.roles = principal->roles;
     ctx.auth_type = "bearer";
     ctx.auth_time = std::chrono::steady_clock::now();
 
@@ -173,8 +137,7 @@ std::shared_ptr<OIDCAuthHandler> MCPAuthHandler::getOIDCHandler(const OIDCConfig
 std::optional<MCPSession::AuthContext> MCPAuthHandler::authenticateOIDC(
     const std::string& auth_header) {
 
-    // Check for "Bearer " prefix
-    if (auth_header.substr(0, 7) != "Bearer ") {
+    if (auth_header.rfind("Bearer ", 0) != 0) {
         CROW_LOG_DEBUG << "MCP OIDC: Authorization header does not start with 'Bearer '";
         return std::nullopt;
     }
@@ -186,31 +149,22 @@ std::optional<MCPSession::AuthContext> MCPAuthHandler::authenticateOIDC(
         return std::nullopt;
     }
 
-    // Get or create OIDC handler
     auto oidc_handler = getOIDCHandler(*mcp_auth.oidc);
-
-    // Extract and validate token
-    std::string token = auth_header.substr(7);
-    auto claims = oidc_handler->validateToken(token);
-
-    if (!claims) {
+    const auto principal = AuthMiddleware::authenticateOIDCHeader(auth_header, oidc_handler);
+    if (!principal) {
         CROW_LOG_DEBUG << "MCP OIDC token validation failed";
         return std::nullopt;
     }
 
-    // Set authentication context
     MCPSession::AuthContext ctx;
     ctx.authenticated = true;
-    ctx.username = claims->username;
-    ctx.email = claims->email;
-    ctx.roles = claims->roles;
+    ctx.username = principal->username;
+    ctx.email = principal->email;
+    ctx.roles = principal->roles;
     ctx.auth_type = "oidc";
     ctx.auth_time = std::chrono::steady_clock::now();
-
-    // Store OIDC-specific fields
-    ctx.bound_token_jti = claims->jti;  // Bind token to session
-    ctx.token_expires_at = claims->expires_at;
-    // Note: refresh_token would be populated if client credentials flow is used
+    ctx.bound_token_jti = principal->jti;
+    ctx.token_expires_at = principal->expires_at;
 
     CROW_LOG_INFO << "MCP OIDC authentication successful for user: " << ctx.username;
     return ctx;

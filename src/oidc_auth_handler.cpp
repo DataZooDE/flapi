@@ -1,6 +1,9 @@
 #include "include/oidc_auth_handler.hpp"
 #include "include/http_client.hpp"
+#include "redaction.hpp"
 #include <crow/logging.h>
+#include <algorithm>
+#include <cctype>
 #include <sstream>
 #include <ctime>
 
@@ -13,6 +16,42 @@ std::string stripTrailingSlashes(std::string s) {
         s.pop_back();
     }
     return s;
+}
+
+std::string urlFormEncode(std::string_view value) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(value.size());
+    for (const unsigned char c : value) {
+        if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+            out.push_back(static_cast<char>(c));
+        } else if (c == ' ') {
+            out.push_back('+');
+        } else {
+            out.push_back('%');
+            out.push_back(kHex[(c >> 4) & 0x0f]);
+            out.push_back(kHex[c & 0x0f]);
+        }
+    }
+    return out;
+}
+
+bool parseEpochSecondsClaim(const crow::json::rvalue& payload,
+                            const char* name,
+                            std::chrono::system_clock::time_point& out) {
+    if (!payload.has(name) || payload[name].t() != crow::json::type::Number) {
+        return false;
+    }
+    try {
+        const auto secs = payload[name].i();
+        if (secs < 0) {
+            return false;
+        }
+        out = std::chrono::system_clock::time_point(std::chrono::seconds(secs));
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 std::optional<crow::json::rvalue> resolveClaimNode(
@@ -95,7 +134,7 @@ std::optional<OIDCTokenClaims> OIDCAuthHandler::validateToken(const std::string&
     }
     const auto accepted_alg = ParseAcceptedJwsAlgorithm(alg);
     if (!accepted_alg) {
-        logError("JWT alg '" + alg + "' is not accepted (accepted: " +
+        logError("JWT alg '" + sanitizeLogToken(alg) + "' is not accepted (accepted: " +
                  AcceptedJwsAlgorithmsList() + ")");
         return std::nullopt;
     }
@@ -142,17 +181,21 @@ std::optional<OIDCTokenClaims> OIDCAuthHandler::validateToken(const std::string&
     // Extract claims
     OIDCTokenClaims claims;
 
-    // Subject (required)
+    // Subject (required, non-empty)
     auto sub = getClaimValue(payload, "sub");
-    if (!sub) {
-        logError("Token missing 'sub' claim");
+    if (!sub || sub->empty()) {
+        logError("Token missing or empty 'sub' claim");
         return std::nullopt;
     }
     claims.subject = *sub;
 
-    // Username (mapped from configurable claim)
+    // Username (mapped from configurable claim; fall back to sub if missing or empty)
     auto username = getClaimValue(payload, config_.username_claim);
-    claims.username = username ? *username : claims.subject;
+    claims.username = (username && !username->empty()) ? *username : claims.subject;
+    if (claims.username.empty()) {
+        logError("Resolved empty username claim");
+        return std::nullopt;
+    }
 
     // Issuer (required for validation)
     auto iss = getClaimValue(payload, "iss");
@@ -189,12 +232,7 @@ std::optional<OIDCTokenClaims> OIDCAuthHandler::validateToken(const std::string&
         return std::nullopt;
     }
     if (payload.has("exp")) {
-        try {
-            uint64_t exp_seconds = (uint64_t)payload["exp"].i();
-            claims.expires_at = std::chrono::system_clock::time_point(
-                std::chrono::seconds(exp_seconds)
-            );
-        } catch (...) {
+        if (!parseEpochSecondsClaim(payload, "exp", claims.expires_at)) {
             logError("Failed to parse 'exp' claim");
             return std::nullopt;
         }
@@ -206,15 +244,32 @@ std::optional<OIDCTokenClaims> OIDCAuthHandler::validateToken(const std::string&
         return std::nullopt;
     }
 
-    // Issued at
+    const auto now = std::chrono::system_clock::now();
+    const auto skew = std::chrono::seconds(std::max(0, config_.clock_skew_seconds));
+
+    // Not-before ('nbf'): reject malformed or future-dated tokens beyond skew
+    if (payload.has("nbf")) {
+        std::chrono::system_clock::time_point nbf_tp;
+        if (!parseEpochSecondsClaim(payload, "nbf", nbf_tp)) {
+            logError("Failed to parse 'nbf' claim");
+            return std::nullopt;
+        }
+        claims.not_before = nbf_tp;
+        if (isTokenNotYetValid(claims)) {
+            logError("Token is not yet valid ('nbf' claim in the future)");
+            return std::nullopt;
+        }
+    }
+
+    // Issued at ('iat'): reject malformed or future-dated tokens beyond skew
     if (payload.has("iat")) {
-        try {
-            uint64_t iat_seconds = (uint64_t)payload["iat"].i();
-            claims.issued_at = std::chrono::system_clock::time_point(
-                std::chrono::seconds(iat_seconds)
-            );
-        } catch (...) {
-            CROW_LOG_DEBUG << "Failed to parse 'iat' claim";
+        if (!parseEpochSecondsClaim(payload, "iat", claims.issued_at)) {
+            logError("Failed to parse 'iat' claim");
+            return std::nullopt;
+        }
+        if (claims.issued_at > now + skew) {
+            logError("Token issued in the future ('iat' claim)");
+            return std::nullopt;
         }
     }
 
@@ -268,8 +323,17 @@ std::optional<OIDCProviderMetadata> OIDCAuthHandler::getProviderMetadata() {
 bool OIDCAuthHandler::isTokenExpired(const OIDCTokenClaims& claims) const {
     // system_clock, to match the epoch `exp` is expressed in.
     auto now = std::chrono::system_clock::now();
-    auto skew = std::chrono::seconds(config_.clock_skew_seconds);
+    auto skew = std::chrono::seconds(std::max(0, config_.clock_skew_seconds));
     return now > (claims.expires_at + skew);
+}
+
+bool OIDCAuthHandler::isTokenNotYetValid(const OIDCTokenClaims& claims) const {
+    if (!claims.not_before) {
+        return false;
+    }
+    auto now = std::chrono::system_clock::now();
+    auto skew = std::chrono::seconds(std::max(0, config_.clock_skew_seconds));
+    return (now + skew) < *claims.not_before;
 }
 
 bool OIDCAuthHandler::validateAudience(const OIDCTokenClaims& claims) const {
@@ -518,8 +582,8 @@ std::optional<OIDCAuthHandler::TokenResponse> OIDCAuthHandler::exchangeClientCre
     // Build form data for token request
     std::ostringstream form_data_stream;
     form_data_stream << "grant_type=client_credentials";
-    form_data_stream << "&client_id=" << config_.client_id;
-    form_data_stream << "&client_secret=" << config_.client_secret;
+    form_data_stream << "&client_id=" << urlFormEncode(config_.client_id);
+    form_data_stream << "&client_secret=" << urlFormEncode(config_.client_secret);
 
     // Add scopes if provided
     std::vector<std::string> request_scopes = scopes;
@@ -533,7 +597,7 @@ std::optional<OIDCAuthHandler::TokenResponse> OIDCAuthHandler::exchangeClientCre
             if (i > 0) scope_stream << " ";
             scope_stream << request_scopes[i];
         }
-        form_data_stream << "&scope=" << scope_stream.str();
+        form_data_stream << "&scope=" << urlFormEncode(scope_stream.str());
     }
 
     std::string form_data = form_data_stream.str();
@@ -548,7 +612,8 @@ std::optional<OIDCAuthHandler::TokenResponse> OIDCAuthHandler::exchangeClientCre
     // Check HTTP status
     if (response->status_code != 200) {
         logError("Token endpoint returned status " + std::to_string(response->status_code));
-        CROW_LOG_DEBUG << "Token endpoint response: " << response->body;
+        CROW_LOG_DEBUG << "Token endpoint returned non-200 response ("
+                       << response->body.size() << " bytes, body redacted)";
         return std::nullopt;
     }
 

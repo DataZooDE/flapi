@@ -412,7 +412,7 @@ TEST_CASE("RefusedTemplateStatement refuses write_log in DDL, COPY options, macr
              "CREATE TABLE t (x INT, y VARCHAR GENERATED ALWAYS AS (write_log('spoof', log_type := 'HTTP')) VIRTUAL)",
              "CREATE TABLE t (x INT, CHECK (write_log('spoof', log_type := 'HTTP') IS NOT NULL))",
              "CREATE MACRO m(x := write_log('spoof', log_type := 'HTTP')) AS x",
-             "CREATE TABLE MACRO tm(x := write_log('spoof', log_type := 'HTTP')) AS SELECT x",
+             "CREATE MACRO tm(x := write_log('spoof', log_type := 'HTTP')) AS TABLE SELECT x",
              "CREATE INDEX idx_wl ON t ((write_log('spoof', log_type := 'HTTP')))",
              "CREATE TYPE e_wl AS ENUM (SELECT write_log('spoof', log_type := 'HTTP'))",
              "ALTER TABLE t ADD COLUMN y INT DEFAULT write_log('spoof', log_type := 'HTTP')",
