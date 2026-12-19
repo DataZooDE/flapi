@@ -18,6 +18,7 @@
 #include "mcp_header_validation.hpp"
 #include "query_executor.hpp"
 #include "dashboard_loader.hpp"
+#include "dashboard_fallback.hpp"
 #include <iostream>
 #include <thread>
 #include <sstream>
@@ -1754,6 +1755,11 @@ void MCPRouteHandlers::discoverMCPEntitiesImpl(bool notify_changes) const {
             set_view_tool["description"] = buildSetDashboardViewToolDescription(*dashboards);
             set_view_tool["inputSchema"] = buildSetDashboardViewInputSchema();
 
+            crow::json::wvalue render_view_tool;
+            render_view_tool["name"] = "render_dashboard_view";
+            render_view_tool["description"] = buildRenderDashboardViewToolDescription(*dashboards);
+            render_view_tool["inputSchema"] = buildRenderDashboardViewInputSchema();
+
             std::string dash_sig_suffix;
             for (const auto& d : *dashboards) {
                 dash_sig_suffix += "|" + d.id + "|" + std::to_string(std::hash<std::string>{}(d.script_sql));
@@ -1773,6 +1779,8 @@ void MCPRouteHandlers::discoverMCPEntitiesImpl(bool notify_changes) const {
             tools.push_back(std::move(open_tool));
             new_tool_sigs.push_back(set_view_tool.dump() + dash_sig_suffix);
             tools.push_back(std::move(set_view_tool));
+            new_tool_sigs.push_back(render_view_tool.dump() + dash_sig_suffix);
+            tools.push_back(std::move(render_view_tool));
         }
 
         // Add the flapi_* config-service tools (independent of endpoints).
@@ -2690,10 +2698,11 @@ MCPResponse MCPRouteHandlers::handleToolsCallRequest(const MCPRequest& request, 
         } else if ((tool_name == "open_dashboard" || tool_name == "set_dashboard_view") &&
                    config_manager_ && !config_manager_->getDashboards()->empty()) {
             handleDashboardViewTool(tool_name, arguments, request, http_req, response);
-        } else if (tool_name == "dashboard_panel" && config_manager_ && db_manager_ &&
+        } else if ((tool_name == "dashboard_panel" || tool_name == "render_dashboard_view") &&
+                   config_manager_ && db_manager_ &&
                    !config_manager_->getDashboards()->empty()) {
             if (auto* rc = RequestContextScope::current()) {
-                rc->mcp_tool = "dashboard_panel";
+                rc->mcp_tool = tool_name;
             }
             const std::string raw_args = arguments.dump();
             auto args_r = crow::json::load(raw_args);
@@ -2732,7 +2741,9 @@ MCPResponse MCPRouteHandlers::handleToolsCallRequest(const MCPRequest& request, 
                     mcpAuthContextFrom(auth_handler_->authenticate(http_req)));
             }
             const bool enforce_rbac = config_manager_->getMCPConfig().auth.enabled && !host_authorizes_calls_;
-            const auto exec_res = DashboardExecutor::execute(*dash, args_r, user_roles, enforce_rbac, *db_manager_);
+            const auto exec_res = (tool_name == "render_dashboard_view")
+                                      ? DashboardFallback::renderView(*dash, args_r, user_roles, enforce_rbac, *db_manager_)
+                                      : DashboardExecutor::execute(*dash, args_r, user_roles, enforce_rbac, *db_manager_);
             if (!exec_res.success) {
                 if (exec_res.http_status == 403) {
                     response.error = formatJsonRpcError(-32000, "Permission denied: " + exec_res.error_message);

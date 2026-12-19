@@ -117,10 +117,11 @@ Unsupported major `version` strings fail loading with a clear version error.
   - **`view_schema`**: normalized stateless `{tab, vars, selection}` contract (`selection` allows `{panel?, column?, values?, range?}` and rejects unknown keys or oversized payloads > 4096 bytes with `-32602` / HTTP 400).
   - **`model_context_schema`**: canonical `ui/update-model-context` payload contract with `max_bytes` (4096) and required keys `{dashboard, view, visible_panels: [{name, title, headline?}]}`.
 - **Interactive MCP App resource (`ui://flapi/dashboards/<id>`)**: listed in `resources/list` (`mimeType: "text/html;profile=mcp-app"`) only when the client negotiates MCP Apps (`capabilities.extensions["io.modelcontextprotocol/ui"].mimeTypes` includes `"text/html;profile=mcp-app"`). `resources/read` enforces `dashboard.allowed-roles`, returns an HTML shell wired for `ui/initialize`, `ui/notifications/tool-result`, `tools/call`, and `ui/update-model-context`, boots renderer assets from `<origin>/ui-assets/<version>/...`, and declares `_meta.ui.csp` (`resourceDomains` and `connectDomains` restricted strictly to flAPI's own origin).
-- **Tools (`dashboard_panel`, `open_dashboard`, `set_dashboard_view`)**:
+- **Tools (`dashboard_panel`, `open_dashboard`, `set_dashboard_view`, `render_dashboard_view`)**:
   - **`dashboard_panel`**: listed in `tools/list` whenever at least one dashboard is loaded. Accepts `{dashboard, panel, view?: {tab?, vars?, selection?}, page?: {limit?, offset?}}` (no raw SQL parameter). Executes on an isolated per-call DuckDB connection using `setup_sql`, typed `SET VARIABLE`, column redaction, and row cap; returns `structuredContent = {columns, rows, roles, title, subtitle, row_count, truncated}` preserving exact SQL column order.
   - **`open_dashboard(dashboard, view?)`**: validates RBAC + optional initial `view`, returns normalized `{dashboard, view, title, tabs}` in `structuredContent`, and attaches `_meta.ui.resourceUri: "ui://flapi/dashboards/<id>"` when the session negotiated MCP Apps.
   - **`set_dashboard_view(dashboard, view)`**: stateless view validator/normalizer returning `{dashboard, view: {tab, vars, selection}}` in `structuredContent` (plus `_meta.ui.resourceUri` when MCP Apps negotiated).
+  - **`render_dashboard_view(dashboard, view?)`**: server-rendered SVG fallback for hosts that block `WebAssembly.compile`. Enforces `dashboard.allowed-roles` and restricted external-access policy on `setup_sql`, prepares and calls `SELECT anofox_render_dashboard_svg(?, ?, ?)`, sanitizes active markup/handlers (`DashboardFallback::sanitizeSvg`), executes any active-tab table panels via `DashboardExecutor::execute`, and returns `{dashboard, view, tab, svg, table_panels}` in `structuredContent`.
 
 ---
 
@@ -130,4 +131,18 @@ Optional renderer assets (`manifest.json` with `{"version": "<ver>"}`, `app.js`,
 
 - At startup, `--validate-config`, and `flapi pack`, flAPI verifies `manifest.json` `"version"` matches `SELECT anofox_visualization_version()` (when defined in DuckDB) or each dashboard's `plan.version` (`anofox_plan_dashboard`); mismatches refuse startup and `--validate-config`.
 - Assets are served read-only at `GET /ui-assets/<version>/<asset_path>` with strict path-traversal rejection, `Cache-Control: public, max-age=31536000, immutable`, and `X-Content-Type-Options: nosniff`.
-- `flapi pack` bundles configured `ui-assets` and `dashboards/` into the single-binary archive so `/ui-assets/<version>/...`, `ui://`, `open_dashboard`, `set_dashboard_view`, and `dashboard_panel` run directly from the packed executable.
+- `flapi pack` bundles configured `ui-assets` and `dashboards/` into the single-binary archive so `/ui-assets/<version>/...`, `ui://`, `open_dashboard`, `set_dashboard_view`, `dashboard_panel`, and `render_dashboard_view` run directly from the packed executable.
+
+---
+
+## 6. Wasm-Blocked SVG Fallback (`anofox_render_dashboard_svg`)
+
+When `WebAssembly.compile` fails at boot (or `window.__flapiForceWasmBlocked === true`), the `ui://flapi/dashboards/<id>` shell renders plain HTML controls (`button[data-tab-id]`, `select[data-var-name]` / `input[data-var-name]`), calls `render_dashboard_view`, renders sanitized `svg` into `#flapi-fallback-svg`, and renders `table_panels` as selectable plain HTML `<table>` elements inside `#flapi-fallback-tables`.
+
+```sql
+SELECT anofox_render_dashboard_svg(?, ?, ?) AS svg_out
+```
+
+- `$1`: full UTF-8 dashboard SQL script.
+- `$2`: normalized active tab id (`VARCHAR`).
+- `$3`: normalized view JSON (`VARCHAR`), executed after `setup_sql` and typed `SET VARIABLE` statements on an isolated connection.

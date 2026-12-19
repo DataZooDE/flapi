@@ -20,6 +20,7 @@ struct DashboardPanelDef {
     std::string name;
     std::string title;
     std::string subtitle;
+    std::string kind;
     std::string sql;
     std::map<std::string, std::string> roles;
     std::string roles_json = "{}";
@@ -86,10 +87,12 @@ std::string serializeDescribingResourceJson(const DashboardConfig& dashboard);
 std::string buildDashboardToolDescription(const std::vector<DashboardConfig>& dashboards);
 std::string buildOpenDashboardToolDescription(const std::vector<DashboardConfig>& dashboards);
 std::string buildSetDashboardViewToolDescription(const std::vector<DashboardConfig>& dashboards);
+std::string buildRenderDashboardViewToolDescription(const std::vector<DashboardConfig>& dashboards);
 
 /// Build the MCP JSON Schemas for dashboard tools.
 crow::json::wvalue buildDashboardPanelInputSchema();
 crow::json::wvalue buildOpenDashboardInputSchema();
 crow::json::wvalue buildSetDashboardViewInputSchema();
+crow::json::wvalue buildRenderDashboardViewInputSchema();
 
 }  // namespace flapi

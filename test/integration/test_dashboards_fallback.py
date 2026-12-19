@@ -265,7 +265,7 @@ def test_render_dashboard_view_sanitizes_svg_and_returns_table_panels(fallback_s
     assert tables[0]["name"] == "carrier_detail_table"
     assert tables[0]["row_count"] == 1
     assert tables[0]["rows"][0]["carrier"] == "EuroRail"
-    assert tables[0]["rows"][0]["margin_secret"] == "[REDACTED]"
+    assert tables[0]["rows"][0]["margin_secret"] == "<redacted>"
 
 
 def test_render_dashboard_view_enforces_rbac_and_validation(fallback_server):

@@ -334,7 +334,8 @@ Real `tools/call` result (trimmed):
   The SQL is withheld if it would expose a secret too short to redact.
 - Other methods: `resources/list`, `resources/read` (`{"uri":"flapi://segment_summary"}`,
   `flapi://dashboards/<id>`, or `ui://flapi/dashboards/<id>` when `io.modelcontextprotocol/ui`
-  is negotiated), `tools/call` on `dashboard_panel`, `open_dashboard`, or `set_dashboard_view`
+  is negotiated), `tools/call` on `dashboard_panel`, `open_dashboard`, `set_dashboard_view`, or
+  `render_dashboard_view` (Wasm-blocked SVG fallback)
   (`{"dashboard":"<id>","view":{"tab":...,"vars":{...},"selection":{...}}}`), `prompts/list`,
   `prompts/get` (`{"name":..,"arguments":{..}}`), `ping`, `logging/setLevel`, `completion/complete`.
 

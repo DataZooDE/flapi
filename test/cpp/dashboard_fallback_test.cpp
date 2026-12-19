@@ -3,6 +3,12 @@
 
 #include <crow/json.h>
 
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <random>
+
+#include "config_manager.hpp"
 #include "dashboard_config.hpp"
 #include "dashboard_fallback.hpp"
 #include "database_manager.hpp"
@@ -102,7 +108,34 @@ TEST_CASE("DashboardFallback: sanitizeSvg strips XSS vectors while keeping safe 
 
 TEST_CASE("DashboardFallback: renderView enforces RBAC, view validation, and restricted SQL policy",
           "[dashboards][fallback]") {
-    DatabaseManager db_mgr;
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    std::random_device rd;
+    const auto tmp_dir = std::filesystem::temp_directory_path() /
+                         ("dash_fb_" + std::to_string(stamp) + "_" + std::to_string(rd()));
+    std::filesystem::create_directories(tmp_dir / "sqls");
+    {
+        std::ofstream out(tmp_dir / "flapi.yaml");
+        out << "project-name: dash-fb-test\n"
+            << "template:\n"
+            << "  path: ./sqls\n"
+            << "connections:\n"
+            << "  ncr:\n"
+            << "    properties:\n"
+            << "      database: ':memory:'\n";
+    }
+    struct DirCleanup {
+        std::filesystem::path dir;
+        ~DirCleanup() {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    } cleanup{tmp_dir};
+
+    auto cm = std::make_shared<ConfigManager>(tmp_dir / "flapi.yaml");
+    cm->loadConfig();
+    auto db_ptr = std::make_shared<DatabaseManager>();
+    db_ptr->initializeDBManagerFromConfig(cm);
+    DatabaseManager& db_mgr = *db_ptr;
     auto cfg = makeFallbackDashboard(/*with_table_panel=*/true);
 
     // Install deterministic anofox_render_dashboard_svg macro in DuckDB
@@ -138,11 +171,11 @@ TEST_CASE("DashboardFallback: renderView enforces RBAC, view validation, and res
 
     SECTION("refuses setup_sql violating restricted external-access policy") {
         struct PolicyReset {
-            ExternalAccessMode prev;
-            PolicyReset() : prev(CurrentExternalAccessMode()) {}
-            ~PolicyReset() { SetExternalAccessMode(prev); }
+            bool prev;
+            PolicyReset() : prev(ExternalAccessRestricted()) {}
+            ~PolicyReset() { SetExternalAccessRestricted(prev); }
         } guard;
-        SetExternalAccessMode(ExternalAccessMode::Restricted);
+        SetExternalAccessRestricted(true);
 
         auto restricted_cfg = cfg;
         restricted_cfg.plan.setup_sql = "INSTALL httpfs; SELECT 1;";
@@ -172,6 +205,6 @@ TEST_CASE("DashboardFallback: renderView enforces RBAC, view validation, and res
         REQUIRE(tp["name"].s() == std::string("carrier_table"));
         REQUIRE(tp["row_count"].i() == 1);
         REQUIRE(tp["rows"][0]["carrier"].s() == std::string("EuroRail"));
-        REQUIRE(tp["rows"][0]["margin_secret"].s() == std::string("[REDACTED]"));
+        REQUIRE(tp["rows"][0]["margin_secret"].s() == std::string("<redacted>"));
     }
 }

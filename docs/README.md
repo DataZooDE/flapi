@@ -36,6 +36,7 @@ New to flAPI? Start with [Getting started](./guides/getting-started.md).
 | Goal | Start here |
 |---|---|
 | Turn an endpoint into an MCP tool | [guides/mcp-tools.md](./guides/mcp-tools.md) |
+| Expose an interactive dashboard as an MCP App (`ui://`) | [guides/mcp-apps.md](./guides/mcp-apps.md) · [spec/components/dashboards-contract.md](./spec/components/dashboards-contract.md) |
 | Look up an MCP method, error code or capability | [MCP_REFERENCE.md](./MCP_REFERENCE.md) |
 | Manage configuration through MCP tools | [MCP_CONFIG_TOOLS_API.md](./MCP_CONFIG_TOOLS_API.md) · [MCP_CONFIG_INTEGRATION.md](./MCP_CONFIG_INTEGRATION.md) |
 | Build, cache and run flAPI with Claude Code (plugin: skills, slash commands, MCP, hooks) | [guides/claude-code.md](./guides/claude-code.md) |

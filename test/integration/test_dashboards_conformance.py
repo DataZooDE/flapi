@@ -164,7 +164,12 @@ function makeElement(tag) {
     },
   };
   Object.defineProperty(el, 'innerHTML', {
-    get() { return this._innerHTML; },
+    get() {
+      if (this._innerHTML) return this._innerHTML;
+      return (this.children || [])
+        .map(c => `<${c.tagName.toLowerCase()}>${c.innerHTML || c.textContent}</${c.tagName.toLowerCase()}>`)
+        .join('');
+    },
     set(v) { this._innerHTML = String(v); this.children = []; },
   });
   return el;

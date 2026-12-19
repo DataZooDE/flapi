@@ -308,12 +308,8 @@ DashboardPanelResult DashboardExecutor::execute(
 
     // Build all SET VARIABLE statements before opening the connection.
     std::vector<std::string> var_stmts;
-    var_stmts.reserve(effective_var_values.size());
     try {
-        for (const auto& [vname, vval] : effective_var_values) {
-            const auto& vtype = var_defs.at(vname).type;
-            var_stmts.push_back(formatSetVariableSql(vname, vtype, vval));
-        }
+        var_stmts = buildSetVariableStatements(dashboard, effective_var_values);
     } catch (const std::invalid_argument& e) {
         return makeError(-32602, 400, e.what());
     }
@@ -327,6 +323,117 @@ DashboardPanelResult DashboardExecutor::execute(
         return makeError(-32603, 500, e.what());
     }
 
+    static constexpr std::size_t kDefaultDashboardMaxRows = 1000;
+    const std::size_t base_cap = dashboard.max_rows.value_or(kDefaultDashboardMaxRows);
+    const std::size_t effective_cap = page_limit.has_value()
+                                          ? std::min(base_cap, *page_limit)
+                                          : base_cap;
+
+    const std::string inner_sql = stripTrailingSemicolons(panel_def->sql);
+    std::string wrapped_sql =
+        "SELECT * FROM (\n" + inner_sql + "\n) AS _flapi_panel LIMIT " +
+        std::to_string(effective_cap + 1);
+    if (page_offset > 0) {
+        wrapped_sql += " OFFSET " + std::to_string(page_offset);
+    }
+
+    return withConfiguredConnection(
+        dashboard,
+        var_stmts,
+        db_manager,
+        timeout,
+        [&](duckdb_connection conn, const std::atomic<bool>& timed_out) -> DashboardPanelResult {
+            duckdb_result duck_res;
+            if (duckdb_query(conn, wrapped_sql.c_str(), &duck_res) != DuckDBSuccess) {
+                const char* err = duckdb_result_error(&duck_res);
+                const bool did_timeout = timed_out.load(std::memory_order_acquire);
+                std::string msg = did_timeout
+                                      ? "Panel query timed out"
+                                      : (err ? err : "Panel query execution failed");
+                duckdb_destroy_result(&duck_res);
+                return makeError(-32603, did_timeout ? 504 : 500, msg);
+            }
+            struct ResGuard {
+                duckdb_result* r;
+                ~ResGuard() { duckdb_destroy_result(r); }
+            } res_guard{&duck_res};
+
+            const idx_t col_count = duckdb_column_count(&duck_res);
+            std::vector<std::string> columns;
+            columns.reserve(col_count);
+            for (idx_t i = 0; i < col_count; ++i) {
+                const char* cname = duckdb_column_name(&duck_res, i);
+                columns.emplace_back(cname ? cname : "");
+            }
+
+            const idx_t cap_arg = static_cast<idx_t>(effective_cap);
+            std::string rows_body;
+            bool more = false;
+            const idx_t emitted_rows =
+                QueryResult::streamResultAsJsonText(duck_res, columns, cap_arg, rows_body, &more);
+
+            std::string rows_array_json = "[" + rows_body + "]";
+            if (!dashboard.redact_columns.empty()) {
+                ResponseShape shape_cfg;
+                shape_cfg.redact_columns = dashboard.redact_columns;
+                rows_array_json = MCPResponseShaper().shape(rows_array_json, shape_cfg);
+            }
+
+            std::string out = "{\"columns\":[";
+            for (std::size_t i = 0; i < columns.size(); ++i) {
+                if (i > 0) {
+                    out += ',';
+                }
+                appendJsonString(columns[i], out);
+            }
+            out += "],\"rows\":";
+            out += rows_array_json;
+            out += ",\"roles\":";
+            out += (panel_def->roles_json.empty() ? "{}" : panel_def->roles_json);
+            out += ",\"title\":";
+            appendJsonString(panel_def->title, out);
+            out += ",\"subtitle\":";
+            appendJsonString(panel_def->subtitle, out);
+            out += ",\"row_count\":";
+            out += std::to_string(emitted_rows);
+            out += ",\"truncated\":";
+            out += (more ? "true" : "false");
+            out += '}';
+
+            DashboardPanelResult ok;
+            ok.success = true;
+            ok.http_status = 200;
+            ok.structured_json = std::move(out);
+            ok.row_count = static_cast<std::size_t>(emitted_rows);
+            ok.truncated = more;
+            return ok;
+        });
+}
+
+std::vector<std::string> DashboardExecutor::buildSetVariableStatements(
+    const DashboardConfig& dashboard,
+    const std::map<std::string, std::string>& var_values) {
+    const auto allowed_vars = dashboard.effectiveVars();
+    std::map<std::string, std::string> var_types;
+    for (const auto& v : allowed_vars) {
+        var_types.emplace(v.name, v.type);
+    }
+    std::vector<std::string> stmts;
+    stmts.reserve(var_values.size());
+    for (const auto& [vname, vval] : var_values) {
+        auto it = var_types.find(vname);
+        const std::string vtype = (it != var_types.end()) ? it->second : "string";
+        stmts.push_back(formatSetVariableSql(vname, vtype, vval));
+    }
+    return stmts;
+}
+
+DashboardPanelResult DashboardExecutor::withConfiguredConnection(
+    const DashboardConfig& dashboard,
+    const std::vector<std::string>& var_stmts,
+    DatabaseManager& db_manager,
+    std::chrono::milliseconds timeout,
+    const std::function<DashboardPanelResult(duckdb_connection, const std::atomic<bool>&)>& fn) {
     duckdb_connection conn = nullptr;
     try {
         conn = db_manager.getConnection();
@@ -382,85 +489,7 @@ DashboardPanelResult DashboardExecutor::execute(
         for (const auto& stmt : var_stmts) {
             execStatementNoResult(conn, stmt);
         }
-
-        static constexpr std::size_t kDefaultDashboardMaxRows = 1000;
-        const std::size_t base_cap = dashboard.max_rows.value_or(kDefaultDashboardMaxRows);
-        const std::size_t effective_cap = page_limit.has_value()
-                                              ? std::min(base_cap, *page_limit)
-                                              : base_cap;
-
-        const std::string inner_sql = stripTrailingSemicolons(panel_def->sql);
-        std::string wrapped_sql =
-            "SELECT * FROM (\n" + inner_sql + "\n) AS _flapi_panel LIMIT " +
-            std::to_string(effective_cap + 1);
-        if (page_offset > 0) {
-            wrapped_sql += " OFFSET " + std::to_string(page_offset);
-        }
-
-        duckdb_result duck_res;
-        if (duckdb_query(conn, wrapped_sql.c_str(), &duck_res) != DuckDBSuccess) {
-            const char* err = duckdb_result_error(&duck_res);
-            const bool did_timeout = timed_out.load(std::memory_order_acquire);
-            std::string msg = did_timeout
-                                  ? "Panel query timed out"
-                                  : (err ? err : "Panel query execution failed");
-            duckdb_destroy_result(&duck_res);
-            return makeError(-32603, did_timeout ? 504 : 500, msg);
-        }
-        struct ResGuard {
-            duckdb_result* r;
-            ~ResGuard() { duckdb_destroy_result(r); }
-        } res_guard{&duck_res};
-
-        const idx_t col_count = duckdb_column_count(&duck_res);
-        std::vector<std::string> columns;
-        columns.reserve(col_count);
-        for (idx_t i = 0; i < col_count; ++i) {
-            const char* cname = duckdb_column_name(&duck_res, i);
-            columns.emplace_back(cname ? cname : "");
-        }
-
-        const idx_t cap_arg = static_cast<idx_t>(effective_cap);
-        std::string rows_body;
-        bool more = false;
-        const idx_t emitted_rows =
-            QueryResult::streamResultAsJsonText(duck_res, columns, cap_arg, rows_body, &more);
-
-        std::string rows_array_json = "[" + rows_body + "]";
-        if (!dashboard.redact_columns.empty()) {
-            ResponseShape shape_cfg;
-            shape_cfg.redact_columns = dashboard.redact_columns;
-            rows_array_json = MCPResponseShaper().shape(rows_array_json, shape_cfg);
-        }
-
-        std::string out = "{\"columns\":[";
-        for (std::size_t i = 0; i < columns.size(); ++i) {
-            if (i > 0) {
-                out += ',';
-            }
-            appendJsonString(columns[i], out);
-        }
-        out += "],\"rows\":";
-        out += rows_array_json;
-        out += ",\"roles\":";
-        out += (panel_def->roles_json.empty() ? "{}" : panel_def->roles_json);
-        out += ",\"title\":";
-        appendJsonString(panel_def->title, out);
-        out += ",\"subtitle\":";
-        appendJsonString(panel_def->subtitle, out);
-        out += ",\"row_count\":";
-        out += std::to_string(emitted_rows);
-        out += ",\"truncated\":";
-        out += (more ? "true" : "false");
-        out += '}';
-
-        DashboardPanelResult ok;
-        ok.success = true;
-        ok.http_status = 200;
-        ok.structured_json = std::move(out);
-        ok.row_count = static_cast<std::size_t>(emitted_rows);
-        ok.truncated = more;
-        return ok;
+        return fn(conn, timed_out);
     } catch (const std::exception& e) {
         const bool did_timeout = timed_out.load(std::memory_order_acquire);
         return makeError(-32603, did_timeout ? 504 : 500, e.what());

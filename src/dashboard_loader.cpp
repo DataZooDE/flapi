@@ -443,6 +443,11 @@ std::string buildSetDashboardViewToolDescription(const std::vector<DashboardConf
            buildDashboardListSuffix(dashboards);
 }
 
+std::string buildRenderDashboardViewToolDescription(const std::vector<DashboardConfig>& dashboards) {
+    return "Render a server-side sanitized SVG chart view and table panels for Wasm-blocked hosts. " +
+           buildDashboardListSuffix(dashboards);
+}
+
 crow::json::wvalue buildDashboardPanelInputSchema() {
     crow::json::wvalue schema;
     schema["type"] = "object";
@@ -506,6 +511,10 @@ crow::json::wvalue buildSetDashboardViewInputSchema() {
     req[1] = "view";
     schema["required"] = std::move(req);
     return schema;
+}
+
+crow::json::wvalue buildRenderDashboardViewInputSchema() {
+    return buildOpenDashboardInputSchema();
 }
 
 bool DashboardLoader::isDashboardYaml(const YAML::Node& node) {
@@ -770,6 +779,12 @@ void DashboardLoader::planAndLint(DashboardConfig& dashboard, const SqlScalarQue
                 }
                 if (pnode.has("subtitle") && pnode["subtitle"].t() == crow::json::type::String) {
                     panel.subtitle = std::string(pnode["subtitle"].s());
+                }
+                for (const char* kind_key : {"type", "kind", "viz"}) {
+                    if (pnode.has(kind_key) && pnode[kind_key].t() == crow::json::type::String) {
+                        panel.kind = std::string(pnode[kind_key].s());
+                        break;
+                    }
                 }
                 if (pnode.has("sql") && pnode["sql"].t() == crow::json::type::String) {
                     panel.sql = std::string(pnode["sql"].s());
