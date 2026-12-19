@@ -539,3 +539,157 @@ TEST_CASE("JWKS miss cooldown preserves Status::Mismatch diagnostics and resets 
     REQUIRE(after_clear.status == OIDCJWKSManager::KeyLookup::Status::NotFound);
     REQUIRE(server.fetches() == 2);
 }
+
+TEST_CASE("OIDCAuthHandler validates nbf, rejects future iat, rejects empty sub, and falls back on empty username-claim (AS-03, AS-05)",
+          "[oidc][security][claims]") {
+    Pkey k1(EVP_EC_gen("P-256"));
+    CountingJwksServer server(jwks(ecJwk(k1.p, "k1", "P-256", 32)));
+
+    auto cache = std::make_shared<OIDCIssuerCache>(24);
+    OIDCProviderMetadata meta;
+    meta.issuer = "https://issuer.example.com";
+    meta.jwks_uri = server.url();
+    cache->metadata = meta;
+
+    OIDCAuthHandler::Config cfg;
+    cfg.issuer_url = "https://issuer.example.com";
+    cfg.client_id = "my-client";
+    cfg.username_claim = "preferred_username";
+    cfg.verify_expiration = true;
+    cfg.clock_skew_seconds = 300;
+
+    OIDCAuthHandler handler(cfg, cache);
+
+    const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                         std::chrono::system_clock::now().time_since_epoch()).count();
+    const std::string hdr = R"({"alg":"ES256","typ":"JWT","kid":"k1"})";
+
+    SECTION("nbf far in the future is rejected") {
+        const std::string payload =
+            R"({"iss":"https://issuer.example.com","sub":"user-1","aud":"my-client",)"
+            R"("nbf":)" + std::to_string(now + 3600) +
+            R"(,"iat":)" + std::to_string(now) +
+            R"(,"exp":)" + std::to_string(now + 7200) + "}";
+        CHECK_FALSE(handler.validateToken(signEs256Jwt(k1.p, hdr, payload)).has_value());
+    }
+
+    SECTION("nbf within clock skew is accepted") {
+        const std::string payload =
+            R"({"iss":"https://issuer.example.com","sub":"user-1","aud":"my-client",)"
+            R"("nbf":)" + std::to_string(now + 60) +
+            R"(,"iat":)" + std::to_string(now) +
+            R"(,"exp":)" + std::to_string(now + 7200) + "}";
+        CHECK(handler.validateToken(signEs256Jwt(k1.p, hdr, payload)).has_value());
+    }
+
+    SECTION("iat far in the future is rejected") {
+        const std::string payload =
+            R"({"iss":"https://issuer.example.com","sub":"user-1","aud":"my-client",)"
+            R"("iat":)" + std::to_string(now + 3600) +
+            R"(,"exp":)" + std::to_string(now + 7200) + "}";
+        CHECK_FALSE(handler.validateToken(signEs256Jwt(k1.p, hdr, payload)).has_value());
+    }
+
+    SECTION("empty sub is rejected") {
+        const std::string payload =
+            R"({"iss":"https://issuer.example.com","sub":"","aud":"my-client",)"
+            R"("iat":)" + std::to_string(now) +
+            R"(,"exp":)" + std::to_string(now + 3600) + "}";
+        CHECK_FALSE(handler.validateToken(signEs256Jwt(k1.p, hdr, payload)).has_value());
+    }
+
+    SECTION("present-but-empty username-claim falls back to non-empty sub") {
+        const std::string payload =
+            R"({"iss":"https://issuer.example.com","sub":"user-42","preferred_username":"",)"
+            R"("aud":"my-client","iat":)" + std::to_string(now) +
+            R"(,"exp":)" + std::to_string(now + 3600) + "}";
+        auto claims = handler.validateToken(signEs256Jwt(k1.p, hdr, payload));
+        REQUIRE(claims.has_value());
+        CHECK(claims->username == "user-42");
+    }
+}
+
+TEST_CASE("OIDCJWKSManager::getKey preserves Status::Mismatch when refresh fails (AS-07)",
+          "[oidc][jwks][hardening]") {
+    Pkey k1(EVP_EC_gen("P-256"));
+    auto server = std::make_unique<CountingJwksServer>(jwks(ecJwk(k1.p, "ec-1", "P-256", 32)));
+    const std::string jwks_url = server->url();
+
+    OIDCJWKSManager mgr;
+    mgr.setMissCooldown(std::chrono::milliseconds(0));
+
+    // Populate the cache with EC key "ec-1".
+    REQUIRE(mgr.refreshJWKS(jwks_url));
+
+    // Shut down the server so the subsequent refresh attempt fails.
+    server.reset();
+
+    auto res = mgr.getKey("ec-1", JwsAlgorithm::RS256, jwks_url);
+    REQUIRE(res.status == OIDCJWKSManager::KeyLookup::Status::Mismatch);
+    REQUIRE(res.problem.find("does not match JWKS key 'ec-1'") != std::string::npos);
+}
+
+TEST_CASE("OIDCAuthHandler::getClientCredentialsToken percent-encodes form parameters (AS-10)",
+          "[oidc][security]") {
+    std::string captured_body;
+    int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    REQUIRE(listen_fd >= 0);
+    int yes = 1;
+    ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    REQUIRE(::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    REQUIRE(::listen(listen_fd, 4) == 0);
+    socklen_t len = sizeof(addr);
+    REQUIRE(::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+    const std::string base_url = "http://127.0.0.1:" + std::to_string(ntohs(addr.sin_port));
+
+    std::thread srv([&]() {
+        for (int i = 0; i < 2; ++i) {
+            int conn = ::accept(listen_fd, nullptr, nullptr);
+            if (conn < 0) break;
+            char buf[4096];
+            std::string req;
+            ssize_t n = ::recv(conn, buf, sizeof(buf), 0);
+            if (n > 0) req.assign(buf, static_cast<std::size_t>(n));
+            const auto header_end = req.find("\r\n\r\n");
+            if (header_end != std::string::npos && req.rfind("POST ", 0) == 0) {
+                captured_body = req.substr(header_end + 4);
+                const std::string body = R"({"access_token":"tok123","token_type":"Bearer","expires_in":60})";
+                const std::string resp =
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
+                    "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+                (void)::send(conn, resp.data(), resp.size(), 0);
+            }
+            ::close(conn);
+        }
+    });
+
+    auto cache = std::make_shared<OIDCIssuerCache>(24);
+    OIDCProviderMetadata meta;
+    meta.issuer = base_url;
+    meta.token_endpoint = base_url + "/token";
+    cache->metadata = meta;
+
+    OIDCAuthHandler::Config cfg;
+    cfg.issuer_url = base_url;
+    cfg.client_id = "id&extra=1";
+    cfg.client_secret = "sec+ret=a&b";
+    cfg.enable_client_credentials = true;
+    cfg.scopes = {"read:data", "admin&scope=evil"};
+
+    OIDCAuthHandler handler(cfg, cache);
+    auto tok = handler.getClientCredentialsToken();
+    ::shutdown(listen_fd, SHUT_RDWR);
+    ::close(listen_fd);
+    srv.join();
+
+    REQUIRE(tok.has_value());
+    CHECK(captured_body.find("client_id=id%26extra%3D1") != std::string::npos);
+    CHECK(captured_body.find("client_secret=sec%2Bret%3Da%26b") != std::string::npos);
+    CHECK(captured_body.find("admin%26scope%3Devil") != std::string::npos);
+    CHECK(captured_body.find("&extra=1") == std::string::npos);
+    CHECK(captured_body.find("&scope=evil") == std::string::npos);
+}

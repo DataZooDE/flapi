@@ -390,3 +390,77 @@ mcp:
                 proc.terminate()
                 proc.wait(timeout=10)
             log_f.close()
+
+    def test_basic_auth_unknown_username_performs_dummy_pbkdf2_work(self, tmp_path):
+        """AS-02: unknown MCP Basic usernames must incur dummy PBKDF2 derivation work."""
+        sqls = tmp_path / "sqls"
+        sqls.mkdir()
+        (sqls / "t.sql").write_text("SELECT 1 AS ok\n")
+        (sqls / "t.yaml").write_text(
+            "template-source: t.sql\n"
+            "connection: [inmem]\n"
+            "mcp-tool:\n"
+            "  name: ping_tool\n"
+            "  description: Ping\n"
+            "  allowed-roles: [user]\n"
+        )
+        # 600,000-iteration PBKDF2-SHA256 hash (~150ms CPU per check)
+        salt = b"0123456789abcdef"
+        derived = hashlib.pbkdf2_hmac("sha256", b"correct-pw", salt, 600000, 32)
+        pbkdf2_hash = f"$pbkdf2-sha256$600000${_b64url(salt)}${_b64url(derived)}"
+        port = _free_port()
+        cfg = tmp_path / "flapi.yaml"
+        cfg.write_text(f"""\
+project-name: mcp-basic-timing
+http-port: {port}
+template:
+  path: ./sqls
+connections:
+  inmem:
+    properties:
+      database: ':memory:'
+mcp:
+  enabled: true
+  auth:
+    enabled: true
+    type: basic
+    users:
+      - username: alice
+        password: '{pbkdf2_hash}'
+        roles: [user]
+""")
+        log_path = tmp_path / "server.log"
+        log_f = open(log_path, "w")
+        proc = subprocess.Popen(
+            [_flapi_binary(), "-c", str(cfg), "--no-telemetry"],
+            cwd=str(tmp_path),
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+        )
+        base = f"http://127.0.0.1:{port}"
+        try:
+            for _ in range(60):
+                if proc.poll() is not None:
+                    pytest.fail(f"flapi exited early: {log_path.read_text()}")
+                try:
+                    if requests.get(f"{base}/mcp/health", timeout=1).status_code < 500:
+                        break
+                except requests.RequestException:
+                    time.sleep(0.2)
+
+            unknown_creds = base64.b64encode(b"nonexistent_user:wrong").decode()
+            t0 = time.monotonic()
+            r = requests.post(
+                f"{base}/mcp/jsonrpc",
+                headers={"Content-Type": "application/json", "Authorization": f"Basic {unknown_creds}"},
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+                timeout=10,
+            )
+            elapsed = time.monotonic() - t0
+            assert r.status_code == 401, r.text
+            assert elapsed >= 0.03, f"unknown user returned in {elapsed:.4f}s (expected PBKDF2 dummy work)"
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=10)
+            log_f.close()

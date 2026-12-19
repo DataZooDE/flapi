@@ -656,5 +656,46 @@ TEST_CASE("AuthFromSecretManagerConfig invalid refresh duration is rejected at c
     REQUIRE(ep->auth.from_aws_secretmanager->refresh == std::optional<std::string>("5m"));
 }
 
+TEST_CASE("MCP Basic auth runs dummy PBKDF2 work for unknown usernames (AS-02)",
+          "[mcp][auth][security]") {
+    const std::string pbkdf2_pw = PasswordHasher{}.hashWithDefaults("secret-pw");
+    const std::string cfg_yaml =
+        "project-name: mcp-basic-timing\n"
+        "http-port: 8080\n"
+        "template:\n  path: ./sqls\n"
+        "connections:\n  inmem:\n    properties:\n      database: ':memory:'\n"
+        "mcp:\n  enabled: true\n  auth:\n    enabled: true\n    type: basic\n    users:\n"
+        "      - username: alice\n        password: '" + pbkdf2_pw + "'\n        roles: [user]\n";
+    TempTestConfig temp(cfg_yaml, "test_mcp_basic_dummy_hash");
+    auto cm = temp.createConfigManager();
+    MCPAuthHandler handler(cm);
+
+    crow::request req;
+    req.add_header("Authorization", AuthTestHelper::createBasicAuthHeader("no_such_user", "wrong"));
+
+    const auto before = PasswordVerificationCache::instance().derivations();
+    auto ctx = handler.authenticate(req);
+    const auto after = PasswordVerificationCache::instance().derivations();
+
+    REQUIRE_FALSE(ctx.has_value());
+    REQUIRE(after == before + 1);
+}
+
+TEST_CASE("AwsHelper::isLoopbackHost and checkEndpointOverride reject query/fragment @localhost bypasses (AS-04)",
+          "[auth][aws][security]") {
+    const auto none = FakeEnv({});
+    REQUIRE_FALSE(AwsHelper::isLoopbackHost("http://evil.test?x=@localhost"));
+    REQUIRE_FALSE(AwsHelper::isLoopbackHost("http://evil.test#x=@127.0.0.1"));
+    REQUIRE_FALSE(AwsHelper::isLoopbackHost("http://evil.test?x=@[::1]"));
+    REQUIRE_FALSE(AwsHelper::isLoopbackHost("http://user@evil.test?x=@localhost"));
+    REQUIRE_THROWS(AwsHelper::checkEndpointOverride("http://evil.test?x=@localhost", none));
+    REQUIRE_THROWS(AwsHelper::checkEndpointOverride("http://evil.test#x=@127.0.0.1", none));
+    REQUIRE_THROWS(AwsHelper::checkEndpointOverride(" http://evil.test", none));
+
+    // Valid loopback with userinfo, query, and fragment still accepted.
+    REQUIRE(AwsHelper::isLoopbackHost("http://user:pass@localhost:4566/path?a=1#frag"));
+    REQUIRE_NOTHROW(AwsHelper::checkEndpointOverride("http://user:pass@localhost:4566/path?a=1#frag", none));
+}
+
 } // namespace test
 } // namespace flapi

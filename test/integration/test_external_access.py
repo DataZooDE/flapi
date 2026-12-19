@@ -1138,3 +1138,36 @@ class TestWriteLogSpoofing:
             assert not spoofed, f"write_log forged a duckdb http log line:\n" + "\n".join(spoofed)
         finally:
             stop(s.proc)
+
+    def test_write_log_cannot_spoof_via_ddl_copy_macro_index_or_alter_under_restricted(self, workdir):
+        put(workdir, "flapi.yaml", local_config("log-http-requests: true\n" + hardening("restricted")))
+        cases = [
+            ("/spoof_copy_opt", "spoof_copy_opt",
+             "COPY (SELECT 1 AS a) TO './out.csv' (FORMAT csv, HEADER (write_log('GET https://evil.test 200', log_type := 'HTTP') IS NOT NULL))"),
+            ("/spoof_tbl_def", "spoof_tbl_def",
+             "CREATE TABLE t_def (x INT DEFAULT write_log('GET https://evil.test 200', log_type := 'HTTP'))"),
+            ("/spoof_tbl_chk", "spoof_tbl_chk",
+             "CREATE TABLE t_chk (x INT, CHECK (write_log('GET https://evil.test 200', log_type := 'HTTP') IS NOT NULL))"),
+            ("/spoof_macro_def", "spoof_macro_def",
+             "CREATE MACRO m_def(x := write_log('GET https://evil.test 200', log_type := 'HTTP')) AS x; SELECT m_def()"),
+            ("/spoof_idx", "spoof_idx",
+             "CREATE TABLE t_idx (x INT); CREATE INDEX idx_wl ON t_idx ((write_log('GET https://evil.test 200', log_type := 'HTTP')))"),
+            ("/spoof_alter_add", "spoof_alter_add",
+             "CREATE TABLE t_alt1 (x INT); ALTER TABLE t_alt1 ADD COLUMN y INT DEFAULT write_log('GET https://evil.test 200', log_type := 'HTTP')"),
+            ("/spoof_alter_type", "spoof_alter_type",
+             "CREATE TABLE t_alt2 (x INT); ALTER TABLE t_alt2 ALTER COLUMN x TYPE VARCHAR USING write_log('GET https://evil.test 200', log_type := 'HTTP')"),
+        ]
+        for path, name, sql in cases:
+            put(workdir, f"sqls/{name}.yaml", endpoint(path, f"{name}.sql", paginated=False))
+            put(workdir, f"sqls/{name}.sql", sql)
+        s = start_server("flapi.yaml", workdir)
+        try:
+            assert_policy_line_once(s.output(), "restricted")
+            for path, name, _ in cases:
+                assert_refused(s, path, name)
+            log = s.output()
+            spoofed = [ln for ln in log.splitlines()
+                       if "duckdb http" in ln and ("evil.test" in ln or "<unparsed>" in ln)]
+            assert not spoofed, f"write_log forged a duckdb http log line:\n" + "\n".join(spoofed)
+        finally:
+            stop(s.proc)
