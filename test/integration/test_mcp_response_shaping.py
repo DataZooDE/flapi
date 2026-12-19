@@ -291,7 +291,9 @@ class TestResponseShaping:
         assert "<redacted>" in result_str, result_str
         assert "alice" in result_str, result_str
         # No row should still expose a numeric salary literal.
-        assert "100" not in result_str or "<redacted>" in result_str
+        assert "100" not in result_str, result_str
+        rows = body["result"]["structuredContent"]["rows"]
+        assert len(rows) > 0 and all(row["salary"] == "<redacted>" for row in rows), rows
 
     def test_max_rows_caps_result_set(self, shape_server):
         token = _make_jwt()

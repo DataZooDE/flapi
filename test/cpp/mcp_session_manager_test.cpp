@@ -190,5 +190,76 @@ TEST_CASE("MCPSessionManager: SSE keepalive and shutdown wakeup (#232)", "[mcp][
     REQUIRE(manager.subscribeSSE("after-stop") == 0);
 }
 
+TEST_CASE("MCPSessionManager: evicting and lazily expiring sessions close SSE subscribers (V-08)", "[mcp][session][sse]") {
+    SECTION("makeRoomLocked eviction closes SSE subscribers of evicted session") {
+        MCPSessionManager manager;
+        manager.setMaxSessions(2);
+
+        const auto s1 = manager.createSession();
+        std::this_thread::sleep_for(2ms);
+        const auto s2 = manager.createSession();
+        std::this_thread::sleep_for(2ms);
+        manager.updateSessionActivity(s2);  // s1 is idlest and will be evicted
+
+        std::atomic<int> s1_wakes{0};
+        auto sub1 = manager.subscribeSSE(s1, [&] { ++s1_wakes; });
+        auto sub2 = manager.subscribeSSE(s2);
+        REQUIRE(sub1 > 0);
+        REQUIRE(sub2 > 0);
+        REQUIRE(manager.getSSESubscriberCount() == 2);
+
+        // Creating a third session evicts s1.
+        const auto s3 = manager.createSession();
+        REQUIRE_FALSE(manager.isSessionValid(s1));
+        REQUIRE(manager.isSessionValid(s2));
+        REQUIRE(manager.isSessionValid(s3));
+
+        REQUIRE(manager.isSSESubscriberClosed(sub1));
+        REQUIRE_FALSE(manager.isSSESubscriberClosed(sub2));
+        REQUIRE(manager.getSSESubscriberCount() == 1);
+        REQUIRE(s1_wakes.load() >= 1);
+    }
+
+    SECTION("getSession lazy expiry closes SSE subscribers of expired session") {
+        MCPSessionManager manager;
+        manager.setSessionTimeout(30ms);
+
+        const auto s1 = manager.createSession();
+        auto sub1 = manager.subscribeSSE(s1);
+        REQUIRE(sub1 > 0);
+        REQUIRE(manager.getSSESubscriberCount() == 1);
+
+        std::this_thread::sleep_for(50ms);
+        REQUIRE_FALSE(manager.getSession(s1).has_value());
+
+        REQUIRE(manager.isSSESubscriberClosed(sub1));
+        REQUIRE(manager.getSSESubscriberCount() == 0);
+    }
+}
+
+TEST_CASE("MCPSessionManager: SSE framing escapes control chars and prevents newline splitting (V-11)", "[mcp][session][sse]") {
+    MCPSessionManager manager;
+    auto sub = manager.subscribeSSE("sess-framing");
+    REQUIRE(sub > 0);
+
+    // Control char in method + multi-line params_json must stay a single valid JSON-RPC SSE data line.
+    const std::string bad_method = std::string("notifications/test") + '\x01' + '\x1f';
+    const std::string multiline_params = "{\n  \"msg\": \"hello\"\n}";
+    REQUIRE(manager.broadcastSSENotification(bad_method, multiline_params) == 1);
+
+    std::string frame;
+    REQUIRE(manager.popSSEEvent(sub, frame, 200ms));
+    REQUIRE(frame.rfind("data: ", 0) == 0);
+    REQUIRE(frame.size() > 8);
+    REQUIRE(frame.substr(frame.size() - 2) == "\n\n");
+    const std::string data_payload = frame.substr(6, frame.size() - 8);
+    // No raw CR/LF inside the single SSE data line.
+    REQUIRE(data_payload.find('\n') == std::string::npos);
+    REQUIRE(data_payload.find('\r') == std::string::npos);
+    // Control chars in method must be JSON-escaped (\u0001), not dropped.
+    REQUIRE(data_payload.find("\\u0001") != std::string::npos);
+    REQUIRE(data_payload.find("\\u001f") != std::string::npos);
+}
+
 }  // namespace test
 }  // namespace flapi

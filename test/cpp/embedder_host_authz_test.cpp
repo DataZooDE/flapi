@@ -131,10 +131,12 @@ struct Served {
     std::unique_ptr<Embedder> embedder;
     std::thread server;
     std::string base;
+    int port = 0;
 
     Served(const std::string& config_file, Embedder::Options options) {
         options.config_file = config_file;
         options.port = freePort();
+        port = options.port;
         options.host = "127.0.0.1";
         options.persist_mcp_tasks = false;
         options.load_cloud_credentials = false;
@@ -1246,4 +1248,353 @@ TEST_CASE("mcp_auth_failed exceptions are caught without breaking the 401 respon
     REQUIRE(r);
     CHECK(r->status_code == 401);
     CHECK(r->headers.count("WWW-Authenticate") + r->headers.count("www-authenticate") > 0);
+}
+
+namespace {
+
+std::string rawHttpExchange(int port, const std::string& raw_request) {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return "";
+    }
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        ::close(fd);
+        return "";
+    }
+    timeval tv{5, 0};
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    size_t sent = 0;
+    while (sent < raw_request.size()) {
+        ssize_t n = ::send(fd, raw_request.data() + sent, raw_request.size() - sent, 0);
+        if (n <= 0) break;
+        sent += static_cast<size_t>(n);
+    }
+    std::string resp;
+    char buf[4096];
+    for (;;) {
+        ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        resp.append(buf, static_cast<size_t>(n));
+    }
+    ::close(fd);
+    return resp;
+}
+
+int parseRawStatus(const std::string& raw_http) {
+    const auto sp1 = raw_http.find(' ');
+    if (sp1 == std::string::npos) return 0;
+    return std::atoi(raw_http.c_str() + sp1 + 1);
+}
+
+std::string rawBody(const std::string& raw_http) {
+    const auto sep = raw_http.find("\r\n\r\n");
+    return sep == std::string::npos ? "" : raw_http.substr(sep + 4);
+}
+
+std::string rawHeaderValue(const std::string& raw_http, const std::string& header_name_lower) {
+    const auto hdr_end = raw_http.find("\r\n\r\n");
+    const std::string hdrs = hdr_end == std::string::npos ? raw_http : raw_http.substr(0, hdr_end);
+    std::istringstream iss(hdrs);
+    std::string line;
+    std::getline(iss, line);  // status line
+    while (std::getline(iss, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const auto colon = line.find(':');
+        if (colon == std::string::npos) continue;
+        std::string key = line.substr(0, colon);
+        std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        if (key == header_name_lower) {
+            std::string val = line.substr(colon + 1);
+            const auto first = val.find_first_not_of(" \t");
+            return first == std::string::npos ? "" : val.substr(first);
+        }
+    }
+    return "";
+}
+
+}  // namespace
+
+TEST_CASE("templated resources/read passes real McpCall::endpoint to authorizer and finished hooks (V-03)", "[embedder][mcp_audit]") {
+    Fixture fx;
+    fx.config.writeSqlTemplate("item_by_id.sql", "SELECT {{{ params.id }}} AS item_id");
+    fx.config.writeEndpoint("templated_item.yaml",
+                            "template-source: item_by_id.sql\n"
+                            "connection: [host]\n"
+                            "request:\n"
+                            "  - field-name: id\n"
+                            "    field-in: path\n"
+                            "    required: true\n"
+                            "    validators:\n"
+                            "      - type: int\n"
+                            "        min: 1\n"
+                            "mcp-resource:\n"
+                            "  name: templated_item\n"
+                            "  description: Item by id\n"
+                            "  uri-template: flapi://items/{id}\n"
+                            "  mime-type: application/json\n"
+                            "  allowed-roles: [admin]\n");
+
+    std::string auth_ep_name;
+    std::string finished_ep_name;
+    bool auth_saw_endpoint = false;
+    bool finished_saw_endpoint = false;
+
+    Embedder::Options options;
+    options.authorize_mcp_call = [&](const McpCall& call) -> std::optional<McpCallRefusal> {
+        if (call.method == "resources/read") {
+            auth_saw_endpoint = (call.endpoint != nullptr);
+            if (call.endpoint && call.endpoint->mcp_resource) {
+                auth_ep_name = call.endpoint->mcp_resource->name;
+            }
+        }
+        return std::nullopt;
+    };
+    options.mcp_call_finished = [&](const McpCall& call, McpCallOutcome, const std::string&,
+                                    std::int64_t, std::int64_t) {
+        if (call.method == "resources/read") {
+            finished_saw_endpoint = (call.endpoint != nullptr);
+            if (call.endpoint && call.endpoint->mcp_resource) {
+                finished_ep_name = call.endpoint->mcp_resource->name;
+            }
+        }
+    };
+
+    Served served(fx.config.configPath(), options);
+    const auto r = served.rpc("resources/read", R"({"uri":"flapi://items/42"})", kAlice);
+    INFO(r.body);
+    REQUIRE(r.status == 200);
+    REQUIRE_FALSE(r.hasError());
+    CHECK(auth_saw_endpoint);
+    CHECK(auth_ep_name == "templated_item");
+    CHECK(finished_saw_endpoint);
+    CHECK(finished_ep_name == "templated_item");
+}
+
+TEST_CASE("DELETE /mcp and /mcp/jsonrpc enforce auth and session ownership (V-05)", "[embedder][mcp_auth]") {
+    Fixture fx;
+    Served served(fx.config.configPath(), Embedder::Options{});
+
+    auto init_alice = served.rpc("initialize",
+                                 R"({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}})",
+                                 kAlice);
+    REQUIRE(init_alice.status == 200);
+
+    // Get session ID via raw HTTP POST so we capture Mcp-Session-Id header.
+    const std::string init_body = R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}})";
+    const std::string raw_init = rawHttpExchange(
+        served.port,
+        "POST /mcp/jsonrpc HTTP/1.1\r\n"
+        "Host: 127.0.0.1\r\n"
+        "Content-Type: application/json\r\n"
+        "Authorization: " + kAlice.at("Authorization") + "\r\n"
+        "Connection: close\r\n"
+        "Content-Length: " + std::to_string(init_body.size()) + "\r\n\r\n" + init_body);
+    REQUIRE(parseRawStatus(raw_init) == 200);
+    const std::string sid = rawHeaderValue(raw_init, "mcp-session-id");
+    REQUIRE_FALSE(sid.empty());
+
+    for (const std::string path : {"/mcp", "/mcp/jsonrpc"}) {
+        // 1. Unauthenticated DELETE must be rejected with 401 + WWW-Authenticate.
+        const std::string unauth_del = rawHttpExchange(
+            served.port,
+            "DELETE " + path + " HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            "Mcp-Session-Id: " + sid + "\r\n"
+            "Connection: close\r\n\r\n");
+        INFO(unauth_del);
+        CHECK(parseRawStatus(unauth_del) == 401);
+        CHECK_FALSE(rawHeaderValue(unauth_del, "www-authenticate").empty());
+
+        // 2. Different authenticated principal (bob) deleting alice's session must be refused (403).
+        const std::string other_del = rawHttpExchange(
+            served.port,
+            "DELETE " + path + " HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            "Authorization: " + kBob.at("Authorization") + "\r\n"
+            "Mcp-Session-Id: " + sid + "\r\n"
+            "Connection: close\r\n\r\n");
+        INFO(other_del);
+        CHECK(parseRawStatus(other_del) == 403);
+    }
+
+    // 3. Owner (alice) can still delete her own session.
+    const std::string owner_del = rawHttpExchange(
+        served.port,
+        "DELETE /mcp/jsonrpc HTTP/1.1\r\n"
+        "Host: 127.0.0.1\r\n"
+        "Authorization: " + kAlice.at("Authorization") + "\r\n"
+        "Mcp-Session-Id: " + sid + "\r\n"
+        "Connection: close\r\n\r\n");
+    INFO(owner_del);
+    CHECK(parseRawStatus(owner_del) == 200);
+}
+
+TEST_CASE("WWW-Authenticate validates Host/X-Forwarded headers and trusts proxies only when configured (V-04)", "[embedder][mcp_auth]") {
+    const std::string oidc_cfg = R"(
+project-name: embed-www-auth
+template:
+  path: ./sqls
+connections:
+  host:
+    properties: {}
+duckdb:
+  default-extensions: []
+mcp:
+  enabled: true
+  auth:
+    enabled: true
+    type: oidc
+    oidc:
+      provider-type: generic
+      issuer-url: http://127.0.0.1:9/realms/www-test
+      client-id: flapi
+)";
+    TempTestConfig cfg{oidc_cfg, "flapi_embed_www_auth"};
+    cfg.writeSqlTemplate("ok.sql", "SELECT 1 AS n");
+    cfg.writeEndpoint("ok.yaml",
+                      "mcp-tool:\n  name: ok_tool\n  description: ok\n"
+                      "template-source: ok.sql\nconnection:\n  - host\n");
+
+    Served served(cfg.configPath(), Embedder::Options{});
+    const std::string body = R"({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}})";
+
+    // Untrusted proxy headers and quoted Host must not appear in WWW-Authenticate.
+    const std::string resp = rawHttpExchange(
+        served.port,
+        "POST /mcp/jsonrpc HTTP/1.1\r\n"
+        "Host: evil.example\"foo=\"bar\r\n"
+        "X-Forwarded-Proto: https\r\n"
+        "X-Forwarded-Host: spoofed.attacker.test\r\n"
+        "Content-Type: application/json\r\n"
+        "Connection: close\r\n"
+        "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
+    INFO(resp);
+    REQUIRE(parseRawStatus(resp) == 401);
+    const std::string www = rawHeaderValue(resp, "www-authenticate");
+    CHECK(www.find("spoofed.attacker.test") == std::string::npos);
+    CHECK(www.find("evil.example") == std::string::npos);
+    CHECK(www.find("https://") == std::string::npos);
+    CHECK(www.find("127.0.0.1:") != std::string::npos);
+}
+
+TEST_CASE("JSON-RPC error escaping, Invalid Request vs Parse error, _dryRun+async, and completed task cancel (V-11, V-12, V-13)", "[embedder][mcp]") {
+    Fixture fx;
+    Served served(fx.config.configPath(), Embedder::Options{});
+
+    SECTION("tasks/cancel on completed task reports completed, not cancelling (V-12)") {
+        auto submitted = served.modern("tools/call", "async_admin", R"("name":"async_admin","arguments":{})", kAlice);
+        REQUIRE(submitted.status == 200);
+        REQUIRE(submitted.json["result"].has("task"));
+        const std::string task_id = submitted.json["result"]["task"]["taskId"].s();
+        for (int i = 0; i < 100; ++i) {
+            auto polled = served.modern("tasks/get", "", R"("taskId":")" + task_id + R"(")", kAlice);
+            if (std::string(polled.json["result"]["task"]["status"].s()) == "completed") {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        auto cancelled = served.modern("tasks/cancel", "", R"("taskId":")" + task_id + R"(")", kAlice);
+        INFO(cancelled.body);
+        REQUIRE(cancelled.status == 200);
+        CHECK(std::string(cancelled.json["result"]["status"].s()) == "completed");
+    }
+
+    SECTION("_dryRun:true on async tool executes synchronously without task or rows wrapper (V-13)") {
+        auto r = served.modern("tools/call", "async_admin",
+                               R"("name":"async_admin","arguments":{"_dryRun":true})", kAlice);
+        INFO(r.body);
+        REQUIRE(r.status == 200);
+        REQUIRE_FALSE(r.hasError());
+        CHECK(std::string(r.json["result"]["resultType"].s()) == "complete");
+        CHECK_FALSE(r.json["result"].has("task"));
+        REQUIRE(r.json["result"].has("structuredContent"));
+        CHECK(r.json["result"]["structuredContent"]["dry_run"].b() == true);
+    }
+
+    SECTION("valid JSON missing method or wrong jsonrpc returns -32600 Invalid Request (V-11)") {
+        const std::string missing_method = R"({"jsonrpc":"2.0","id":7})";
+        const std::string raw = rawHttpExchange(
+            served.port,
+            "POST /mcp/jsonrpc HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            "Content-Type: application/json\r\n"
+            "Authorization: " + kAlice.at("Authorization") + "\r\n"
+            "Connection: close\r\n"
+            "Content-Length: " + std::to_string(missing_method.size()) + "\r\n\r\n" + missing_method);
+        INFO(raw);
+        auto parsed = crow::json::load(rawBody(raw));
+        REQUIRE(parsed);
+        REQUIRE(parsed.has("error"));
+        CHECK(parsed["error"]["code"].i() == -32600);
+    }
+
+    SECTION("control characters in JSON-RPC error messages are valid JSON escaped (V-11)") {
+        // Task not found with control char in taskId echoes taskId in error message.
+        std::string bad_id = std::string("task_bad") + '\x01' + '\x07';
+        std::string payload = R"({"jsonrpc":"2.0","id":1,"method":"tasks/get","params":{"taskId":"task_bad\u0001\u0007","_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}})";
+        const std::string raw = rawHttpExchange(
+            served.port,
+            "POST /mcp/jsonrpc HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            "Content-Type: application/json\r\n"
+            "MCP-Protocol-Version: 2026-07-28\r\n"
+            "Mcp-Method: tasks/get\r\n"
+            "Authorization: " + kAlice.at("Authorization") + "\r\n"
+            "Connection: close\r\n"
+            "Content-Length: " + std::to_string(payload.size()) + "\r\n\r\n" + payload);
+        INFO(raw);
+        const std::string b = rawBody(raw);
+        auto parsed = crow::json::load(b);
+        REQUIRE(parsed);
+        REQUIRE(parsed.has("error"));
+        CHECK(parsed["error"]["code"].i() == -32602);
+        // Must contain valid JSON (no unescaped 0x01 or 0x07).
+        CHECK(b.find('\x01') == std::string::npos);
+        CHECK(b.find('\x07') == std::string::npos);
+    }
+}
+
+TEST_CASE("SSE connect, abrupt client disconnect, and shutdown stress (V-01, V-02)", "[embedder][sse]") {
+    Fixture fx;
+    Served served(fx.config.configPath(), Embedder::Options{});
+
+    // Open several SSE streams, trigger endpoint reload broadcasts while closing sockets abruptly.
+    std::vector<int> fds;
+    for (int i = 0; i < 6; ++i) {
+        const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        REQUIRE(fd >= 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = htons(static_cast<uint16_t>(served.port));
+        REQUIRE(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        const std::string req =
+            "GET /mcp/jsonrpc HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            "Accept: text/event-stream\r\n"
+            "Authorization: " + kAlice.at("Authorization") + "\r\n\r\n";
+        REQUIRE(::send(fd, req.data(), req.size(), 0) == static_cast<ssize_t>(req.size()));
+        fds.push_back(fd);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    // Trigger list_changed notifications while closing half the sockets abruptly.
+    fx.config.writeEndpoint("extra_tool.yaml",
+                            "mcp-tool:\n  name: extra_tool\n  description: Extra\n  allowed-roles: [admin]\n"
+                            "template-source: whoami.sql\nconnection:\n  - host\n");
+    auto rel = served.embedder->reloadEndpoints();
+    REQUIRE(rel.ok);
+    for (size_t i = 0; i < fds.size() / 2; ++i) {
+        ::close(fds[i]);
+    }
+    // Keep remaining sockets open through Served::~Served() shutdown!
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    for (size_t i = fds.size() / 2; i < fds.size(); ++i) {
+        ::close(fds[i]);
+    }
 }
