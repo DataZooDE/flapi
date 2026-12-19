@@ -1,0 +1,177 @@
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
+
+#include <crow/json.h>
+
+#include "dashboard_config.hpp"
+#include "dashboard_fallback.hpp"
+#include "database_manager.hpp"
+#include "external_access_policy.hpp"
+
+using namespace flapi;
+
+namespace {
+
+DashboardConfig makeFallbackDashboard(bool with_table_panel = true) {
+    DashboardConfig cfg;
+    cfg.id = "carrier-decision";
+    cfg.connections = {"ncr"};
+    cfg.script_sql = "-- @vars route strategy\nSELECT 1;";
+    cfg.allowed_roles = std::vector<std::string>{"planner"};
+    cfg.max_rows = 100;
+    cfg.redact_columns = {"margin_secret"};
+
+    cfg.plan.version = "1.0";
+    cfg.plan.title = "Carrier Decision";
+    cfg.plan.setup_sql =
+        "CREATE OR REPLACE TEMP TABLE _fb_shipments AS "
+        "SELECT * FROM (VALUES "
+        "(1, 'NordicAir', 'EU-US', 97.4, 'secret-a'), "
+        "(2, 'AtlanticCo', 'EU-US', 84.1, 'secret-b'), "
+        "(3, 'EuroRail', 'APAC-EU', 91.0, 'secret-c')) "
+        "AS t(id, carrier, route, on_time_pct, margin_secret);";
+
+    DashboardVarDef route_var;
+    route_var.name = "route";
+    route_var.type = "string";
+    route_var.default_value = "EU-US";
+    route_var.has_default = true;
+    route_var.options = {"EU-US", "APAC-EU"};
+    cfg.plan.vars.push_back(route_var);
+
+    DashboardTabDef tab;
+    tab.id = "overview";
+    tab.title = "Overview";
+
+    DashboardPanelDef chart_panel;
+    chart_panel.name = "on_time_chart";
+    chart_panel.title = "On-Time Chart";
+    chart_panel.subtitle = "Chart panel";
+    chart_panel.sql = "SELECT carrier, on_time_pct FROM _fb_shipments WHERE route = getvariable('route') ORDER BY id";
+    chart_panel.roles = {{"carrier", "dimension"}, {"on_time_pct", "measure"}};
+    chart_panel.roles_json = R"({"carrier":"dimension","on_time_pct":"measure"})";
+    tab.panels.push_back(chart_panel);
+
+    if (with_table_panel) {
+        DashboardPanelDef table_panel;
+        table_panel.name = "carrier_table";
+        table_panel.title = "Carrier Table";
+        table_panel.subtitle = "Detailed rows";
+        table_panel.sql =
+            "SELECT carrier, on_time_pct, margin_secret FROM _fb_shipments WHERE route = getvariable('route') ORDER BY id";
+        table_panel.roles = {{"type", "table"}, {"carrier", "dimension"}, {"on_time_pct", "measure"}};
+        table_panel.roles_json = R"({"type":"table","carrier":"dimension","on_time_pct":"measure"})";
+        tab.panels.push_back(table_panel);
+    }
+
+    cfg.plan.tabs.push_back(std::move(tab));
+    cfg.planned = true;
+    return cfg;
+}
+
+}  // namespace
+
+TEST_CASE("DashboardFallback: sanitizeSvg strips XSS vectors while keeping safe SVG", "[dashboards][fallback]") {
+    const std::string dirty =
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" onload=\"alert(1)\" onclick=evil() width=\"200\" height=\"100\">"
+        "<script>alert('xss')</script>"
+        "<scr<script>ipt>alert(2)</script>"
+        "<iframe src=\"https://evil.example\"></iframe>"
+        "<foreignObject><body><img src=x onerror=alert(3)></body></foreignObject>"
+        "<a href=\"javascript:alert(4)\" xlink:href=\"data:text/html,<script>alert(5)</script>\">"
+        "<rect x=\"10\" y=\"10\" width=\"80\" height=\"40\" fill=\"#2563eb\" onmouseover=\"hack()\"/>"
+        "</a>"
+        "<text x=\"20\" y=\"35\">NordicAir</text>"
+        "</svg>";
+
+    const std::string clean = DashboardFallback::sanitizeSvg(dirty);
+    REQUIRE(clean.find("<svg") != std::string::npos);
+    REQUIRE(clean.find("<rect") != std::string::npos);
+    REQUIRE(clean.find("NordicAir") != std::string::npos);
+
+    REQUIRE(clean.find("<script") == std::string::npos);
+    REQUIRE(clean.find("<SCRIPT") == std::string::npos);
+    REQUIRE(clean.find("<iframe") == std::string::npos);
+    REQUIRE(clean.find("<foreignObject") == std::string::npos);
+    REQUIRE(clean.find("onload") == std::string::npos);
+    REQUIRE(clean.find("onclick") == std::string::npos);
+    REQUIRE(clean.find("onmouseover") == std::string::npos);
+    REQUIRE(clean.find("javascript:") == std::string::npos);
+    REQUIRE(clean.find("data:text/html") == std::string::npos);
+}
+
+TEST_CASE("DashboardFallback: renderView enforces RBAC, view validation, and restricted SQL policy",
+          "[dashboards][fallback]") {
+    DatabaseManager db_mgr;
+    auto cfg = makeFallbackDashboard(/*with_table_panel=*/true);
+
+    // Install deterministic anofox_render_dashboard_svg macro in DuckDB
+    {
+        auto conn = db_mgr.getConnection();
+        duckdb_result res;
+        REQUIRE(duckdb_query(
+                    conn,
+                    "CREATE OR REPLACE MACRO anofox_render_dashboard_svg(script_sql, tab_id, view_json) AS "
+                    "('<svg xmlns=\"http://www.w3.org/2000/svg\" onload=\"alert(1)\"><script>alert(9)</script>' "
+                    "|| '<text data-tab=\"' || tab_id || '\">' || getvariable('route') || '</text></svg>');",
+                    &res) == DuckDBSuccess);
+        duckdb_destroy_result(&res);
+        duckdb_disconnect(&conn);
+    }
+
+    SECTION("denies caller without allowed role") {
+        auto args = crow::json::load(R"({"dashboard":"carrier-decision","view":{"tab":"overview"}})");
+        auto r = DashboardFallback::renderView(cfg, args, {"viewer"}, /*mcp_auth_enabled=*/true, db_mgr);
+        REQUIRE_FALSE(r.success);
+        REQUIRE(r.http_status == 403);
+    }
+
+    SECTION("rejects invalid var option with -32602 / 400") {
+        auto args = crow::json::load(
+            R"({"dashboard":"carrier-decision","view":{"tab":"overview","vars":{"route":"MARS; DROP TABLE x"}}})");
+        auto r = DashboardFallback::renderView(cfg, args, {"planner"}, /*mcp_auth_enabled=*/true, db_mgr);
+        REQUIRE_FALSE(r.success);
+        REQUIRE(r.error_code == -32602);
+        REQUIRE(r.http_status == 400);
+        REQUIRE_THAT(r.error_message, Catch::Matchers::ContainsSubstring("route"));
+    }
+
+    SECTION("refuses setup_sql violating restricted external-access policy") {
+        struct PolicyReset {
+            ExternalAccessMode prev;
+            PolicyReset() : prev(CurrentExternalAccessMode()) {}
+            ~PolicyReset() { SetExternalAccessMode(prev); }
+        } guard;
+        SetExternalAccessMode(ExternalAccessMode::Restricted);
+
+        auto restricted_cfg = cfg;
+        restricted_cfg.plan.setup_sql = "INSTALL httpfs; SELECT 1;";
+        auto args = crow::json::load(R"({"dashboard":"carrier-decision","view":{"tab":"overview"}})");
+        auto r = DashboardFallback::renderView(
+            restricted_cfg, args, {"planner"}, /*mcp_auth_enabled=*/true, db_mgr);
+        REQUIRE_FALSE(r.success);
+        REQUIRE(r.http_status == 403);
+    }
+
+    SECTION("returns sanitized SVG and redacted table_panels") {
+        auto args = crow::json::load(
+            R"({"dashboard":"carrier-decision","view":{"tab":"overview","vars":{"route":"APAC-EU"}}})");
+        auto r = DashboardFallback::renderView(cfg, args, {"planner"}, /*mcp_auth_enabled=*/true, db_mgr);
+        REQUIRE(r.success);
+        auto out = crow::json::load(r.structured_json);
+        REQUIRE(out);
+        REQUIRE(out["dashboard"].s() == std::string("carrier-decision"));
+        REQUIRE(out["tab"].s() == std::string("overview"));
+        const std::string svg = out["svg"].s();
+        REQUIRE(svg.find("APAC-EU") != std::string::npos);
+        REQUIRE(svg.find("<script") == std::string::npos);
+        REQUIRE(svg.find("onload") == std::string::npos);
+
+        REQUIRE(out["table_panels"].size() == 1);
+        const auto& tp = out["table_panels"][0];
+        REQUIRE(tp["name"].s() == std::string("carrier_table"));
+        REQUIRE(tp["row_count"].i() == 1);
+        REQUIRE(tp["rows"][0]["carrier"].s() == std::string("EuroRail"));
+        REQUIRE(tp["rows"][0]["margin_secret"].s() == std::string("[REDACTED]"));
+    }
+}
