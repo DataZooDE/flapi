@@ -169,6 +169,26 @@ std::vector<SecurityWarning> SecurityAuditor::audit(const ConfigManager& config)
         });
     }
 
+    if (mcp.enabled && mcp.auth.enabled) {
+        const auto endpoints = config.getEndpoints();
+        for (const auto& endpoint : *endpoints) {
+            if (!endpoint.isMCPTool()) {
+                continue;
+            }
+            const auto& roles = endpoint.mcp_tool->allowed_roles;
+            if (!roles.has_value() || roles->empty()) {
+                warnings.push_back({
+                    "MCP_TOOL_NO_ALLOWED_ROLES",
+                    "MCP tool '" + endpoint.mcp_tool->name +
+                        "' has no allowed-roles configured while mcp.auth.enabled is true. "
+                        "MCPAuthorizationPolicy fails closed and refuses every caller (403). "
+                        "Set mcp-tool.allowed-roles to the permitted role(s) or [\"*\"].",
+                    endpointLocation(endpoint)
+                });
+            }
+        }
+    }
+
     if (mcp.enabled && !mcp.auth.enabled) {
         // begin() and end() of ONE table: two calls may return two tables.
         const auto endpoints = config.getEndpoints();
@@ -182,6 +202,26 @@ std::vector<SecurityWarning> SecurityAuditor::audit(const ConfigManager& config)
                 "Anyone reaching the server can invoke any MCP tool. "
                 "Enable mcp.auth.enabled and configure users or JWT before exposing this server.",
                 "mcp"
+            });
+        }
+        for (const auto& endpoint : *endpoints) {
+            if (!endpoint.isMCPTool() || !endpoint.auth.enabled || endpoint.auth.roles.empty()) {
+                continue;
+            }
+            std::string role_list;
+            for (size_t i = 0; i < endpoint.auth.roles.size(); ++i) {
+                if (i > 0) {
+                    role_list += ", ";
+                }
+                role_list += endpoint.auth.roles[i];
+            }
+            warnings.push_back({
+                "MCP_BYPASSES_REST_AUTH_ROLES",
+                "MCP tool '" + endpoint.mcp_tool->name +
+                    "' exposes an endpoint whose REST auth requires roles [" + role_list +
+                    "] while mcp.auth.enabled is false. Unauthenticated MCP callers bypass "
+                    "the REST role check. Enable mcp.auth.enabled or remove the MCP tool.",
+                endpointLocation(endpoint)
             });
         }
     }

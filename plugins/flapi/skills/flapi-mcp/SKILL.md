@@ -141,7 +141,7 @@ become `string` with `format`. A string validator's `regex` becomes `pattern`, a
 | `allowed-roles` | unset | Roles that may call it. **Required on every tool once `mcp.auth.enabled: true`**: a tool without it is denied. `[]` denies everyone. Ignored while MCP auth is off |
 | `response.max-rows` | unset | Cap rows returned to the agent (at least 1). The query stops within about one chunk (~2048 rows) of the cap; the result carries `structuredContent.truncated` |
 | `response.redact-columns` | `[]` | Replace these columns' values with `"<redacted>"` (the key stays) |
-| `response.sample` | `false` | Return only `{sampled, row_count, columns}`, never rows |
+| `response.sample` | `false` | Return only `{sampled, row_count, columns}`, never rows (`structuredContent` keeps `rows: []`) |
 | `rate-limit` | off | `{enabled, max, interval}`: per tool, per principal (anonymous callers share one bucket) |
 | `tracing.capture` | global | `off`/`metadata`/`payload` for this tool's spans |
 | `async` | `false` | Run as an MCP task: return a task id at once (modern clients only) |
@@ -329,7 +329,7 @@ Real `tools/call` result (trimmed):
 - **Dry-run:** add `"_dryRun": true` to `arguments`. Validators, roles and rate limits still
   run; the SQL does not. The result text is `{"dry_run":true,"tool_name":...,"rendered_sql":...,"bindings":[...],"parameters":{...}}`:
   typed params are `?` in `rendered_sql` with their values in `bindings`, and `parameters`
-  are typed (`3`, not `"3"`). `structuredContent.rows` is `[]`.
+  are typed (`3`, not `"3"`). `structuredContent` holds the same preview object without `rows` or `row_count`.
   The SQL is withheld if it would expose a secret too short to redact.
 - Other methods: `resources/list`, `resources/read` (`{"uri":"flapi://segment_summary"}`),
   `prompts/list`, `prompts/get` (`{"name":..,"arguments":{..}}`), `ping`,

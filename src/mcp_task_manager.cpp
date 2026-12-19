@@ -196,6 +196,25 @@ std::string MCPTaskManager::submit(const std::string& tool_name, const std::stri
     entry->task.ttl_ms = ttl_ms;
     entry->task.poll_interval_ms = poll_interval_ms;
     entry->work = std::move(work);
+    if (const auto* rc = RequestContextScope::current()) {
+        // Copy only owning/fixed-storage fields; raw_path and route_template
+        // are non-owning string_views tied to the HTTP request buffer.
+        RequestContext snapshot;
+        snapshot.request_id = rc->request_id;
+        snapshot.trace_id = rc->trace_id;
+        snapshot.span_id = rc->span_id;
+        snapshot.sampled = rc->sampled;
+        snapshot.t0 = rc->t0;
+        snapshot.http_method = rc->http_method;
+        snapshot.auth_kind = rc->auth_kind;
+        snapshot.principal = rc->principal;
+        snapshot.mcp_method = rc->mcp_method;
+        snapshot.mcp_tool = rc->mcp_tool;
+        snapshot.mcp_session_id = rc->mcp_session_id;
+        snapshot.trace_context_source = rc->trace_context_source;
+        snapshot.endpoint_capture = rc->endpoint_capture;
+        entry->request_context = std::move(snapshot);
+    }
 
     {
         std::unique_lock<std::mutex> lock(mu_);
@@ -250,6 +269,9 @@ void MCPTaskManager::workerLoop() {
             std::lock_guard<std::mutex> lock(mu_);
             entry->interrupt = std::move(fn);
         };
+
+        std::optional<RequestContext> worker_rc = entry->request_context;
+        RequestContextScope rc_scope(worker_rc ? &*worker_rc : nullptr);
 
         std::string result;
         std::string error;

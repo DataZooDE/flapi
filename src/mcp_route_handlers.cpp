@@ -287,8 +287,11 @@ std::string MCPRouteHandlers::buildResourceMetadataUrl(const crow::request& http
 }
 
 std::string MCPRouteHandlers::buildWwwAuthenticate(const crow::request& http_req, bool insufficient_scope) const {
-    std::string value = "Bearer";
     const auto& auth = config_manager_->getMCPConfig().auth;
+    if (auth.type == "basic") {
+        return "Basic realm=\"flAPI\"";
+    }
+    std::string value = "Bearer";
     // Point clients at the metadata document only when there is an OAuth/OIDC
     // authorization server to discover.
     if (auth.type == "oidc" && auth.oidc.has_value()) {
@@ -350,9 +353,24 @@ std::string toolSuccessResultJson(const std::string& result_text,
     if (!rows) {
         return out;
     }
-    std::string structured = "{\"rows\":" + result_text;
-    if (rows.t() == crow::json::type::List) {
-        structured += ",\"row_count\":" + std::to_string(rows.size());
+    std::string structured;
+    if (rows.t() == crow::json::type::Object && rows.has("sampled") &&
+        rows["sampled"].t() == crow::json::type::True) {
+        // Sampled payload: keep `rows` as an empty array alongside summary
+        // fields rather than nesting the summary object inside `rows`.
+        structured = "{\"rows\":[],\"sampled\":true";
+        if (rows.has("row_count")) {
+            structured += ",\"row_count\":" + static_cast<std::string>(rows["row_count"]);
+        }
+        if (rows.has("columns") && rows["columns"].t() == crow::json::type::List) {
+            crow::json::wvalue cols_w(rows["columns"]);
+            structured += ",\"columns\":" + cols_w.dump();
+        }
+    } else {
+        structured = "{\"rows\":" + result_text;
+        if (rows.t() == crow::json::type::List) {
+            structured += ",\"row_count\":" + std::to_string(rows.size());
+        }
     }
     if (capped) {
         structured += truncated ? ",\"truncated\":true" : ",\"truncated\":false";
@@ -2312,17 +2330,25 @@ MCPResponse MCPRouteHandlers::handleToolsCallRequest(const MCPRequest& request, 
                         set_interrupt([tid = std::this_thread::get_id()]() {
                             interruptActiveExecutor(tid);
                         });
+                        bool tool_failed = false;
+                        std::string tool_error;
                         const std::function<std::string()> run = [&]() -> std::string {
                             auto r = handler->executeTool(tool_request);
                             if (r.success) {
                                 return toolSuccessResultJson(r.result, r.metadata);
                             }
+                            tool_failed = true;
+                            tool_error = r.error_message;
                             mcp::ContentResponse cr;
                             cr.addText(r.error_message);
                             cr.setError(true);
                             return cr.toJson().dump();
                         };
-                        return around ? around(new_task_id, run) : run();
+                        std::string encoded = around ? around(new_task_id, run) : run();
+                        if (tool_failed) {
+                            throw std::runtime_error(tool_error);
+                        }
+                        return encoded;
                     };
                     MCPTaskManager::OnCancel on_cancel;
                     if (hooks.on_cancel) {
@@ -2384,14 +2410,9 @@ MCPResponse MCPRouteHandlers::handleToolsCallRequest(const MCPRequest& request, 
                     const bool is_dry_run = dry != result.metadata.end() && dry->second == "true";
                     auto parsed_rows = is_dry_run ? crow::json::load(result.result) : crow::json::rvalue();
                     if (parsed_rows && is_dry_run) {
-                        // A dry run returned no rows: `rows` stays the array the
-                        // outputSchema promises (it was the preview OBJECT), and
-                        // the preview fields sit beside it.
                         mcp::ContentResponse content_response;
                         content_response.addText(result.result);
                         crow::json::wvalue structured(parsed_rows);
-                        structured["rows"] = crow::json::wvalue::list();
-                        structured["row_count"] = 0;
                         content_response.setStructuredContent(std::move(structured));
                         response.result = content_response.toJson().dump();
                     } else {
@@ -3213,10 +3234,9 @@ MCPResponse MCPRouteHandlers::handleCompletionCompleteRequest(const MCPRequest& 
                             added_count++;
                         } else {
                             has_more = true;
-                            break;
                         }
+                        total_count++;
                     }
-                    total_count++;
                 }
                 break;
             }

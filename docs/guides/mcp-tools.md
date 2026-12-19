@@ -353,7 +353,8 @@ context and, on a warehouse, money.
   [cached endpoint](./caching.md) reads the local cache table, so an agent that calls it
   fifty times in a conversation does not run fifty warehouse queries.
 - **Use `sample: true` for "how much is there?"** It returns
-  `{"columns": [...], "row_count": N, "sampled": true}` and no rows.
+  `{"columns": [...], "row_count": N, "sampled": true}` and no rows; `structuredContent`
+  keeps `rows: []` alongside `sampled: true`, `row_count`, and `columns`.
 - **Put a per-tool rate limit on every tool** ([below](#per-tool-rate-limits)). It is a
   cost guard against an agent stuck in a loop.
 
@@ -524,7 +525,7 @@ mcp '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"find_custom
 ```
 
 The result holds `dry_run: true`, `tool_name`, `rendered_sql`, `bindings` and the typed
-`parameters`; `structuredContent` also holds `rows: []`. A bare `{{ params.x }}` outside a
+`parameters` in both `content[0].text` and `structuredContent` (without `rows` or `row_count`). A bare `{{ params.x }}` outside a
 section is a prepared-statement parameter, so it appears as `?` with its value in
 `bindings`. Values inside a `{{#...}}` section, like `id` here, are rendered into the SQL.
 Role checks, rate limits and validators all still apply, and credentials that the
@@ -621,7 +622,7 @@ FROM read_parquet('{{{ conn.path }}}') ORDER BY c_custkey
 ```
 
 `sqls/no-roles.yaml`:
-<!-- flapi: endpoint group=secure file=no-roles.yaml -->
+<!-- flapi: endpoint group=secure file=no-roles.yaml allow=MCP_TOOL_NO_ALLOWED_ROLES -->
 ```yaml
 mcp-tool:
   name: no_roles
@@ -697,6 +698,11 @@ tool returns.
 
 On every start, flAPI's security auditor prints this warning while `mcp.enabled` is true,
 at least one tool exists and `mcp.auth.enabled` is false. It does not stop the server.
+When an endpoint with `auth.enabled: true` and non-empty `auth.roles` also exposes an
+MCP tool while `mcp.auth.enabled` is false, the auditor additionally emits
+`MCP_BYPASSES_REST_AUTH_ROLES` per affected tool; when `mcp.auth.enabled` is true, any
+tool with missing or empty `allowed-roles` emits `MCP_TOOL_NO_ALLOWED_ROLES` (because
+authorization fails closed).
 Make your CI stop instead:
 
 ```bash

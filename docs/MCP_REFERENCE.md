@@ -625,7 +625,7 @@ milliseconds with bounded memory. A capped tool's result says whether it was cut
 rows fit; exactly `max-rows` rows is not truncated); `_meta` is on the text block only when rows were
 cut, the same `_meta` a capped `resources/read` carries. A tool without `max-rows` has neither. With
 `limit`/`offset` arguments the page is read the same way, and `truncated` is `true` only when
-`max-rows` (not the page size) cut it. `sample: true` reads the whole result, uncapped, to count it.
+`max-rows` (not the page size) cut it. `sample: true` reads the whole result, uncapped, to count it; `structuredContent` carries `rows: []` with sibling `sampled: true`, `row_count`, and `columns`.
 
 #### 4.4.1 Dry-run mode
 
@@ -656,8 +656,8 @@ Set `arguments._dryRun: true` to run the validate → render → plan pipeline w
 `rendered_sql` is the statement the tool would RUN: a `{{ params.x }}` whose field has a typed
 validator is a `?` and its value is listed in `bindings` (`value: null` when absent). `parameters` is
 typed by the field's validators (an `int` field is `42`, not `"42"`). `structuredContent` holds the same
-fields plus `"rows": []` and `"row_count": 0`, so `rows` is always an array; a dry run never teaches the
-tool's `outputSchema`.
+preview fields (`dry_run`, `tool_name`, `rendered_sql`, `bindings`, `parameters`) without `rows` or
+`row_count`; a dry run never teaches the tool's `outputSchema`.
 
 The dry-run path does NOT skip validators, role checks, or rate limits — it skips only the SQL execution step. A caller that lacks the role to invoke the tool gets the same `Permission denied` from a dry-run as from a real call.
 
@@ -950,7 +950,7 @@ Provides argument completion suggestions for tools and prompts.
 }
 ```
 
-Completions are generated from `enum` validators defined on the argument.
+Completions are generated from `enum` validators defined on the argument; `values` returns up to 50 prefix-matching entries, `total` counts all prefix-matching entries, and `hasMore` is `true` when more than 50 match.
 
 > **Implementation:** `src/mcp_route_handlers.cpp` | **Tests:** `test/integration/test_mcp_methods.py`
 
@@ -1738,7 +1738,8 @@ inbound one. `ping` and `logging/setLevel` are removed (`-32601`); `GET`
 When `mcp.auth.type: oidc` is configured, flAPI serves
 `GET /.well-known/oauth-protected-resource` advertising the authorization server
 (the OIDC issuer). Authentication failures return HTTP `401` with
-`WWW-Authenticate: Bearer[ resource_metadata="…"]`; authorization (role) denials
+`WWW-Authenticate: Bearer[ resource_metadata="…"]` (or `Basic realm="flAPI"` when
+`mcp.auth.type: basic`); authorization (role) denials
 return HTTP `403` with `error="insufficient_scope"`.
 
 ```yaml
