@@ -26,6 +26,8 @@
 #include <thread>
 #include <vector>
 
+#include <jwt-cpp/jwt.h>
+
 #include "duckdb.hpp"
 #include "embedder.hpp"
 #include "http_client.hpp"
@@ -825,4 +827,423 @@ TEST_CASE("mcp_task_hooks: a factory that throws starts no task", "[embedder][mc
     CHECK(reply.hasError());
     CHECK(reply.errorMessage() == "Internal error: the host could not start the task");
     CHECK_THAT(reply.body, !ContainsSubstring("no task for this one"));
+}
+
+// flapi::Embedder::Options::mcp_call_finished & mcp_auth_failed (#304):
+// host audit hooks for every host-allowed MCP call and every 401 auth failure.
+namespace {
+
+struct RecordedCall {
+    std::string method;
+    std::string name;
+    std::string subject;
+    bool has_endpoint = false;
+    bool has_arguments = false;
+    McpCallOutcome outcome = McpCallOutcome::Ok;
+    std::string error_text;
+    std::int64_t rows = -1;
+    std::int64_t duration_ms = -1;
+};
+
+struct RecordedAuthFailure {
+    std::string url;
+    std::string reason;
+    std::string issuer;
+};
+
+struct AuditRecorder {
+    std::mutex mutex;
+    std::vector<RecordedCall> calls;
+    std::vector<RecordedAuthFailure> auth_failures;
+
+    McpCallFinished onCallFinished() {
+        return [this](const McpCall& call, McpCallOutcome outcome, const std::string& error_text,
+                      std::int64_t rows, std::int64_t duration_ms) {
+            std::lock_guard<std::mutex> lock(mutex);
+            calls.push_back(RecordedCall{
+                call.method,
+                call.name,
+                call.principal.subject,
+                call.endpoint != nullptr,
+                call.arguments != nullptr,
+                outcome,
+                error_text,
+                rows,
+                duration_ms,
+            });
+        };
+    }
+
+    McpAuthFailed onAuthFailed() {
+        return [this](const crow::request& req, const std::string& reason, const std::string& issuer) {
+            std::lock_guard<std::mutex> lock(mutex);
+            auth_failures.push_back(RecordedAuthFailure{req.url, reason, issuer});
+        };
+    }
+
+    std::vector<RecordedCall> snapshotCalls() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return calls;
+    }
+
+    std::vector<RecordedAuthFailure> snapshotAuthFailures() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return auth_failures;
+    }
+};
+
+std::string makeHs256Jwt(const std::string& secret, const std::string& issuer, const std::string& sub,
+                         std::chrono::system_clock::time_point exp) {
+    return jwt::create()
+        .set_issuer(issuer)
+        .set_subject(sub)
+        .set_issued_at(std::chrono::system_clock::now())
+        .set_expires_at(exp)
+        .sign(jwt::algorithm::hs256{secret});
+}
+
+}  // namespace
+
+TEST_CASE("mcp_call_finished fires once per host-allowed MCP call with outcome, error, rows and duration",
+          "[embedder][mcp_audit]") {
+    Fixture fx;
+    fx.config.writeSqlTemplate("rows3.sql", "SELECT * FROM (VALUES (1, 'a'), (2, 'b'), (3, 'c')) AS t(id, name)");
+    fx.config.writeEndpoint("rows3.yaml",
+                            "mcp-tool:\n  name: rows3\n  description: Three rows\n  allowed-roles: [admin]\n"
+                            "template-source: rows3.sql\nconnection:\n  - host\n");
+    fx.config.writeSqlTemplate("rows0.sql", "SELECT 1 AS id WHERE 1 = 0");
+    fx.config.writeEndpoint("rows0.yaml",
+                            "mcp-tool:\n  name: rows0\n  description: Zero rows\n  allowed-roles: [admin]\n"
+                            "template-source: rows0.sql\nconnection:\n  - host\n");
+    fx.config.writeSqlTemplate("validated.sql", "SELECT {{{ params.n }}} AS n");
+    fx.config.writeEndpoint("validated.yaml",
+                            "mcp-tool:\n  name: validated\n  description: Int param\n  allowed-roles: [admin]\n"
+                            "request:\n  - field-name: n\n    field-in: query\n    required: true\n"
+                            "    validators:\n      - type: int\n        min: 1\n"
+                            "template-source: validated.sql\nconnection:\n  - host\n");
+    fx.config.writeSqlTemplate("boom.sql", "SELECT error('SQL_BOOM_123')");
+    fx.config.writeEndpoint("boom.yaml",
+                            "mcp-tool:\n  name: boom\n  description: SQL failure\n  allowed-roles: [admin]\n"
+                            "template-source: boom.sql\nconnection:\n  - host\n");
+
+    AuditRecorder recorder;
+    std::atomic<bool> throw_in_authorizer{false};
+    Embedder::Options options;
+    options.authorize_mcp_call = [&](const McpCall& call) -> std::optional<McpCallRefusal> {
+        if (throw_in_authorizer.load()) {
+            throw std::runtime_error("authorizer exploded");
+        }
+        if (call.name == "denied_tool") {
+            return McpCallRefusal{-32042, "HOST-DENIED", ""};
+        }
+        return std::nullopt;
+    };
+    options.mcp_call_finished = recorder.onCallFinished();
+    Served served(fx.config.configPath(), options);
+
+    // Listing and negotiation skip the host authorizer and must not fire mcp_call_finished.
+    REQUIRE_FALSE(served.rpc("initialize", R"({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}})", kAlice).hasError());
+    REQUIRE_FALSE(served.rpc("ping", "{}", kAlice).hasError());
+    REQUIRE_FALSE(served.rpc("tools/list", "{}", kAlice).hasError());
+    REQUIRE_FALSE(served.rpc("resources/list", "{}", kAlice).hasError());
+    REQUIRE_FALSE(served.rpc("prompts/list", "{}", kAlice).hasError());
+    CHECK(recorder.snapshotCalls().empty());
+
+    // 1. Host-denied call must NOT fire mcp_call_finished.
+    {
+        const auto denied = served.callTool("denied_tool", kAlice);
+        REQUIRE(denied.hasError());
+        CHECK(recorder.snapshotCalls().empty());
+    }
+
+    // 2. Authorizer throwing must NOT fire mcp_call_finished.
+    {
+        throw_in_authorizer.store(true);
+        const auto failed_authz = served.callTool("rows3", kAlice);
+        throw_in_authorizer.store(false);
+        REQUIRE(failed_authz.hasError());
+        CHECK(recorder.snapshotCalls().empty());
+    }
+
+    // 3. Allowed tool returning 3 real DuckDB rows.
+    {
+        const auto r = served.callTool("rows3", kAlice);
+        REQUIRE_FALSE(r.toolFailed());
+        auto calls = recorder.snapshotCalls();
+        REQUIRE(calls.size() == 1);
+        CHECK(calls[0].method == "tools/call");
+        CHECK(calls[0].name == "rows3");
+        CHECK(calls[0].subject == "alice");
+        CHECK(calls[0].has_endpoint);
+        CHECK(calls[0].has_arguments);
+        CHECK(calls[0].outcome == McpCallOutcome::Ok);
+        CHECK(calls[0].error_text.empty());
+        CHECK(calls[0].rows == 3);
+        CHECK(calls[0].duration_ms >= 0);
+    }
+
+    // 4. Allowed tool returning 0 rows.
+    {
+        const auto r = served.callTool("rows0", kAlice);
+        REQUIRE_FALSE(r.toolFailed());
+        auto calls = recorder.snapshotCalls();
+        REQUIRE(calls.size() == 2);
+        CHECK(calls[1].outcome == McpCallOutcome::Ok);
+        CHECK(calls[1].rows == 0);
+        CHECK(calls[1].duration_ms >= 0);
+    }
+
+    // 5. Allowed tool with SQL error (isError: true).
+    {
+        const auto r = served.callTool("boom", kAlice);
+        REQUIRE(r.toolFailed());
+        auto calls = recorder.snapshotCalls();
+        REQUIRE(calls.size() == 3);
+        CHECK(calls[2].name == "boom");
+        CHECK(calls[2].outcome == McpCallOutcome::Error);
+        CHECK_FALSE(calls[2].error_text.empty());
+        CHECK(calls[2].rows == 0);
+        CHECK(calls[2].duration_ms >= 0);
+    }
+
+    // 6. Allowed tool with validation error (isError: true).
+    {
+        const auto r = served.rpc("tools/call", R"({"name":"validated","arguments":{"n":"not_an_int"}})", kAlice);
+        REQUIRE(r.toolFailed());
+        auto calls = recorder.snapshotCalls();
+        REQUIRE(calls.size() == 4);
+        CHECK(calls[3].name == "validated");
+        CHECK(calls[3].outcome == McpCallOutcome::Error);
+        CHECK_FALSE(calls[3].error_text.empty());
+        CHECK(calls[3].rows == 0);
+    }
+
+    // 7. Allowed unknown tool (JSON-RPC -32602 error).
+    {
+        const auto r = served.callTool("no_such_tool", kAlice);
+        REQUIRE(r.hasError());
+        auto calls = recorder.snapshotCalls();
+        REQUIRE(calls.size() == 5);
+        CHECK(calls[4].outcome == McpCallOutcome::Error);
+        CHECK_THAT(calls[4].error_text, ContainsSubstring("no_such_tool"));
+        CHECK(calls[4].rows == 0);
+    }
+
+    // 8. Allowed by host authorizer, then refused by flAPI role check (HTTP 403).
+    {
+        const auto r = served.callTool("rows3", kBob);
+        REQUIRE(r.status == 403);
+        auto calls = recorder.snapshotCalls();
+        REQUIRE(calls.size() == 6);
+        CHECK(calls[5].outcome == McpCallOutcome::Error);
+        CHECK_THAT(calls[5].error_text, ContainsSubstring("Permission denied"));
+        CHECK(calls[5].rows == 0);
+    }
+
+    // 9. resources/read success (1 row) & error.
+    {
+        const auto ok = served.rpc("resources/read", R"({"uri":"flapi://admin_report"})", kAlice);
+        REQUIRE_FALSE(ok.hasError());
+        const auto missing = served.rpc("resources/read", R"({"uri":"flapi://missing_resource"})", kAlice);
+        REQUIRE(missing.hasError());
+        auto calls = recorder.snapshotCalls();
+        REQUIRE(calls.size() == 8);
+        CHECK(calls[6].method == "resources/read");
+        CHECK(calls[6].outcome == McpCallOutcome::Ok);
+        CHECK(calls[6].rows == 1);
+        CHECK(calls[7].method == "resources/read");
+        CHECK(calls[7].outcome == McpCallOutcome::Error);
+        CHECK_THAT(calls[7].error_text, ContainsSubstring("missing_resource"));
+        CHECK(calls[7].rows == 0);
+    }
+
+    // 10. prompts/get success & error.
+    {
+        const auto ok = served.rpc("prompts/get", R"({"name":"admin_prompt","arguments":{"name":"world"}})", kAlice);
+        REQUIRE_FALSE(ok.hasError());
+        const auto missing = served.rpc("prompts/get", R"({"name":"missing_prompt","arguments":{}})", kAlice);
+        REQUIRE(missing.hasError());
+        auto calls = recorder.snapshotCalls();
+        REQUIRE(calls.size() == 10);
+        CHECK(calls[8].method == "prompts/get");
+        CHECK(calls[8].outcome == McpCallOutcome::Ok);
+        CHECK(calls[8].rows == 0);
+        CHECK(calls[9].method == "prompts/get");
+        CHECK(calls[9].outcome == McpCallOutcome::Error);
+        CHECK_THAT(calls[9].error_text, ContainsSubstring("missing_prompt"));
+        CHECK(calls[9].rows == 0);
+    }
+
+    // 11. Async tool submission fires once on submission, then tasks/get fires once when polled.
+    {
+        const auto submitted = served.modern("tools/call", "async_admin", R"("name":"async_admin","arguments":{})", kAlice);
+        REQUIRE_FALSE(submitted.hasError());
+        REQUIRE(submitted.json["result"].has("task"));
+        const std::string task_id = submitted.json["result"]["task"]["taskId"].s();
+        const auto polled = served.modern("tasks/get", "", R"("taskId":")" + task_id + R"(")", kAlice);
+        REQUIRE_FALSE(polled.hasError());
+        auto calls = recorder.snapshotCalls();
+        REQUIRE(calls.size() == 12);
+        CHECK(calls[10].method == "tools/call");
+        CHECK(calls[10].name == "async_admin");
+        CHECK(calls[10].outcome == McpCallOutcome::Ok);
+        CHECK(calls[10].rows == 0);
+        CHECK(calls[11].method == "tasks/get");
+        CHECK(calls[11].name == task_id);
+        CHECK(calls[11].outcome == McpCallOutcome::Ok);
+        CHECK(calls[11].rows == 0);
+    }
+}
+
+TEST_CASE("mcp_call_finished exceptions are caught without breaking the client response", "[embedder][mcp_audit]") {
+    Fixture fx;
+    Embedder::Options options;
+    options.authorize_mcp_call = [](const McpCall&) -> std::optional<McpCallRefusal> { return std::nullopt; };
+    options.mcp_call_finished = [](const McpCall&, McpCallOutcome, const std::string&, std::int64_t, std::int64_t) {
+        throw std::runtime_error("audit callback failed on purpose");
+    };
+    Served served(fx.config.configPath(), options);
+    const auto r = served.callTool("admin_tool", kAlice);
+    INFO(r.body);
+    CHECK(r.status == 200);
+    CHECK_FALSE(r.toolFailed());
+    CHECK_THAT(r.body, ContainsSubstring("alice"));
+}
+
+TEST_CASE("mcp_auth_failed fires on 401 for initialize and authenticated methods with reason and issuer",
+          "[embedder][mcp_audit]") {
+    SECTION("basic auth") {
+        Fixture fx;
+        AuditRecorder recorder;
+        Embedder::Options options;
+        options.mcp_auth_failed = recorder.onAuthFailed();
+        Served served(fx.config.configPath(), options);
+
+        const auto init = served.rpc(
+            "initialize", R"({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}})", {});
+        CHECK(init.status == 401);
+        const auto bad_pw = served.callTool("admin_tool", basic("alice", "wrong-pw"));
+        CHECK(bad_pw.status == 401);
+
+        auto failures = recorder.snapshotAuthFailures();
+        REQUIRE(failures.size() == 2);
+        CHECK(failures[0].reason == "missing_token");
+        CHECK(failures[0].issuer.empty());
+        CHECK(failures[1].reason == "invalid_credentials");
+        CHECK(failures[1].issuer.empty());
+    }
+
+    SECTION("bearer JWT auth extracts reason and unverified iss claim") {
+        const std::string bearer_cfg = R"(
+project-name: embed-host-bearer-audit
+template:
+  path: ./sqls
+connections:
+  host:
+    properties: {}
+duckdb:
+  default-extensions: []
+mcp:
+  enabled: true
+  auth:
+    enabled: true
+    type: bearer
+    jwt-secret: audit-test-secret
+    jwt-issuer: https://trusted.issuer.test
+)";
+        TempTestConfig cfg{bearer_cfg, "flapi_embed_bearer_audit"};
+        cfg.writeSqlTemplate("ok.sql", "SELECT 1 AS n");
+        cfg.writeEndpoint("ok.yaml",
+                          "mcp-tool:\n  name: ok_tool\n  description: ok\n"
+                          "template-source: ok.sql\nconnection:\n  - host\n");
+
+        AuditRecorder recorder;
+        Embedder::Options options;
+        options.mcp_auth_failed = recorder.onAuthFailed();
+        Served served(cfg.configPath(), options);
+
+        const auto now = std::chrono::system_clock::now();
+        // 1. Missing token on initialize.
+        CHECK(served.rpc("initialize", R"({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}})", {}).status == 401);
+        // 2. Invalid signature (wrong secret) with trusted issuer.
+        const auto bad_sig = makeHs256Jwt("wrong-secret", "https://trusted.issuer.test", "alice", now + std::chrono::minutes(5));
+        CHECK(served.callTool("ok_tool", {{"Authorization", "Bearer " + bad_sig}}).status == 401);
+        // 3. Expired token with trusted issuer.
+        const auto expired = makeHs256Jwt("audit-test-secret", "https://trusted.issuer.test", "alice", now - std::chrono::minutes(5));
+        CHECK(served.callTool("ok_tool", {{"Authorization", "Bearer " + expired}}).status == 401);
+        // 4. Unknown issuer (signed with right secret, wrong iss).
+        const auto wrong_iss = makeHs256Jwt("audit-test-secret", "https://rogue.issuer.test", "alice", now + std::chrono::minutes(5));
+        CHECK(served.callTool("ok_tool", {{"Authorization", "Bearer " + wrong_iss}}).status == 401);
+
+        auto failures = recorder.snapshotAuthFailures();
+        REQUIRE(failures.size() == 4);
+        CHECK(failures[0].reason == "missing_token");
+        CHECK(failures[0].issuer.empty());
+        CHECK(failures[1].reason == "invalid_token");
+        CHECK(failures[1].issuer == "https://trusted.issuer.test");
+        CHECK(failures[2].reason == "token_expired");
+        CHECK(failures[2].issuer == "https://trusted.issuer.test");
+        CHECK(failures[3].reason == "unknown_issuer");
+        CHECK(failures[3].issuer == "https://rogue.issuer.test");
+    }
+
+    SECTION("oidc auth falls back to configured issuer when token has none") {
+        const std::string oidc_cfg = R"(
+project-name: embed-host-oidc-audit
+template:
+  path: ./sqls
+connections:
+  host:
+    properties: {}
+duckdb:
+  default-extensions: []
+mcp:
+  enabled: true
+  auth:
+    enabled: true
+    type: oidc
+    oidc:
+      provider-type: generic
+      issuer-url: http://127.0.0.1:9/realms/audit-test
+      client-id: flapi
+)";
+        TempTestConfig cfg{oidc_cfg, "flapi_embed_oidc_audit"};
+        cfg.writeSqlTemplate("ok.sql", "SELECT 1 AS n");
+        cfg.writeEndpoint("ok.yaml",
+                          "mcp-tool:\n  name: ok_tool\n  description: ok\n"
+                          "template-source: ok.sql\nconnection:\n  - host\n");
+
+        AuditRecorder recorder;
+        Embedder::Options options;
+        options.mcp_auth_failed = recorder.onAuthFailed();
+        Served served(cfg.configPath(), options);
+
+        CHECK(served.callTool("ok_tool", {}).status == 401);
+        const auto rogue = makeHs256Jwt("any-secret", "https://rogue-oidc.example", "bob",
+                                        std::chrono::system_clock::now() + std::chrono::minutes(5));
+        CHECK(served.callTool("ok_tool", {{"Authorization", "Bearer " + rogue}}).status == 401);
+
+        auto failures = recorder.snapshotAuthFailures();
+        REQUIRE(failures.size() == 2);
+        CHECK(failures[0].reason == "missing_token");
+        CHECK(failures[0].issuer == "http://127.0.0.1:9/realms/audit-test");
+        CHECK(failures[1].reason == "unknown_issuer");
+        CHECK(failures[1].issuer == "https://rogue-oidc.example");
+    }
+}
+
+TEST_CASE("mcp_auth_failed exceptions are caught without breaking the 401 response", "[embedder][mcp_audit]") {
+    Fixture fx;
+    Embedder::Options options;
+    options.mcp_auth_failed = [](const crow::request&, const std::string&, const std::string&) {
+        throw std::runtime_error("auth audit sink failed on purpose");
+    };
+    Served served(fx.config.configPath(), options);
+    const auto r = HTTPClient::post_json(
+        served.base + "/mcp/jsonrpc",
+        R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"admin_tool","arguments":{}}})",
+        {});
+    REQUIRE(r);
+    CHECK(r->status_code == 401);
+    CHECK(r->headers.count("WWW-Authenticate") + r->headers.count("www-authenticate") > 0);
 }
