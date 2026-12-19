@@ -26,6 +26,7 @@ This document provides a complete reference for all configuration options in flA
    - [2.9 HTTPS Configuration](#29-https-configuration)
    - [2.9.1 CORS](#291-cors)
    - [2.9.2 Audit Log](#292-audit-log)
+   - [2.9.3 Trusted Proxies (`http`)](#293-trusted-proxies-http)
    - [2.10 Heartbeat Configuration](#210-heartbeat-configuration)
    - [2.11 Storage Configuration (VFS)](#211-storage-configuration-vfs)
    - [2.12 Telemetry Configuration](#212-telemetry-configuration)
@@ -930,7 +931,7 @@ Per-request JSONL audit log. Records the principal, method, target (REST path or
 |-----------|------|---------|-------------|
 | `audit.enabled` | boolean | `false` | Off by default — operators opt in |
 | `audit.sink` | string | `stdout` | `stdout` for container log collectors or `file` for a JSONL file |
-| `audit.path` | string | - | Required when `sink: file`. Created if missing |
+| `audit.path` | string | - | Required when `sink: file`. Created when serving (not during `--validate-config`) |
 | `audit.redact` | array | `[]` | Parameter names to replace with `<redacted>` (e.g. `[ssn, jwt]`) |
 
 **Example:**
@@ -947,15 +948,32 @@ audit:
 
 Each event is a single JSON line of the shape:
 ```json
-{"timestamp":"2026-05-17T05:32:11Z","request_id":"…","trace_id":"…","span_id":"…","principal":"alice","method":"tools/call","target":"customer_lookup","status":"success","row_count":1,"latency_ms":12,"params":{"id":"42"}}
+{"timestamp":"2026-05-17T05:32:11Z","request_id":"…","trace_id":"…","span_id":"…","principal":"alice","client_ip":"203.0.113.10","method":"tools/call","target":"customer_lookup","status":"success","row_count":1,"latency_ms":12,"params":{"id":"42"}}
 ```
 
 `status` is `success`, `denied` (REST 401/403), `rate_limited` (429), `dry_run` (MCP `_dryRun`),
 `error:<HTTP status>` (other REST failures) or `error:<reason>` (MCP, e.g. `error:invalid_arguments`).
 `trace_id` / `span_id` appear when the request has a
-trace. `row_count` is `-1` when the row count is not known (REST requests today).
+trace. `row_count` records returned rows on REST GETs, `rows_affected` on REST writes, and MCP tool rows; `-1` when not applicable (middleware rejections, errors). `client_ip` records the peer IP (or right-most untrusted `X-Forwarded-For` hop when behind `http.trusted-proxies`).
 
-> **Implementation:** `src/audit_logger.cpp` | **Tests:** `test/cpp/audit_logger_test.cpp`, `test/integration/test_audit_log.py`
+> **Implementation:** `src/audit_logger.cpp` | **Tests:** `test/cpp/audit_logger_test.cpp`, `test/integration/test_audit_log.py`, `test/integration/test_observability_279.py`
+
+### 2.9.3 Trusted Proxies (`http`)
+
+By default flAPI ignores `X-Forwarded-For` so direct callers cannot spoof their IP. Configure `http.trusted-proxies` to resolve client IPs behind a reverse proxy or load balancer:
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `http.trusted-proxies` | array[string] | `[]` | IPv4/IPv6 addresses or CIDR ranges (`127.0.0.1/32`, `10.0.0.0/8`, `::1/128`). When the direct peer IP matches, the right-most untrusted IP in `X-Forwarded-For` drives `key: ip` / `ip-backstop` rate limiting and audit `client_ip`. Invalid entries stop startup |
+
+```yaml
+http:
+  trusted-proxies:
+    - 127.0.0.1/32
+    - 10.0.0.0/8
+```
+
+> **Implementation:** `src/request_context.cpp`, `src/config_manager.cpp`, `src/rate_limit_middleware.cpp` | **Tests:** `test/cpp/rate_limit_middleware_test.cpp`, `test/integration/test_observability_279.py`
 
 ### 2.10 Heartbeat Configuration
 

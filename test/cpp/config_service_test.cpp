@@ -163,3 +163,25 @@ TEST_CASE("ConfigService: a cache-config update installs a new snapshot",
         REQUIRE(pinned->cache.table != "t_after");
     }
 }
+
+TEST_CASE("ConfigService: initializes currentLogLevel from ConfigManager log level",
+          "[config_service][observability]") {
+    auto temp_dir = std::filesystem::temp_directory_path() / "config_service_log_level_test";
+    std::filesystem::create_directories(temp_dir);
+    auto config_path = temp_dir / "flapi.yaml";
+    {
+        std::ofstream f(config_path);
+        f << "project-name: log-level-test\n"
+          << "project-description: desc\n"
+          << "log-level: debug\n"
+          << "template:\n  path: " << temp_dir << "\n";
+    }
+
+    auto config_mgr = std::make_shared<ConfigManager>(config_path);
+    config_mgr->loadConfig();
+    ConfigService service(config_mgr, flapi::test::SharedDatabaseManager());
+    REQUIRE(service.currentLogLevel() == "debug");
+
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
+}

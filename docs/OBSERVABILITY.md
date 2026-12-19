@@ -117,7 +117,14 @@ Children of that span:
 
 Both query paths are covered: the unprepared path and the prepared path that any
 endpoint with typed request fields takes. A paginated endpoint produces a
-separate span for its count query, so the two costs are visible apart.
+separate span for its count query when needed (short pages, DuckLake-cached
+hits, and remote-URI queries computed via single-pass `COUNT(*) OVER()` avoid
+the second query).
+
+The HTTP `SERVER` span sets `flapi.url.has_query` from the raw request URL/query
+parameters and `db.response.returned_rows` on completed REST reads/writes (and
+MCP tool calls). Each REST and MCP audit record also records `row_count` and
+`client_ip` (resolved via `http.trusted-proxies` when configured).
 
 An MCP `tools/call` is **one** span carrying both the `http.*` and the
 `mcp.*`/`gen_ai.*` attribute sets, named `tools/call <tool>`.

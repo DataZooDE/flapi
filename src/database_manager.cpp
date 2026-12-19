@@ -2499,6 +2499,27 @@ std::optional<std::int64_t> CountGeneration(QueryExecutor& executor, CountCacheS
 // closed - DuckDB stops there. A result the cap cut is `truncated`, with total_count -1 (counting
 // would be the full read the cap avoids) and, on a page, `next` at offset + row_cap. A result
 // that ended within the cap goes through the paging rules below like any other.
+static bool ContainsRemoteUri(std::string_view sql) {
+    // Detect remote URLs in rendered SQL so paginated REST GET avoids a second
+    // full remote open/fetch (SELECT COUNT(*)) via single-pass COUNT(*) OVER().
+    static constexpr std::string_view kSchemes[] = {
+        "http://", "https://", "s3://", "s3a://", "s3n://",
+        "gs://",   "gcs://",   "az://", "abfs://", "abfss://",
+        "r2://",   "hf://",
+    };
+    std::string lower;
+    lower.reserve(sql.size());
+    for (const char c : sql) {
+        lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+    for (const auto scheme : kSchemes) {
+        if (lower.find(scheme) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
 template <class Run>
 static QueryResult RunPaginated(QueryExecutor& executor, const std::string& sql,
                                 const std::map<std::string, std::string>& params, bool with_pagination,
@@ -2506,28 +2527,42 @@ static QueryResult RunPaginated(QueryExecutor& executor, const std::string& sql,
                                 const CountCacheUse* count_cache, std::optional<idx_t> row_cap, Run&& run) {
     const PageWindow window = ReadPageWindow(with_pagination, params);
     const bool skip = total == DatabaseManager::TotalCount::Skip;
+    const bool use_window_count =
+        with_pagination && window.paged && !skip && window.limit > 0 && !row_cap.has_value() &&
+        ContainsRemoteUri(sql);
     std::string page_sql = sql;
     if (window.paged) {
-        const int64_t fetch = skip ? window.limit + 1 : window.limit;
-        page_sql = "SELECT * FROM (" + sql + ") AS subquery LIMIT " + std::to_string(fetch) +
-                   " OFFSET " + std::to_string(window.offset);
+        if (use_window_count) {
+            page_sql = "SELECT *, COUNT(*) OVER() AS __flapi_window_total_count FROM (" + sql +
+                       ") AS subquery LIMIT " + std::to_string(window.limit) + " OFFSET " +
+                       std::to_string(window.offset);
+        } else {
+            const int64_t fetch = skip ? window.limit + 1 : window.limit;
+            page_sql = "SELECT * FROM (" + sql + ") AS subquery LIMIT " + std::to_string(fetch) +
+                       " OFFSET " + std::to_string(window.offset);
+        }
     }
 
     run(page_sql, "main query", row_cap.has_value());
 
+    const idx_t drop_cols = (use_window_count && executor.columnCount() > 1) ? 1 : 0;
+    std::optional<int64_t> window_total_count;
+
     QueryResult result;
-    result.columns = executor.columnNames();
-    result.varying_types = executor.varyingJsonTypes();
+    result.columns = executor.columnNames(drop_cols);
+    result.varying_types = executor.varyingJsonTypes(drop_cols);
     const auto take = [&](idx_t max_rows, bool* more) {
         if (sink && sink->reset) {
             sink->reset();
         }
+        std::optional<int64_t>* total_capture = drop_cols > 0 ? &window_total_count : nullptr;
         if (sink) {
             result.streamed = true;
-            result.streamed_rows = QueryResult::streamResult(executor.result, max_rows, *sink, more);
+            result.streamed_rows =
+                QueryResult::streamResult(executor.result, max_rows, *sink, more, drop_cols, total_capture);
             return result.streamed_rows;
         }
-        result.data = executor.toJson(max_rows, more);
+        result.data = executor.toJson(max_rows, more, drop_cols, total_capture);
         return static_cast<idx_t>(result.data.size());
     };
 
@@ -2589,6 +2624,8 @@ static QueryResult RunPaginated(QueryExecutor& executor, const std::string& sql,
     }
     if (short_page) {
         result.total_count = window.offset + rows;
+    } else if (window_total_count.has_value()) {
+        result.total_count = *window_total_count;
     } else {
         // #242: on a DuckLake-cached endpoint the count cannot change until the
         // catalog does; reuse it while the catalog's snapshot id is unchanged.

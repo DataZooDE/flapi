@@ -576,8 +576,8 @@ Note: Log level will reset on server restart
 
 `flapii config log-level list` shows the levels (`debug`, `info`, `warning`
 or `warn`, `error`); anything else exits `1`. `flapii config log-level get`
-reports what the last `set` stored, not what the server started with: a server
-started with `--log-level warning` reports `Level: info` until the first `set`.
+reports the active server log level (including `--log-level`,
+`FLAPI_LOG_LEVEL`, and `log-level:` from `flapi.yaml`).
 
 ## 9. Metrics
 
@@ -846,7 +846,7 @@ Add `&target=cache` to check a cache's populate template the same way.
 | `reload /x` → `404 Endpoint not found` | The server never loaded that file | `flapii endpoints reload --file sqls/x.yaml` |
 | `error: unknown option '--endpoint'` from flapii | `--endpoint` belongs to the server's one-shot `flapi cache refresh` | flapii takes the path as an argument: `flapii cache refresh <path>` |
 | `flapi cache refresh` → `holds the DuckLake catalog lock` | A server has the file catalog open | Refresh through it: `flapii cache refresh <path>` |
-| `log-level get` says `info` on a `warning` server | `get` reports the last `set` | `set` once to align |
+| `log-level get` vs `--log-level` | `GET /api/v1/_config/log-level` returns the active startup level immediately | Update at runtime with `set <level>` |
 | `[DEP0169] DeprecationWarning: url.parse()` on stderr | Printed by older Node/CLI builds (`26.6.13`) | Upgrade to `26.11.26` |
 | `flapii --version` prints `26.11.26`, not the server's version | It is the CLI's own version | `flapii health` shows `server.version` |
 

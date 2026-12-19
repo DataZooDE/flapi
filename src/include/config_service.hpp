@@ -296,6 +296,7 @@ public:
     void setAuthSecretsRefreshCallback(AuthSecretsRefreshCallback cb) {
         auth_secrets_refresh_cb_ = std::move(cb);
     }
+    const std::string& currentLogLevel() const { return current_log_level_; }
     
     bool isEnabled() const { return enabled_; }
     bool validateToken(const crow::request& req) const;

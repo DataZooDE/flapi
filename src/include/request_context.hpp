@@ -31,6 +31,18 @@ struct EndpointConfig;
 // every traced request - measured in test_alloc_budget.cpp), const char* for the
 // closed enumerations, and a flat vector for audit params that is only populated
 // when audit is actually enabled.
+struct TrustedProxyRule {
+    bool is_ipv6 = false;
+    std::array<std::uint8_t, 16> network{};
+    std::uint8_t prefix_len = 0;
+};
+
+bool ParseTrustedProxyRule(std::string_view cidr, TrustedProxyRule& out, std::string* error = nullptr);
+bool IsTrustedProxyIp(std::string_view ip, const std::vector<TrustedProxyRule>& rules);
+std::string ResolveClientIp(std::string_view peer_ip,
+                            const std::vector<std::string_view>& xff_headers,
+                            const std::vector<TrustedProxyRule>& rules);
+
 struct RequestContext {
     // ---- identity ---------------------------------------------------------
     std::array<char, 20> request_id{};   // "req-" + 16 hex; ALWAYS server-minted
@@ -61,6 +73,7 @@ struct RequestContext {
     std::string route_template_storage;
     const char* http_method = "";        // crow::method_name() - static storage
     const char* auth_kind = "none";      // bounded enumeration
+    std::string client_ip;
     std::string principal = "anonymous";
     bool authenticated = false;          // true only after AuthMiddleware verifies credentials
     bool rate_limit_prechecked = false;  // pre-auth IP backstop already counted on this request

@@ -458,6 +458,16 @@ ConfigService::ConfigService(std::shared_ptr<ConfigManager> config_manager,
       doc_generator_(nullptr),
       enabled_(enabled),
       auth_token_(auth_token) {
+    if (config_manager) {
+        std::string initial_level = config_manager->getLogLevel();
+        if (initial_level == "warn") {
+            initial_level = "warning";
+        }
+        if (initial_level == "debug" || initial_level == "info" ||
+            initial_level == "warning" || initial_level == "error") {
+            current_log_level_ = std::move(initial_level);
+        }
+    }
     // A short token is accepted - REST and the flapi_* MCP tools must agree on
     // what authenticates, and refusing it on one transport only (as the MCP
     // tools did below 8 characters) just broke that tool set. Say it is weak

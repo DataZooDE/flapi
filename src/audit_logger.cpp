@@ -97,6 +97,9 @@ std::string AuditLogger::serialiseEvent(const AuditEvent& event) const {
         line["span_id"] = event.span_id;
     }
     line["principal"] = event.principal;
+    if (!event.client_ip.empty()) {
+        line["client_ip"] = event.client_ip;
+    }
     line["method"] = event.method;
     line["target"] = event.target;
     line["status"] = event.status;
@@ -129,6 +132,7 @@ AuditEvent auditEventFrom(const RequestContext& rc) {
     ev.trace_id = std::string(rc.traceIdView());
     ev.span_id = std::string(rc.spanIdView());
     ev.principal = rc.principal;
+    ev.client_ip = rc.client_ip;
     ev.method = rc.http_method;
     ev.target = std::string(rc.route_template);
     ev.row_count = rc.row_count;
