@@ -875,9 +875,14 @@ std::vector<MustacheVariable> CollectMustacheVariables(const std::string& body) 
         current = close + kDelimiterSize;
 
         std::size_t name_begin = idx;
+        bool html_escaped = false;
+        bool is_section = false;
         switch (body[idx]) {
             case '#':
             case '^':
+                name_begin = idx + 1;
+                is_section = true;
+                break;
             case '&':
                 name_begin = idx + 1;
                 break;
@@ -891,6 +896,7 @@ std::vector<MustacheVariable> CollectMustacheVariables(const std::string& body) 
             case '=':
                 continue;
             default:
+                html_escaped = true;
                 break;
         }
         std::string name = TrimSpaces(body, name_begin, close);
@@ -898,7 +904,14 @@ std::vector<MustacheVariable> CollectMustacheVariables(const std::string& body) 
             continue;
         }
         const auto at = ErrorAt(body, tag_start, "");
-        out.push_back(MustacheVariable{std::move(name), at.line, at.column});
+        MustacheVariable var;
+        var.name = std::move(name);
+        var.line = at.line;
+        var.column = at.column;
+        var.offset = tag_start;
+        var.html_escaped = html_escaped;
+        var.is_section = is_section;
+        out.push_back(std::move(var));
     }
     return out;
 }

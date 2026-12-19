@@ -50,6 +50,7 @@ A map of `name -> {init, properties, serialize-access}`. Recipes are in
 |---|---|---|
 | `duckdb.db_path` | in-memory | a file makes the DuckDB database (and a DuckLake cache inside it, if any) persistent |
 | `duckdb.default-extensions` | `[httpfs, ducklake, fts, json, postgres, sqlite, parquet]` | installed and loaded at startup; built-in `json`/`parquet` are skipped; `[]` = none; must be a list |
+| `duckdb.allow-unsigned-extensions` | `true` | passed to DuckDB `allow_unsigned_extensions` before opening; warns under `restricted` when `true`; set `false` to require signed extensions |
 | `duckdb.<any DuckDB setting>` | – | passed through, e.g. `threads`, `max_memory`, `access_mode`, `extension_directory`, `default_order` |
 
 ```text
@@ -129,7 +130,7 @@ Cache design is covered in `flapi-cache-design` and refresh tuning in `flapi-cac
 | `cors.reject-disallowed-origins` | `false` | `true`: a request with a non-listed `Origin` gets 403 before anything runs (preflights too); an empty `allow-origins` then allows no origin. No `Origin` header = unaffected |
 | `enforce-https.enabled` | `false` | serve TLS directly; needs `ssl-cert-file` and `ssl-key-file`; must be a map |
 | `duckdb-hardening.external-access` | `auto` | `auto` / `full` / `restricted`; `auto` = `restricted` when `--config` is remote. Restricted: templates reach only the config dir or URL prefix, `template.path`, the DuckLake `data-path`, `embed://` in a bundle and the lists below; DuckDB settings are locked; templates may not use `PRAGMA`, `ATTACH`, `INSTALL`/`LOAD`, `CREATE SECRET` or `SET GLOBAL`. **Top level**, not under `duckdb:` |
-| `duckdb-hardening.allowed-directories`, `.allowed-paths` | `[]` | extra prefixes / files under `restricted` (relative = working directory); they are writable too |
+| `duckdb-hardening.allowed-directories`, `.allowed-paths` | `[]` | extra prefixes / files under `restricted` (relative = working directory; add symlink target dirs if `data/` is a symlink pointing outside); they are writable too |
 
 ```yaml
 rate_limit:

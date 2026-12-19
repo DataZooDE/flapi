@@ -123,11 +123,12 @@ ducklake:
 
 ```bash
 flapi extensions install --config flapi.yaml --dir /opt/flapi/extensions   # what the config needs
-flapi extensions install --dir /opt/flapi/extensions httpfs parquet bigquery@community
+flapi extensions install --dir /opt/flapi/extensions httpfs parquet bigquery@community erpl@http://get.erpl.io
 FLAPI_EXTENSION_DIRECTORY=/opt/flapi/extensions FLAPI_EXTENSIONS_OFFLINE=1 flapi -c flapi.yaml
 ```
 
-- `--config` installs `duckdb.default-extensions` + every `INSTALL` in `connections.*.init`,
+- `--config` installs `duckdb.default-extensions` + every `INSTALL` in `connections.*.init`
+  (named repositories like `community` and HTTP(S) URL repositories like `FROM 'http://...'`),
   except the extensions built into flapi (`core_functions`, `parquet`, `json`, `icu`).
   The default directory is `FLAPI_EXTENSION_DIRECTORY`, then DuckDB's own default.
 - `FLAPI_EXTENSIONS_OFFLINE=1|true|yes` skips `INSTALL`, disables autoinstall, and turns a

@@ -3100,24 +3100,87 @@ crow::response TemplateHandler::expandTemplate(const crow::request& req, const s
                 
                 // 2. Validate variable references by creating template context
                 if (is_valid) {
+                    if (const auto syntax_err = CheckMustacheSyntax(template_content)) {
+                        crow::json::wvalue error;
+                        error["type"] = "mustache_syntax";
+                        error["message"] = FormatMustacheSyntaxError(*syntax_err, "");
+                        errors[errors.size()] = std::move(error);
+                        is_valid = false;
+                    }
+                }
+                if (is_valid) {
                     try {
                         std::map<std::string, std::string> context_params = params;
+                        addCacheTargetParams(config_manager_, db_manager_, *endpoint, context_params);
                         crow::mustache::context ctx = sql_processor->createTemplateContext(*endpoint, context_params);
-                        
-                        // Check if all variables in template are available in context
-                        // This is a simple check - we could enhance this with proper Mustache parsing
-                        std::regex var_regex(R"(\{\{([^}]+)\}\})");
-                        std::sregex_iterator iter(template_content.begin(), template_content.end(), var_regex);
-                        std::sregex_iterator end;
-                        
-                        for (; iter != end; ++iter) {
-                            std::string var_name = (*iter)[1].str();
-                            // Remove whitespace
-                            var_name.erase(std::remove_if(var_name.begin(), var_name.end(), ::isspace), var_name.end());
-                            
-                            // Check if variable exists in context (simplified check)
-                            std::string context_dump = ctx.dump();
-                            if (context_dump.find("\"" + var_name + "\"") == std::string::npos) {
+                        const auto ctx_json = crow::json::load(ctx.dump());
+
+                        std::set<std::string> known_params{"limit", "offset"};
+                        for (const auto& field : endpoint->request_fields) {
+                            known_params.insert(field.fieldName);
+                        }
+                        std::vector<std::string> path_names;
+                        RouteTranslator::translateRoutePath(endpoint->urlPath, path_names);
+                        known_params.insert(path_names.begin(), path_names.end());
+
+                        static const std::set<std::string> kKnownCacheFields{
+                            "catalog", "schema", "table", "schedule", "snapshotId",
+                            "snapshotTimestamp", "previousSnapshotId", "previousSnapshotTimestamp",
+                            "cursorColumn", "cursorType", "primaryKeys"
+                        };
+                        static const std::set<std::string> kKnownAuthFields{
+                            "username", "roles", "email", "type", "authenticated"
+                        };
+
+                        auto hasContextPath = [&](const std::string& dotted) -> bool {
+                            if (!ctx_json) {
+                                return false;
+                            }
+                            const crow::json::rvalue* cur = &ctx_json;
+                            std::size_t start = 0;
+                            while (start <= dotted.size()) {
+                                const auto dot = dotted.find('.', start);
+                                const std::string seg = dot == std::string::npos
+                                    ? dotted.substr(start)
+                                    : dotted.substr(start, dot - start);
+                                if (cur->t() != crow::json::type::Object || !cur->has(seg)) {
+                                    return false;
+                                }
+                                cur = &((*cur)[seg]);
+                                if (dot == std::string::npos) {
+                                    return true;
+                                }
+                                start = dot + 1;
+                            }
+                            return false;
+                        };
+
+                        std::set<std::string> reported_undefined;
+                        for (const auto& var : CollectMustacheVariables(template_content)) {
+                            const std::string& var_name = var.name;
+                            if (var_name == "." || reported_undefined.count(var_name) != 0) {
+                                continue;
+                            }
+                            bool defined = hasContextPath(var_name);
+                            if (!defined && var_name.rfind("params.", 0) == 0) {
+                                const std::string rest = var_name.substr(7);
+                                const std::string first = rest.substr(0, rest.find('.'));
+                                if (known_params.count(first) != 0 || params.count(first) != 0) {
+                                    defined = true;
+                                }
+                            } else if (!defined && var_name.rfind("cache.", 0) == 0 && endpoint->cache.enabled) {
+                                const std::string field = var_name.substr(6);
+                                if (kKnownCacheFields.count(field) != 0) {
+                                    defined = true;
+                                }
+                            } else if (!defined && var_name.rfind("auth.", 0) == 0) {
+                                const std::string field = var_name.substr(5);
+                                if (kKnownAuthFields.count(field) != 0) {
+                                    defined = true;
+                                }
+                            }
+                            if (!defined) {
+                                reported_undefined.insert(var_name);
                                 crow::json::wvalue warning;
                                 warning["type"] = "undefined_variable";
                                 warning["message"] = "Variable '" + var_name + "' may not be defined in context";

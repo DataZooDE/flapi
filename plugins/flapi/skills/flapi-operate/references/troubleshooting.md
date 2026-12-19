@@ -234,7 +234,7 @@ flapii metrics                             # arrow.active_streams, big endpoints
 Likely causes: no `max_memory` limit (DuckDB defaults to 80% of RAM); huge result sets
 materialised for JSON; many concurrent heavy queries; caches with many old snapshots.
 
-Fix: any key under `duckdb:` other than `db_path` and `default-extensions` is passed to DuckDB
+Fix: any key under `duckdb:` other than `db_path`, `default-extensions`, and `allow-unsigned-extensions` is passed to DuckDB
 as a setting, so `max_memory: 2GB` and `threads: 4` there are applied at startup (verified:
 `current_setting('max_memory')` reported `953.6 MiB` for `1GB`). Cap rows per request, set
 `cache.retention` and run `flapii cache gc <path>`.

@@ -5,6 +5,8 @@
 #include "route_translator.hpp"
 #include "request_context.hpp"
 #include "mustache_syntax_check.hpp"
+#include "prepared_template_rewriter.hpp"
+#include "sql_parameter_classifier.hpp"
 
 #include <set>
 #include <string_view>
@@ -214,6 +216,7 @@ ConfigManager& ConfigManager::operator=(ConfigManager&&) noexcept = default;
 void ConfigManager::loadConfig() {
     try {
         CROW_LOG_INFO << "Loading configuration file: " << PathSchemeUtils::RedactUrl(config_file.string());
+        load_warnings_.clear();
 
         // Under a restricted floor (#262, #266), refuse an http(s) remote config URL
         // carrying userinfo before even fetching it.
@@ -245,6 +248,11 @@ void ConfigManager::loadConfig() {
             throw std::runtime_error("Failed to parse config file: " + result.error_message);
         }
         config = result.node;
+        for (const auto& warning : result.warnings) {
+            if (std::find(load_warnings_.begin(), load_warnings_.end(), warning) == load_warnings_.end()) {
+                load_warnings_.push_back(warning);
+            }
+        }
 
         parseMainConfig();
 
@@ -716,6 +724,13 @@ void ConfigManager::parseDuckDBConfig() {
                 }
                 continue;
             }
+            if (key == "allow-unsigned-extensions" || key == "allow_unsigned_extensions") {
+                duckdb_config.allow_unsigned_extensions =
+                    safeGet<bool>(duckdb_node, key, "duckdb." + key, true);
+                CROW_LOG_DEBUG << "\tDuckDB Allow Unsigned Extensions: "
+                               << (duckdb_config.allow_unsigned_extensions ? "true" : "false");
+                continue;
+            }
             std::string value = setting.second.as<std::string>();
             if (key == "db_path") {
                 duckdb_config.db_path = value;
@@ -843,6 +858,17 @@ void ConfigManager::validateDuckDBHardeningPolicy() const {
         (duckdb_hardening_config.external_access == ExternalAccessMode::Auto && isRemoteConfig());
     if (!effective_restricted) {
         return;
+    }
+
+    if (duckdb_config.allow_unsigned_extensions) {
+        const std::string warning =
+            "duckdb.allow-unsigned-extensions is true while external-access is restricted; "
+            "unsigned extensions can still load if reachable. Set duckdb.allow-unsigned-extensions: false "
+            "to disallow unsigned DuckDB extensions.";
+        CROW_LOG_WARNING << warning;
+        if (std::find(load_warnings_.begin(), load_warnings_.end(), warning) == load_warnings_.end()) {
+            load_warnings_.push_back(warning);
+        }
     }
 
     const auto reject_if_http_userinfo = [](const std::string& url, const std::string& key_label,
@@ -1595,6 +1621,12 @@ void ConfigManager::loadEndpointConfig(const std::string& config_file) {
 
         // Add to endpoints list
         mutateEndpointsVoid([&](std::vector<EndpointConfig>& eps) { eps.push_back(endpoint); });
+
+        if (!endpoint.isMCPPrompt() && !endpoint.templateSource.empty()) {
+            for (const auto& warning : collectHtmlEscapingWarnings(endpoint, endpoint.templateSource)) {
+                CROW_LOG_WARNING << warning;
+            }
+        }
 
         // Log configuration summary
         CROW_LOG_DEBUG << "\t\tConfiguration loaded: " << endpoint.getShortDescription();
@@ -4369,6 +4401,72 @@ EndpointConfig ConfigManager::deserializeEndpointConfigFromYaml(const std::strin
     return config;
 }
 
+std::vector<std::string> ConfigManager::collectHtmlEscapingWarnings(const EndpointConfig& config,
+                                                                        const std::string& source) const {
+    std::vector<std::string> problems;
+    const std::filesystem::path as_is(source);
+    std::vector<std::filesystem::path> candidates{as_is};
+    if (!as_is.is_absolute() && !PathSchemeUtils::IsRemotePath(source)) {
+        candidates.push_back(std::filesystem::path(template_config.path) / as_is);
+    }
+    std::optional<std::string> text;
+    std::string label = source;
+    for (const auto& candidate : candidates) {
+        if ((text = ReadTemplateText(candidate.string()))) {
+            label = candidate.string();
+            break;
+        }
+    }
+    if (!text || CheckMustacheSyntax(*text)) {
+        return problems;
+    }
+    // Unquoted value-site `{{ params.x }}` tags are rewritten to prepared `?`
+    // placeholders and bound directly by DuckDB — Mustache never HTML-escapes them.
+    // Only warn on `{{ conn.* }}` or string-typed `{{ params.* }}` tags that stay
+    // in the rewritten template (e.g. inside quotes `'{{ params.x }}'`, sections, etc.).
+    const PreparedTemplateRewriter rewriter;
+    const SqlParameterClassifier classifier;
+    const auto rewritten = rewriter.rewrite(*text, config.request_fields, classifier);
+    auto isStringTypedField = [](const RequestFieldConfig& field) {
+        if (field.validators.empty()) {
+            return true;
+        }
+        for (const auto& v : field.validators) {
+            if (v.type == "string" || v.type == "email" || v.type == "uuid") {
+                return true;
+            }
+        }
+        return false;
+    };
+    std::set<std::string> reported;
+    for (const auto& variable : CollectMustacheVariables(rewritten.rewritten_template)) {
+        if (!variable.html_escaped) {
+            continue;
+        }
+        bool warn = false;
+        if (variable.name.rfind("conn.", 0) == 0) {
+            warn = true;
+        } else if (variable.name.rfind("params.", 0) == 0) {
+            const std::string rest = variable.name.substr(7);
+            const std::string first = rest.substr(0, rest.find('.'));
+            for (const auto& field : config.request_fields) {
+                if (field.fieldName == first && isStringTypedField(field)) {
+                    warn = true;
+                    break;
+                }
+            }
+        }
+        if (warn && reported.insert(variable.name).second) {
+            problems.push_back(
+                "Template " + label + ":" + std::to_string(variable.line) + ":" +
+                std::to_string(variable.column) + ": '{{" + variable.name +
+                "}}' HTML-escapes characters like quotes and '&'; use triple braces '{{{" +
+                variable.name + "}}}' instead unless HTML escaping is intended");
+        }
+    }
+    return problems;
+}
+
 // Validation
 ConfigManager::ValidationResult ConfigManager::validateEndpointConfig(const EndpointConfig& config) const {
     ValidationResult result;
@@ -4572,6 +4670,9 @@ ConfigManager::ValidationResult ConfigManager::validateEndpointConfig(const Endp
                 // parameters (and MCP tools that declare none), where the rest
                 // arrive as optional undeclared query parameters.
                 for (auto& problem : undeclaredParamWarnings(config.templateSource)) {
+                    result.warnings.push_back(std::move(problem));
+                }
+                for (auto& problem : collectHtmlEscapingWarnings(config, config.templateSource)) {
                     result.warnings.push_back(std::move(problem));
                 }
             }

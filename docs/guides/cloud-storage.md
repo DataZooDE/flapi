@@ -83,6 +83,10 @@ per line) at the root of `template.path`. See
 > in that file does not apply to this first read. Set `FLAPI_EXTENSION_DIRECTORY` (httpfs pre-installed there)
 > and `FLAPI_EXTENSIONS_OFFLINE=1` in the environment instead.
 
+> **Symlinked `data/` directories under `restricted`:** if a local `data/` directory inside the config or
+> working tree is a symlink pointing outside it, add the symlink's target directory to
+> `duckdb-hardening.allowed-directories` as well (DuckDB checks resolved target paths).
+
 > The alternative for immutable deployments is to bake the config tree into the
 > binary instead: see [self-packaging](./self-packaging.md). Choose cloud config
 > when you want to change configuration without redeploying, and self-packaging
