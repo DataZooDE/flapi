@@ -403,3 +403,39 @@ class TestMcpSseNotifications:
             finally:
                 stop_evt.set()
                 t.join(timeout=2)
+
+    def test_unauthenticated_delete_cannot_kill_authenticated_sse_stream(self, sse_auth_server):
+        token = _make_jwt()
+        init = _rpc(
+            sse_auth_server,
+            "initialize",
+            {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "sse", "version": "1"}},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert init.status_code == 200, init.text
+        sid = init.headers.get("Mcp-Session-Id")
+        assert sid
+
+        ev_q: queue.Queue = queue.Queue()
+        stop_evt = threading.Event()
+        t = _start_sse_reader(
+            f"{sse_auth_server}/mcp/jsonrpc",
+            {"Authorization": f"Bearer {token}", "Mcp-Session-Id": sid},
+            ev_q,
+            stop_evt,
+        )
+        try:
+            # Unauthenticated DELETE must fail with 401 and leave session/SSE alive.
+            r_del = requests.delete(
+                f"{sse_auth_server}/mcp/jsonrpc",
+                headers={"Mcp-Session-Id": sid},
+                timeout=5,
+            )
+            assert r_del.status_code == 401, r_del.text
+            assert "Bearer" in r_del.headers.get("WWW-Authenticate", "")
+            # Stream must still be alive (thread did not exit due to remote close).
+            time.sleep(0.15)
+            assert t.is_alive(), "SSE stream was killed by unauthenticated DELETE"
+        finally:
+            stop_evt.set()
+            t.join(timeout=2)

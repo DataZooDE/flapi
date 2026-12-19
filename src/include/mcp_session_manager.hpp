@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mcp_types.hpp"
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -13,6 +14,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 namespace flapi {
 
@@ -88,6 +90,7 @@ public:
 
     void setSSEKeepAliveInterval(std::chrono::milliseconds interval);
     std::chrono::milliseconds getSSEKeepAliveInterval() const;
+    std::uint64_t getDroppedSSEFrameCount() const;
 
 private:
     struct SSESubscriber {
@@ -111,6 +114,7 @@ private:
     SSESubscriberId next_sse_id_ = 1;
     bool sse_shutting_down_ = false;
     std::chrono::milliseconds sse_keepalive_interval_{kDefaultSSEKeepAliveInterval};
+    std::atomic<std::uint64_t> sse_dropped_frames_{0};
 
     std::thread expiry_thread_;
     std::mutex timer_mutex_;
@@ -122,8 +126,10 @@ private:
     std::string generateSessionId() const;
     bool isSessionExpired(const MCPSession& session) const;
     /// With sessions_mutex_ held: drop expired sessions, then the idlest ones,
-    /// until there is room for one more.
-    void makeRoomLocked();
+    /// until there is room for one more. Returns the removed session IDs so the
+    /// caller can close their SSE subscribers outside sessions_mutex_.
+    std::vector<std::string> makeRoomLocked();
+    static void closeSubscriber(const std::shared_ptr<SSESubscriber>& sub);
     void closeSubscribersForSession(const std::string& session_id);
     std::size_t pushFrameToSubscribers(const std::string& frame,
                                        const std::optional<std::string>& only_session_id,

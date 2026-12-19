@@ -223,6 +223,39 @@ class TestTasks:
             f"Expected {req_id} correlated with SQL error in server log:\n{log_text[-2000:]}"
         )
 
+    def test_dry_run_on_async_tool_runs_inline_without_task(self, server):
+        base, _ = server
+        r = requests.post(
+            f"{base}/mcp/jsonrpc",
+            headers=_headers("tools/call", "report"),
+            json={
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {"name": "report", "arguments": {"_dryRun": True}, "_meta": META_TASKS},
+            },
+            timeout=10,
+        )
+        assert r.status_code == 200, r.text
+        res = r.json()["result"]
+        assert res["resultType"] == "complete", res
+        assert "task" not in res, res
+        assert res["structuredContent"]["dry_run"] is True, res
+
+    def test_cancel_completed_task_reports_completed_status(self, server):
+        base, _ = server
+        r = _call(base, META_TASKS)
+        task_id = r.json()["result"]["task"]["taskId"]
+        assert _wait_status(base, task_id, "completed") is not None
+        c = requests.post(
+            f"{base}/mcp/jsonrpc",
+            headers=_headers("tasks/cancel"),
+            json={"jsonrpc": "2.0", "id": 100, "method": "tasks/cancel", "params": {"taskId": task_id, "_meta": META_TASKS}},
+            timeout=10,
+        )
+        assert c.status_code == 200, c.text
+        assert c.json()["result"]["status"] == "completed", c.text
+
 
 def _wait_status(base, task_id, want, tries=40):
     for _ in range(tries):

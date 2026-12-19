@@ -165,19 +165,26 @@ std::string MCPTaskManager::newTaskId() {
     return "task_" + oss.str();
 }
 
+bool MCPTaskManager::isTaskExpiredLocked(const Task& t, std::chrono::steady_clock::time_point now) {
+    if (t.ttl_ms <= 0 || t.status == Status::Working) {
+        return false;
+    }
+    // Terminal TTL runs from completion time (`finished_at`), falling back to
+    // `created_at` only for tasks recovered from persistence where `finished_at`
+    // is unset and `created_at` encodes age since last update.
+    const auto ref = (t.finished_at != std::chrono::steady_clock::time_point{})
+        ? t.finished_at
+        : t.created_at;
+    const auto age = std::chrono::duration_cast<std::chrono::milliseconds>(now - ref).count();
+    return age > t.ttl_ms;
+}
+
 void MCPTaskManager::sweepExpiredLocked() {
     const auto now = std::chrono::steady_clock::now();
     for (auto it = tasks_.begin(); it != tasks_.end();) {
-        const auto& t = it->second->task;
-        if (t.ttl_ms > 0) {
-            const auto age = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                 now - t.created_at).count();
-            // Reap terminal tasks past their TTL.
-            const bool terminal = t.status != Status::Working;
-            if (terminal && age > t.ttl_ms) {
-                it = tasks_.erase(it);
-                continue;
-            }
+        if (isTaskExpiredLocked(it->second->task, now)) {
+            it = tasks_.erase(it);
+            continue;
         }
         ++it;
     }
@@ -218,19 +225,54 @@ std::string MCPTaskManager::submit(const std::string& tool_name, const std::stri
 
     {
         std::unique_lock<std::mutex> lock(mu_);
+        if (stopping_) {
+            return "";
+        }
         sweepExpiredLocked();
-        if (queue_.size() >= queue_depth_) {
+        if (queue_.size() + pending_submits_ >= queue_depth_) {
             return "";  // backpressure
         }
+        ++pending_submits_;
     }
+
+    bool pending_released = false;
+    struct PendingGuard {
+        MCPTaskManager& mgr;
+        bool& released;
+        ~PendingGuard() {
+            if (!released) {
+                std::lock_guard<std::mutex> lock(mgr.mu_);
+                if (mgr.pending_submits_ > 0) {
+                    --mgr.pending_submits_;
+                }
+            }
+        }
+    } guard{*this, pending_released};
+
     // Persist the initial `working` row BEFORE the task becomes visible to a
     // worker. Otherwise a worker could dequeue, finish, and persist the terminal
     // state before this initial persist runs — clobbering it back to `working`.
     persistTask(entry->task);
+
+    bool rejected_on_stop = false;
     {
         std::unique_lock<std::mutex> lock(mu_);
-        tasks_[entry->task.task_id] = entry;
-        queue_.push_back(entry);
+        if (pending_submits_ > 0) {
+            --pending_submits_;
+        }
+        pending_released = true;
+        if (stopping_ || queue_.size() >= queue_depth_) {
+            rejected_on_stop = true;
+            entry->task.status = Status::Cancelled;
+            entry->task.error_message = stopping_ ? "server shutting down" : "queue full";
+        } else {
+            tasks_[entry->task.task_id] = entry;
+            queue_.push_back(entry);
+        }
+    }
+    if (rejected_on_stop) {
+        persistTask(entry->task);
+        return "";
     }
     cv_.notify_one();
     return entry->task.task_id;
@@ -279,6 +321,8 @@ void MCPTaskManager::workerLoop() {
             result = entry->work(entry->cancelled, set_interrupt);
         } catch (const std::exception& e) {
             error = e.what();
+        } catch (...) {
+            error = "Task execution failed with an unknown exception";
         }
 
         {
@@ -312,13 +356,9 @@ bool MCPTaskManager::get(const std::string& task_id, const std::string& principa
     // Enforce TTL on read too (not only during submit's sweep): a terminal task
     // past its TTL must not keep returning potentially sensitive results on an
     // otherwise idle server.
-    if (t.ttl_ms > 0 && t.status != Status::Working) {
-        const auto age = std::chrono::duration_cast<std::chrono::milliseconds>(
-                             std::chrono::steady_clock::now() - t.created_at).count();
-        if (age > t.ttl_ms) {
-            found = false;
-            return false;
-        }
+    if (isTaskExpiredLocked(t, std::chrono::steady_clock::now())) {
+        found = false;
+        return false;
     }
     found = true;
     // A taskId is a name, not a capability: re-check ownership on every poll.
@@ -339,9 +379,12 @@ bool MCPTaskManager::cancel(const std::string& task_id, const std::string& princ
             return false;
         }
         entry = it->second;
+        if (entry->task.status != Status::Working) {
+            return true;  // Already terminal; idempotent no-op.
+        }
         entry->cancelled.store(true);
         // Only a task whose work runs is asked why it may not stop at once.
-        if (entry->interrupt && entry->task.status == Status::Working) {
+        if (entry->interrupt) {
             on_cancel = entry->on_cancel;
         }
     }
