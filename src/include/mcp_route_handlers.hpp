@@ -345,11 +345,15 @@ private:
     std::shared_ptr<MCPClientCapabilitiesDetector> capabilities_detector_;
     std::unique_ptr<MCPToolHandler> tool_handler_;
     std::unique_ptr<MCPAuthHandler> auth_handler_;
+    struct SSEStreamRegistry {
+        mutable std::mutex mu;
+        std::condition_variable cv;
+        std::unordered_set<std::shared_ptr<SSEStreamBase>> active_streams;
+    };
+
     std::unique_ptr<ConfigToolAdapter> config_tool_adapter_;
     std::shared_ptr<std::atomic<bool>> alive_flag_;
-    mutable std::mutex sse_streams_mu_;
-    std::condition_variable sse_streams_cv_;
-    std::unordered_set<std::shared_ptr<SSEStreamBase>> active_sse_streams_;
+    std::shared_ptr<SSEStreamRegistry> sse_registry_;
     McpCallAuthorizer call_authorizer_;
     McpCallFinished call_finished_;
     McpAuthFailed auth_failed_;

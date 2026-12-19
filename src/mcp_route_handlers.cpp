@@ -401,6 +401,7 @@ MCPRouteHandlers::MCPRouteHandlers(std::shared_ptr<ConfigManager> config_manager
       session_manager_(session_manager), capabilities_detector_(capabilities_detector),
       config_tool_adapter_(std::move(config_tool_adapter)),
       alive_flag_(std::make_shared<std::atomic<bool>>(true)),
+      sse_registry_(std::make_shared<SSEStreamRegistry>()),
       port_(port)
 {
     CROW_LOG_INFO << "MCPRouteHandlers constructor called - initializing MCP server components";
@@ -531,15 +532,6 @@ const char* knownMcpMethodOrUnknown(const std::string& method) {
 
 namespace {
 
-using CrowTcpConnection = crow::Connection<
-    crow::SocketAdaptor,
-    flapi::FlapiApp,
-    RequestContextMiddleware,
-    FlapiCorsMiddleware,
-    crow::CORSHandler,
-    RateLimitMiddleware,
-    AuthMiddleware>;
-
 bool acceptsEventStream(const std::string& accept_header) {
     std::string lower;
     lower.reserve(accept_header.size());
@@ -554,7 +546,7 @@ class SSEConnectionStream final
       public std::enable_shared_from_this<SSEConnectionStream> {
 public:
     SSEConnectionStream(asio::io_context* io_ctx,
-                        std::shared_ptr<CrowTcpConnection> conn,
+                        std::shared_ptr<FlapiTcpConnection> conn,
                         crow::response* res,
                         std::shared_ptr<MCPSessionManager> session_manager,
                         std::function<void(const std::shared_ptr<MCPRouteHandlers::SSEStreamBase>&)> on_closed)
@@ -756,7 +748,7 @@ private:
     }
 
     asio::io_context* io_ctx_;
-    std::shared_ptr<CrowTcpConnection> conn_;
+    std::shared_ptr<FlapiTcpConnection> conn_;
     crow::response* res_;
     std::shared_ptr<MCPSessionManager> session_manager_;
     MCPSessionManager::SSESubscriberId sub_id_ = 0;
@@ -782,20 +774,23 @@ void MCPRouteHandlers::shutdown() {
     if (session_manager_) {
         session_manager_->shutdownSSE();
     }
+    if (!sse_registry_) {
+        return;
+    }
     std::vector<std::shared_ptr<SSEStreamBase>> snapshot;
     {
-        std::lock_guard<std::mutex> lock(sse_streams_mu_);
-        snapshot.reserve(active_sse_streams_.size());
-        for (const auto& s : active_sse_streams_) {
+        std::lock_guard<std::mutex> lock(sse_registry_->mu);
+        snapshot.reserve(sse_registry_->active_streams.size());
+        for (const auto& s : sse_registry_->active_streams) {
             snapshot.push_back(s);
         }
     }
     for (const auto& s : snapshot) {
         s->requestClose();
     }
-    std::unique_lock<std::mutex> lock(sse_streams_mu_);
-    sse_streams_cv_.wait_for(lock, std::chrono::milliseconds(1000), [&] {
-        return active_sse_streams_.empty();
+    std::unique_lock<std::mutex> lock(sse_registry_->mu);
+    sse_registry_->cv.wait_for(lock, std::chrono::milliseconds(1000), [&] {
+        return sse_registry_->active_streams.empty();
     });
 }
 
@@ -1123,7 +1118,7 @@ void MCPRouteHandlers::registerRoutes(flapi::FlapiApp& app, int port, bool servi
             return;
         }
 
-        auto conn = std::static_pointer_cast<CrowTcpConnection>(res.connection_keepalive);
+        auto conn = std::static_pointer_cast<FlapiTcpConnection>(res.connection_keepalive);
         std::ostringstream hdr;
         hdr << "HTTP/1.1 200 OK\r\n"
             << "Content-Type: text/event-stream\r\n"
@@ -1146,28 +1141,32 @@ void MCPRouteHandlers::registerRoutes(flapi::FlapiApp& app, int port, bool servi
         }
         hdr << "\r\n: connected\n\n";
 
+        auto registry = sse_registry_;
         auto stream = std::make_shared<SSEConnectionStream>(
             req.io_context,
             std::move(conn),
             &res,
             session_manager_,
-            [this](const std::shared_ptr<SSEStreamBase>& finished) {
-                std::lock_guard<std::mutex> lock(sse_streams_mu_);
-                active_sse_streams_.erase(finished);
-                if (active_sse_streams_.empty()) {
-                    sse_streams_cv_.notify_all();
+            [registry](const std::shared_ptr<SSEStreamBase>& finished) {
+                if (!registry) {
+                    return;
+                }
+                std::lock_guard<std::mutex> lock(registry->mu);
+                registry->active_streams.erase(finished);
+                if (registry->active_streams.empty()) {
+                    registry->cv.notify_all();
                 }
             });
 
         {
-            std::lock_guard<std::mutex> lock(sse_streams_mu_);
-            active_sse_streams_.insert(stream);
+            std::lock_guard<std::mutex> lock(registry->mu);
+            registry->active_streams.insert(stream);
         }
 
         if (!stream->start(session_id.value_or(""), hdr.str())) {
             {
-                std::lock_guard<std::mutex> lock(sse_streams_mu_);
-                active_sse_streams_.erase(stream);
+                std::lock_guard<std::mutex> lock(registry->mu);
+                registry->active_streams.erase(stream);
             }
             res = crow::response(503, "Server is shutting down");
             res.set_header("Content-Type", "text/plain");
