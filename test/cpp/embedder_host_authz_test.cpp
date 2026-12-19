@@ -1598,3 +1598,43 @@ TEST_CASE("SSE connect, abrupt client disconnect, and shutdown stress (V-01, V-0
         ::close(fds[i]);
     }
 }
+
+TEST_CASE("GET /mcp/jsonrpc Accept header MIME parsing for SSE (acceptsEventStream)", "[embedder][mcp][sse]") {
+    Fixture fx;
+    Served served(fx.config.configPath(), Embedder::Options{});
+
+    // Because MCP auth is enabled and no Authorization header is sent:
+    //   accepted MIME -> 401 Unauthorized (passed acceptsEventStream check)
+    //   rejected MIME -> 405 Method Not Allowed (rejected by acceptsEventStream)
+    auto get_status = [&](const std::string& accept_header, bool send_header = true) {
+        std::string req = "GET /mcp/jsonrpc HTTP/1.1\r\nHost: 127.0.0.1\r\n";
+        if (send_header) {
+            req += "Accept: " + accept_header + "\r\n";
+        }
+        req += "Connection: close\r\n\r\n";
+        return parseRawStatus(rawHttpExchange(served.port, req));
+    };
+
+    SECTION("accepts valid text/event-stream media ranges") {
+        CHECK(get_status("text/event-stream") == 401);
+        CHECK(get_status("text/event-stream;q=0.9") == 401);
+        CHECK(get_status("TEXT/EVENT-STREAM") == 401);
+        CHECK(get_status("application/json, text/event-stream") == 401);
+        CHECK(get_status("application/json, Text/Event-Stream; q=0.5") == 401);
+        CHECK(get_status("text/event-stream;charset=utf-8;q=0.8") == 401);
+    }
+
+    SECTION("rejects missing, non-SSE, wildcard, q=0, and prefix-matching media types") {
+        CHECK(get_status("", false) == 405);
+        CHECK(get_status("") == 405);
+        CHECK(get_status("application/json") == 405);
+        // MCP Streamable HTTP requires explicit text/event-stream on GET
+        // (verified by test_get_without_sse_accept_returns_405 in integration tests).
+        CHECK(get_status("*/*") == 405);
+        CHECK(get_status("text/event-stream;q=0") == 405);
+        CHECK(get_status("text/event-stream; q=0.0") == 405);
+        CHECK(get_status("text/event-stream; q=0.000") == 405);
+        CHECK(get_status("text/event-stream-extra") == 405);
+        CHECK(get_status("application/json, text/event-stream;q=0") == 405);
+    }
+}

@@ -377,5 +377,188 @@ TEST_CASE("MCPTaskManager: non-std::exception in work does not terminate process
     REQUIRE(WEXITSTATUS(status) == 0);
 }
 
+TEST_CASE("MCPTaskManager: workers=0 clamps to 1 and shutdown is idempotent", "[mcp][tasks]") {
+    MCPTaskManager m(0, 4);
+    auto id = m.submit("t", "alice", 60000, 100,
+                       [](const std::atomic<bool>&, const MCPTaskManager::SetInterrupt&) {
+                           return std::string("{\"ok\":1}");
+                       });
+    REQUIRE_FALSE(id.empty());
+    REQUIRE(waitFor(m, id, "alice", Status::Completed));
+    m.shutdown();
+    m.shutdown();  // second call is a safe no-op
+    auto after_stop = m.submit("t", "alice", 60000, 100,
+                               [](const std::atomic<bool>&, const MCPTaskManager::SetInterrupt&) {
+                                   return std::string("{}");
+                               });
+    REQUIRE(after_stop.empty());
+}
+
+TEST_CASE("MCPTaskManager: persistence recovery, quote escaping, and error resilience", "[mcp][tasks]") {
+    SECTION("recoverTasks handles all statuses, skips empty id, and ages TTL from updated_at_ms") {
+        const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        std::vector<std::string> statements;
+        auto sql_exec = [&](const std::string& sql) -> std::vector<std::map<std::string, std::string>> {
+            statements.push_back(sql);
+            if (sql.rfind("SELECT", 0) == 0) {
+                return {
+                    {{"task_id", "t_done"}, {"tool_name", "tool'a"}, {"principal", "al'ice"},
+                     {"status", "completed"}, {"ttl_ms", "60000"}, {"poll_interval_ms", "50"},
+                     {"result_json", R"({"v":"o'k"})"}, {"error_message", ""},
+                     {"updated_at_ms", std::to_string(now_ms)}},
+                    {{"task_id", "t_fail"}, {"tool_name", "tb"}, {"principal", "alice"},
+                     {"status", "failed"}, {"ttl_ms", "60000"}, {"poll_interval_ms", "50"},
+                     {"result_json", ""}, {"error_message", "server restarted"},
+                     {"updated_at_ms", std::to_string(now_ms)}},
+                    {{"task_id", "t_cancel"}, {"tool_name", "tc"}, {"principal", "alice"},
+                     {"status", "cancelled"}, {"ttl_ms", "60000"}, {"poll_interval_ms", "50"},
+                     {"result_json", ""}, {"error_message", ""},
+                     {"updated_at_ms", std::to_string(now_ms)}},
+                    {{"task_id", "t_unknown_status"}, {"tool_name", "td"}, {"principal", "alice"},
+                     {"status", "working"}, {"ttl_ms", "0"}, {"poll_interval_ms", "10"},
+                     {"result_json", ""}, {"error_message", ""},
+                     {"updated_at_ms", "0"}},
+                    {{"task_id", "t_expired"}, {"tool_name", "te"}, {"principal", "alice"},
+                     {"status", "completed"}, {"ttl_ms", "50"}, {"poll_interval_ms", "10"},
+                     {"result_json", "{}"}, {"error_message", ""},
+                     {"updated_at_ms", std::to_string(now_ms - 5000)}},
+                    {{"task_id", ""}, {"tool_name", "skip"}, {"principal", "alice"},
+                     {"status", "completed"}, {"ttl_ms", "60000"}},
+                };
+            }
+            return {};
+        };
+
+        MCPTaskManager m(1, 4, sql_exec);
+        MCPTaskManager::Task t;
+        bool found = false;
+        REQUIRE(m.get("t_done", "al'ice", t, found));
+        CHECK(t.status == Status::Completed);
+        CHECK(t.result_json == R"({"v":"o'k"})");
+
+        REQUIRE(m.get("t_fail", "alice", t, found));
+        CHECK(t.status == Status::Failed);
+        CHECK(t.error_message == "server restarted");
+
+        REQUIRE(m.get("t_cancel", "alice", t, found));
+        CHECK(t.status == Status::Cancelled);
+
+        REQUIRE(m.get("t_unknown_status", "alice", t, found));
+        CHECK(t.status == Status::Working);
+
+        // Aged by updated_at_ms: expired on read immediately.
+        REQUIRE_FALSE(m.get("t_expired", "alice", t, found));
+        REQUIRE_FALSE(found);
+
+        // Single quotes in submitted task fields are SQL-escaped in INSERT.
+        auto id = m.submit("it's", "bob's", 60000, 100,
+                           [](const std::atomic<bool>&, const MCPTaskManager::SetInterrupt&) {
+                               return std::string(R"({"x":"a'b"})");
+                           });
+        REQUIRE(waitFor(m, id, "bob's", Status::Completed));
+        bool saw_escaped = false;
+        for (const auto& s : statements) {
+            if (s.find("it''s") != std::string::npos && s.find("bob''s") != std::string::npos) {
+                saw_escaped = true;
+            }
+        }
+        CHECK(saw_escaped);
+    }
+
+    SECTION("exceptions in recoverTasks and persistTask do not break task execution") {
+        auto failing_sql = [](const std::string&) -> std::vector<std::map<std::string, std::string>> {
+            throw std::runtime_error("db unavailable");
+        };
+        MCPTaskManager m(1, 4, failing_sql);
+        auto id = m.submit("tool", "alice", 60000, 100,
+                           [](const std::atomic<bool>&, const MCPTaskManager::SetInterrupt&) {
+                               return std::string("{\"ok\":true}");
+                           });
+        REQUIRE_FALSE(id.empty());
+        REQUIRE(waitFor(m, id, "alice", Status::Completed));
+    }
+}
+
+TEST_CASE("MCPTaskManager: on_cancel exceptions on a running task are swallowed", "[mcp][tasks]") {
+    for (bool throw_std : {true, false}) {
+        INFO("throw_std=" << throw_std);
+        MCPTaskManager m(1, 4);
+        std::atomic<bool> interrupted{false};
+        std::atomic<bool> hook_ready{false};
+        auto id = m.submit(
+            "tool", "alice", 60000, 100,
+            [&](const std::atomic<bool>&, const MCPTaskManager::SetInterrupt& set_interrupt) {
+                set_interrupt([&interrupted]() { interrupted.store(true); });
+                hook_ready.store(true);
+                while (!interrupted.load()) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+                return std::string("{}");
+            },
+            [throw_std]() -> std::string {
+                if (throw_std) {
+                    throw std::runtime_error("on_cancel std error");
+                }
+                throw 99;
+            });
+        for (int i = 0; i < 200 && !hook_ready.load(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        REQUIRE(hook_ready.load());
+        REQUIRE(m.cancel(id, "alice"));
+        REQUIRE(waitFor(m, id, "alice", Status::Cancelled));
+        CHECK(interrupted.load());
+    }
+}
+
+TEST_CASE("MCPTaskManager: cancel unknown id returns false and submit sweeps expired tasks", "[mcp][tasks]") {
+    MCPTaskManager m(1, 1);
+    REQUIRE_FALSE(m.cancel("task_does_not_exist", "alice"));
+
+    auto id1 = m.submit("t", "alice", /*ttl_ms=*/20, 10,
+                        [](const std::atomic<bool>&, const MCPTaskManager::SetInterrupt&) {
+                            return std::string("{\"n\":1}");
+                        });
+    REQUIRE(waitFor(m, id1, "alice", Status::Completed));
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+
+    // Submitting a new task sweeps the expired terminal entry.
+    auto id2 = m.submit("t", "alice", 60000, 10,
+                        [](const std::atomic<bool>&, const MCPTaskManager::SetInterrupt&) {
+                            return std::string("{\"n\":2}");
+                        });
+    REQUIRE(waitFor(m, id2, "alice", Status::Completed));
+    MCPTaskManager::Task t;
+    bool found = false;
+    REQUIRE_FALSE(m.get(id1, "alice", t, found));
+    REQUIRE_FALSE(found);
+}
+
+TEST_CASE("MCPTaskManager: shutdown fires preemptive interrupt on a running task", "[mcp][tasks]") {
+    std::atomic<bool> interrupted{false};
+    std::atomic<bool> hook_ready{false};
+    {
+        MCPTaskManager m(1, 4);
+        auto id = m.submit(
+            "slow", "alice", 60000, 100,
+            [&](const std::atomic<bool>&, const MCPTaskManager::SetInterrupt& set_interrupt) {
+                set_interrupt([&interrupted]() { interrupted.store(true); });
+                hook_ready.store(true);
+                while (!interrupted.load()) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+                return std::string("{}");
+            });
+        REQUIRE_FALSE(id.empty());
+        for (int i = 0; i < 200 && !hook_ready.load(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        REQUIRE(hook_ready.load());
+        m.shutdown();
+    }
+    CHECK(interrupted.load());
+}
+
 } // namespace test
 } // namespace flapi

@@ -703,3 +703,163 @@ TEST_CASE("OIDCAuthHandler::getClientCredentialsToken percent-encodes form param
     CHECK(captured_body.find("&extra=1") == std::string::npos);
     CHECK(captured_body.find("&scope=evil") == std::string::npos);
 }
+
+TEST_CASE("OIDCAuthHandler validates error branches, metadata, claims, and client credentials errors",
+          "[oidc][claims][hardening]") {
+    Pkey k1(EVP_EC_gen("P-256"));
+    CountingJwksServer server(jwks(ecJwk(k1.p, "k1", "P-256", 32)));
+
+    auto cache = std::make_shared<OIDCIssuerCache>(24);
+    OIDCProviderMetadata meta;
+    meta.issuer = "https://issuer.example.com";
+    meta.jwks_uri = server.url();
+    cache->metadata = meta;
+
+    OIDCAuthHandler::Config cfg;
+    cfg.issuer_url = "https://issuer.example.com";
+    cfg.client_id = "my-client";
+    cfg.role_claim_path = "realm_access.roles";
+    cfg.verify_expiration = true;
+    cfg.clock_skew_seconds = 60;
+
+    std::vector<std::string> errors;
+    OIDCAuthHandler handler(cfg, cache);
+    handler.setErrorCallback([&](const std::string& msg) { errors.push_back(msg); });
+
+    const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                         std::chrono::system_clock::now().time_since_epoch()).count();
+    const std::string hdr = R"({"alg":"ES256","typ":"JWT","kid":"k1"})";
+
+    SECTION("accepts Bearer prefix and extracts email, email_verified, name, jti, nested roles, and single-string groups") {
+        const std::string payload =
+            R"({"iss":"https://issuer.example.com","sub":"u1","aud":["other","my-client"],)"
+            R"("email":"u1@example.com","email_verified":true,"name":"Alice Smith","jti":"jti-9",)"
+            R"("realm_access":{"roles":["admin",123,"viewer"]},"groups":"eng",)"
+            R"("iat":)" + std::to_string(now) +
+            R"(,"exp":)" + std::to_string(now + 600) + "}";
+        const std::string token = "Bearer " + signEs256Jwt(k1.p, hdr, payload);
+        auto claims = handler.validateToken(token);
+        REQUIRE(claims.has_value());
+        CHECK(claims->subject == "u1");
+        CHECK(claims->email == "u1@example.com");
+        CHECK(claims->email_verified);
+        CHECK(claims->name == "Alice Smith");
+        CHECK(claims->jti == "jti-9");
+        CHECK(claims->roles == std::vector<std::string>{"admin", "viewer"});
+        CHECK(claims->groups == std::vector<std::string>{"eng"});
+        CHECK(handler.refreshJWKS());
+    }
+
+    SECTION("rejects malformed header, disallowed alg, missing kid, non-canonical sig, and bad signature") {
+        CHECK_FALSE(handler.validateToken("not-a-jwt").has_value());
+        CHECK_FALSE(handler.validateToken(signEs256Jwt(k1.p, R"({"typ":"JWT","kid":"k1"})", R"({})")).has_value());
+        CHECK_FALSE(handler.validateToken(signEs256Jwt(k1.p, R"({"alg":"none","kid":"k1"})", R"({})")).has_value());
+        CHECK_FALSE(handler.validateToken(signEs256Jwt(k1.p, R"({"alg":"HS256","kid":"k1"})", R"({})")).has_value());
+        CHECK_FALSE(handler.validateToken(signEs256Jwt(k1.p, R"({"alg":"ES256"})", R"({})")).has_value());
+
+        // Non-canonical padded signature
+        const std::string good_tok = signEs256Jwt(k1.p, hdr, R"({"iss":"https://issuer.example.com","sub":"u1"})");
+        CHECK_FALSE(handler.validateToken(good_tok + "=").has_value());
+
+        // Flipped payload breaks signature
+        const std::string bad_sig_tok = good_tok.substr(0, good_tok.rfind('.') + 1) + b64url(std::string(64, '\x55'));
+        CHECK_FALSE(handler.validateToken(bad_sig_tok).has_value());
+        CHECK_FALSE(errors.empty());
+    }
+
+    SECTION("rejects missing/mismatched iss, bad aud, missing/expired/invalid exp/nbf/iat") {
+        const std::string no_iss = R"({"sub":"u1","aud":"my-client","exp":)" + std::to_string(now + 600) + "}";
+        CHECK_FALSE(handler.validateToken(signEs256Jwt(k1.p, hdr, no_iss)).has_value());
+
+        const std::string wrong_iss =
+            R"({"iss":"https://evil.example","sub":"u1","aud":"my-client","exp":)" + std::to_string(now + 600) + "}";
+        CHECK_FALSE(handler.validateToken(signEs256Jwt(k1.p, hdr, wrong_iss)).has_value());
+
+        const std::string wrong_aud =
+            R"({"iss":"https://issuer.example.com","sub":"u1","aud":"other","exp":)" + std::to_string(now + 600) + "}";
+        CHECK_FALSE(handler.validateToken(signEs256Jwt(k1.p, hdr, wrong_aud)).has_value());
+
+        const std::string no_exp = R"({"iss":"https://issuer.example.com","sub":"u1","aud":"my-client"})";
+        CHECK_FALSE(handler.validateToken(signEs256Jwt(k1.p, hdr, no_exp)).has_value());
+
+        const std::string str_exp =
+            R"({"iss":"https://issuer.example.com","sub":"u1","aud":"my-client","exp":"soon"})";
+        CHECK_FALSE(handler.validateToken(signEs256Jwt(k1.p, hdr, str_exp)).has_value());
+
+        const std::string neg_exp =
+            R"({"iss":"https://issuer.example.com","sub":"u1","aud":"my-client","exp":-5})";
+        CHECK_FALSE(handler.validateToken(signEs256Jwt(k1.p, hdr, neg_exp)).has_value());
+
+        const std::string expired =
+            R"({"iss":"https://issuer.example.com","sub":"u1","aud":"my-client","exp":)" + std::to_string(now - 600) + "}";
+        CHECK_FALSE(handler.validateToken(signEs256Jwt(k1.p, hdr, expired)).has_value());
+
+        const std::string bad_nbf =
+            R"({"iss":"https://issuer.example.com","sub":"u1","aud":"my-client","nbf":"bad","exp":)" +
+            std::to_string(now + 600) + "}";
+        CHECK_FALSE(handler.validateToken(signEs256Jwt(k1.p, hdr, bad_nbf)).has_value());
+
+        const std::string bad_iat =
+            R"({"iss":"https://issuer.example.com","sub":"u1","aud":"my-client","iat":"bad","exp":)" +
+            std::to_string(now + 600) + "}";
+        CHECK_FALSE(handler.validateToken(signEs256Jwt(k1.p, hdr, bad_iat)).has_value());
+
+        // email_verified: false & missing sub & non-object nested role_claim_path
+        const std::string ev_false =
+            R"({"iss":"https://issuer.example.com","sub":"u1","aud":"my-client",)"
+            R"("email_verified":false,"realm_access":"flat","groups":42,"exp":)" +
+            std::to_string(now + 600) + "}";
+        auto claims = handler.validateToken(signEs256Jwt(k1.p, hdr, ev_false));
+        REQUIRE(claims.has_value());
+        CHECK_FALSE(claims->email_verified);
+        CHECK(claims->roles.empty());
+        CHECK(claims->groups.empty());
+    }
+
+    SECTION("validateToken fails cleanly when discovery metadata is unavailable") {
+        OIDCAuthHandler::Config unreachable;
+        unreachable.issuer_url = "http://127.0.0.1:9/no-discovery";
+        OIDCAuthHandler h(unreachable);
+        const std::string tok = signEs256Jwt(k1.p, hdr, R"({"iss":"http://127.0.0.1:9/no-discovery","sub":"u1"})");
+        CHECK_FALSE(h.validateToken(tok).has_value());
+        CHECK_FALSE(h.refreshJWKS());
+    }
+
+    SECTION("getClientCredentialsToken and refreshAccessToken error paths") {
+        OIDCAuthHandler::Config cc_cfg;
+        cc_cfg.issuer_url = "http://127.0.0.1:9/no-discovery";
+        OIDCAuthHandler h(cc_cfg);
+        // Missing client credentials
+        CHECK_FALSE(h.getClientCredentialsToken().has_value());
+        // Empty refresh token
+        CHECK_FALSE(h.refreshAccessToken("").has_value());
+        // Refresh tokens disabled
+        CHECK_FALSE(h.refreshAccessToken("rt-123").has_value());
+
+        cc_cfg.client_id = "cid";
+        cc_cfg.client_secret = "csec";
+        cc_cfg.enable_client_credentials = false;
+        cc_cfg.enable_refresh_tokens = true;
+        OIDCAuthHandler h2(cc_cfg);
+        CHECK_FALSE(h2.getClientCredentialsToken().has_value());
+        CHECK_FALSE(h2.refreshAccessToken("rt-123").has_value());
+
+        // Enabled but missing token_endpoint in metadata
+        cc_cfg.enable_client_credentials = true;
+        OIDCAuthHandler h3(cc_cfg, cache);  // cache->metadata.token_endpoint is empty
+        CHECK_FALSE(h3.getClientCredentialsToken().has_value());
+    }
+
+    SECTION("validateAudience passes when neither allowed_audiences nor client_id is set") {
+        OIDCAuthHandler::Config open_cfg;
+        open_cfg.issuer_url = "https://issuer.example.com";
+        OIDCAuthHandler h(open_cfg, cache);
+        OIDCTokenClaims c;
+        CHECK(h.validateAudience(c));
+    }
+
+    SECTION("isTokenNotYetValid returns false when not_before is unset") {
+        OIDCTokenClaims c;
+        CHECK_FALSE(handler.isTokenNotYetValid(c));
+    }
+}

@@ -4,7 +4,14 @@
 #include <set>
 #include <thread>
 
+#include <crow/http_request.h>
+#include <crow/utility.h>
+#include <jwt-cpp/jwt.h>
+
+#include "mcp_auth_handler.hpp"
+#include "mcp_client_capabilities.hpp"
 #include "mcp_session_manager.hpp"
+#include "test_utils.hpp"
 
 using namespace std::chrono_literals;
 
@@ -259,6 +266,271 @@ TEST_CASE("MCPSessionManager: SSE framing escapes control chars and prevents new
     // Control chars in method must be JSON-escaped (\u0001), not dropped.
     REQUIRE(data_payload.find("\\u0001") != std::string::npos);
     REQUIRE(data_payload.find("\\u001f") != std::string::npos);
+}
+
+TEST_CASE("MCPClientCapabilitiesDetector: detects capabilities, protocols, and MCP Apps extension",
+          "[mcp][capabilities]") {
+    SECTION("non-object or empty initialize params yield defaults") {
+        auto from_null = MCPClientCapabilitiesDetector::detectFromInitialize(crow::json::wvalue());
+        CHECK_FALSE(MCPClientCapabilitiesDetector::supportsSampling(from_null));
+        CHECK_FALSE(MCPClientCapabilitiesDetector::supportsRoots(from_null));
+        CHECK_FALSE(MCPClientCapabilitiesDetector::supportsLogging(from_null));
+        CHECK_FALSE(MCPClientCapabilitiesDetector::supportsMcpApp(from_null));
+        CHECK(MCPClientCapabilitiesDetector::getSupportedProtocols(from_null).empty());
+
+        crow::json::wvalue non_obj_caps;
+        non_obj_caps["capabilities"] = "invalid";
+        auto from_bad = MCPClientCapabilitiesDetector::detectFromInitialize(non_obj_caps);
+        CHECK_FALSE(MCPClientCapabilitiesDetector::supportsSampling(from_bad));
+    }
+
+    SECTION("extracts sampling, roots, supportedProtocols, and MCP Apps UI extension") {
+        crow::json::wvalue params;
+        params["capabilities"]["sampling"] = true;
+        params["capabilities"]["roots"] = false;
+        params["capabilities"]["custom"]["supportedProtocols"] = crow::json::wvalue::list();
+        params["capabilities"]["custom"]["supportedProtocols"][0] = "2025-11-25";
+        params["capabilities"]["custom"]["supportedProtocols"][1] = "2026-07-28";
+        params["capabilities"]["custom"]["supportedProtocols"][2] = 123;  // non-string skipped
+        params["capabilities"]["other"] = "not-an-object";
+        params["capabilities"]["extensions"]["io.modelcontextprotocol/ui"]["mimeTypes"] =
+            crow::json::wvalue::list();
+        params["capabilities"]["extensions"]["io.modelcontextprotocol/ui"]["mimeTypes"][0] = "text/plain";
+        params["capabilities"]["extensions"]["io.modelcontextprotocol/ui"]["mimeTypes"][1] =
+            "text/html;profile=mcp-app";
+
+        auto caps = MCPClientCapabilitiesDetector::detectFromInitialize(params);
+        CHECK(MCPClientCapabilitiesDetector::supportsSampling(caps));
+        CHECK_FALSE(MCPClientCapabilitiesDetector::supportsRoots(caps));
+        CHECK(MCPClientCapabilitiesDetector::supportsMcpApp(caps));
+        auto protocols = MCPClientCapabilitiesDetector::getSupportedProtocols(caps);
+        REQUIRE(protocols.size() == 2);
+        CHECK(protocols[0].find("2025-11-25") != std::string::npos);
+        CHECK(protocols[1].find("2026-07-28") != std::string::npos);
+    }
+
+    SECTION("hasMcpAppExtension rejects malformed or missing structures") {
+        CHECK_FALSE(MCPClientCapabilitiesDetector::hasMcpAppExtension(crow::json::load("null")));
+        CHECK_FALSE(MCPClientCapabilitiesDetector::hasMcpAppExtension(crow::json::load("[]")));
+        CHECK_FALSE(MCPClientCapabilitiesDetector::hasMcpAppExtension(crow::json::load("{}")));
+        CHECK_FALSE(MCPClientCapabilitiesDetector::hasMcpAppExtension(crow::json::load(R"({"extensions":"bad"})")));
+        CHECK_FALSE(MCPClientCapabilitiesDetector::hasMcpAppExtension(crow::json::load(R"({"extensions":{}})")));
+        CHECK_FALSE(MCPClientCapabilitiesDetector::hasMcpAppExtension(
+            crow::json::load(R"({"extensions":{"io.modelcontextprotocol/ui":"bad"}})")));
+        CHECK_FALSE(MCPClientCapabilitiesDetector::hasMcpAppExtension(
+            crow::json::load(R"({"extensions":{"io.modelcontextprotocol/ui":{}}})")));
+        CHECK_FALSE(MCPClientCapabilitiesDetector::hasMcpAppExtension(
+            crow::json::load(R"({"extensions":{"io.modelcontextprotocol/ui":{"mimeTypes":"bad"}}})")));
+        CHECK_FALSE(MCPClientCapabilitiesDetector::hasMcpAppExtension(
+            crow::json::load(R"({"extensions":{"io.modelcontextprotocol/ui":{"mimeTypes":[42,"text/html"]}}})")));
+        CHECK(MCPClientCapabilitiesDetector::hasMcpAppExtension(
+            crow::json::load(R"({"extensions":{"io.modelcontextprotocol/ui":{"mimeTypes":["text/html;profile=mcp-app"]}}})")));
+    }
+}
+
+TEST_CASE("MCPAuthHandler: disabled, unknown type, method overrides, and error branches",
+          "[mcp][auth]") {
+    SECTION("auth disabled returns nullopt and never requires auth") {
+        const std::string yaml = R"(
+project-name: mcp-auth-disabled
+template:
+  path: ./sqls
+connections:
+  inmem:
+    properties: {}
+mcp:
+  enabled: true
+  auth:
+    enabled: false
+)";
+        TempTestConfig temp(yaml, "flapi_mcp_auth_disabled");
+        MCPAuthHandler handler(temp.createConfigManager());
+        crow::request req;
+        CHECK_FALSE(handler.authenticate(req).has_value());
+        CHECK_FALSE(handler.methodRequiresAuth("tools/call"));
+        CHECK(handler.authorizeMethod("tools/call", std::nullopt));
+    }
+
+    SECTION("unknown auth type is rejected at config load; method-level overrides work") {
+        const std::string bad_yaml = R"(
+project-name: mcp-auth-unknown
+template:
+  path: ./sqls
+connections:
+  inmem:
+    properties: {}
+mcp:
+  enabled: true
+  auth:
+    enabled: true
+    type: kerberos
+)";
+        TempTestConfig bad_temp(bad_yaml, "flapi_mcp_auth_unknown");
+        REQUIRE_THROWS_AS(bad_temp.createConfigManager(), ConfigurationError);
+
+        const std::string yaml = R"(
+project-name: mcp-auth-overrides
+template:
+  path: ./sqls
+connections:
+  inmem:
+    properties: {}
+mcp:
+  enabled: true
+  auth:
+    enabled: true
+    type: basic
+    users:
+      - username: alice
+        password: pw
+        roles: [admin]
+    methods:
+      ping:
+        required: false
+      tools/call:
+        required: true
+)";
+        TempTestConfig temp(yaml, "flapi_mcp_auth_overrides");
+        MCPAuthHandler handler(temp.createConfigManager());
+
+        CHECK_FALSE(handler.methodRequiresAuth("ping"));
+        CHECK(handler.methodRequiresAuth("tools/call"));
+        CHECK(handler.methodRequiresAuth("resources/read"));
+        CHECK(handler.authorizeMethod("ping", std::nullopt));
+        CHECK_FALSE(handler.authorizeMethod("tools/call", std::nullopt));
+        MCPSession::AuthContext unauth;
+        CHECK_FALSE(handler.authorizeMethod("tools/call", unauth));
+        MCPSession::AuthContext authed;
+        authed.authenticated = true;
+        CHECK(handler.authorizeMethod("tools/call", authed));
+
+        crow::request no_hdr;
+        CHECK_FALSE(handler.authenticate(no_hdr).has_value());
+    }
+
+    SECTION("basic auth rejects malformed header and control characters in identity") {
+        const std::string yaml = R"(
+project-name: mcp-auth-basic-edge
+template:
+  path: ./sqls
+connections:
+  inmem:
+    properties: {}
+mcp:
+  enabled: true
+  auth:
+    enabled: true
+    type: basic
+    users:
+      - username: alice
+        password: pw
+        roles: [admin]
+      - username: "bad\nuser"
+        password: pw
+        roles: [admin]
+      - username: comma_role
+        password: pw
+        roles: ["a,b"]
+)";
+        TempTestConfig temp(yaml, "flapi_mcp_auth_basic_edge");
+        MCPAuthHandler handler(temp.createConfigManager());
+
+        auto make_req = [](const std::string& header) {
+            crow::request req;
+            req.add_header("Authorization", header);
+            return req;
+        };
+        auto b64 = [](const std::string& s) {
+            return "Basic " + crow::utility::base64encode(s, s.size());
+        };
+
+        CHECK_FALSE(handler.authenticate(make_req("NotBasic abc")).has_value());
+        CHECK_FALSE(handler.authenticate(make_req(b64("no-colon"))).has_value());
+        CHECK_FALSE(handler.authenticate(make_req(b64("alice:wrong"))).has_value());
+        CHECK_FALSE(handler.authenticate(make_req(b64("bad\nuser:pw"))).has_value());
+        CHECK_FALSE(handler.authenticate(make_req(b64("comma_role:pw"))).has_value());
+
+        auto ok = handler.authenticate(make_req(b64("alice:pw")));
+        REQUIRE(ok.has_value());
+        CHECK(ok->authenticated);
+        CHECK(ok->username == "alice");
+        CHECK(ok->auth_type == "basic");
+        CHECK(ok->roles == std::vector<std::string>{"admin"});
+    }
+
+    SECTION("bearer auth populates email and roles, rejects malformed header and bad identity") {
+        const std::string yaml = R"(
+project-name: mcp-auth-bearer-edge
+template:
+  path: ./sqls
+connections:
+  inmem:
+    properties: {}
+mcp:
+  enabled: true
+  auth:
+    enabled: true
+    type: bearer
+    jwt-secret: test-secret-123456
+    jwt-issuer: flapi
+)";
+        TempTestConfig temp(yaml, "flapi_mcp_auth_bearer_edge");
+        MCPAuthHandler handler(temp.createConfigManager());
+
+        crow::request bad_hdr;
+        bad_hdr.add_header("Authorization", "Basic abc");
+        CHECK_FALSE(handler.authenticate(bad_hdr).has_value());
+
+        auto bad_sub = jwt::create()
+            .set_issuer("flapi")
+            .set_payload_claim("sub", jwt::claim(std::string("bad\nname")))
+            .sign(jwt::algorithm::hs256{"test-secret-123456"});
+        crow::request req_bad_sub;
+        req_bad_sub.add_header("Authorization", "Bearer " + bad_sub);
+        CHECK_FALSE(handler.authenticate(req_bad_sub).has_value());
+
+        auto good = jwt::create()
+            .set_issuer("flapi")
+            .set_payload_claim("sub", jwt::claim(std::string("bob")))
+            .set_payload_claim("email", jwt::claim(std::string("bob@example.com")))
+            .set_payload_claim("roles", jwt::claim(std::set<std::string>{"analyst"}))
+            .sign(jwt::algorithm::hs256{"test-secret-123456"});
+        crow::request req_good;
+        req_good.add_header("Authorization", "Bearer " + good);
+        auto ok = handler.authenticate(req_good);
+        REQUIRE(ok.has_value());
+        CHECK(ok->authenticated);
+        CHECK(ok->username == "bob");
+        CHECK(ok->email == "bob@example.com");
+        CHECK(ok->roles == std::vector<std::string>{"analyst"});
+        CHECK(ok->auth_type == "bearer");
+    }
+
+    SECTION("oidc auth rejects non-Bearer header and missing OIDC config") {
+        const std::string yaml = R"(
+project-name: mcp-auth-oidc-edge
+template:
+  path: ./sqls
+connections:
+  inmem:
+    properties: {}
+mcp:
+  enabled: true
+  auth:
+    enabled: true
+    type: oidc
+)";
+        TempTestConfig temp(yaml, "flapi_mcp_auth_oidc_edge");
+        MCPAuthHandler handler(temp.createConfigManager());
+
+        crow::request non_bearer;
+        non_bearer.add_header("Authorization", "Basic abc");
+        CHECK_FALSE(handler.authenticate(non_bearer).has_value());
+
+        crow::request bearer_no_cfg;
+        bearer_no_cfg.add_header("Authorization", "Bearer a.b.c");
+        CHECK_FALSE(handler.authenticate(bearer_no_cfg).has_value());
+    }
 }
 
 }  // namespace test
