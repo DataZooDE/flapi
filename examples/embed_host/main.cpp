@@ -21,6 +21,10 @@
 //   --refuse-mcp-calls       Options::authorize_mcp_call refuses every call
 //   --allow-mcp-calls        Options::authorize_mcp_call allows every call
 //   --throwing-mcp-authorizer  Options::authorize_mcp_call throws
+//   --refuse-mcp-tool <name> with --allow-mcp-calls, refuse calls to <name>
+//   --audit-hooks            record Options::mcp_call_finished & mcp_auth_failed
+//                            and serve GET /host/audit as JSON
+//   --throwing-audit-hooks   Options::mcp_call_finished & mcp_auth_failed throw
 //   --mcp-only               Options::mcp_only
 //   --no-task-persistence    Options::persist_mcp_tasks = false
 //   --no-cloud-credentials   Options::load_cloud_credentials = false
@@ -43,10 +47,12 @@
 #include <cstdlib>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include <filesystem>
@@ -105,11 +111,69 @@ crow::json::wvalue reloadResultJson(const flapi::EndpointsReloadResult& result) 
 int usage() {
     std::cerr << "usage: embed_host --config <flapi.yaml> --port <port> [--try-config <yaml>] "
                  "[--try-throwing-routes] [--extension-key <key>]... [--harden-host-database] [--lifecycle-checks] "
-                 "[--destroy-while-serving] [--refuse-mcp-calls|--allow-mcp-calls|--throwing-mcp-authorizer] [--mcp-only] "
+                 "[--destroy-while-serving] [--refuse-mcp-calls|--allow-mcp-calls|--throwing-mcp-authorizer] "
+                 "[--refuse-mcp-tool <name>]... [--audit-hooks|--throwing-audit-hooks] [--mcp-only] "
                  "[--no-task-persistence] [--no-cloud-credentials] [--no-service-routes] [--max-request-body <n>] "
                  "[--cors-allow-origin <origin>]... [--cors-deny-all] [--reload-route]\n";
     return 2;
 }
+
+struct RecordedAuditState {
+    struct CallRecord {
+        std::string method;
+        std::string name;
+        std::string principal;
+        bool authenticated = false;
+        std::string endpoint;
+        std::string outcome;
+        std::string error_text;
+        std::int64_t rows = 0;
+        std::int64_t duration_ms = 0;
+    };
+    struct AuthFailureRecord {
+        std::string url;
+        std::string reason;
+        std::string issuer;
+        bool has_auth_header = false;
+    };
+
+    std::mutex mutex;
+    std::vector<CallRecord> calls;
+    std::vector<AuthFailureRecord> auth_failures;
+
+    crow::json::wvalue toJson() {
+        std::lock_guard<std::mutex> lock(mutex);
+        crow::json::wvalue out;
+        crow::json::wvalue calls_arr = crow::json::wvalue::list();
+        for (size_t i = 0; i < calls.size(); ++i) {
+            const auto& c = calls[i];
+            crow::json::wvalue item;
+            item["method"] = c.method;
+            item["name"] = c.name;
+            item["principal"] = c.principal;
+            item["authenticated"] = c.authenticated;
+            item["endpoint"] = c.endpoint;
+            item["outcome"] = c.outcome;
+            item["error_text"] = c.error_text;
+            item["rows"] = c.rows;
+            item["duration_ms"] = c.duration_ms;
+            calls_arr[i] = std::move(item);
+        }
+        crow::json::wvalue auth_arr = crow::json::wvalue::list();
+        for (size_t i = 0; i < auth_failures.size(); ++i) {
+            const auto& f = auth_failures[i];
+            crow::json::wvalue item;
+            item["url"] = f.url;
+            item["reason"] = f.reason;
+            item["issuer"] = f.issuer;
+            item["has_auth_header"] = f.has_auth_header;
+            auth_arr[i] = std::move(item);
+        }
+        out["calls"] = std::move(calls_arr);
+        out["auth_failures"] = std::move(auth_arr);
+        return out;
+    }
+};
 
 // The host's own view of its instance, printed so the tests can check what
 // flAPI left behind.
@@ -163,6 +227,9 @@ int main(int argc, char* argv[]) {
     bool lifecycle_checks = false;
     bool destroy_while_serving = false;
     std::string mcp_authorizer;
+    std::unordered_set<std::string> refused_mcp_tools;
+    bool audit_hooks = false;
+    bool throwing_audit_hooks = false;
     bool reload_route = false;
     for (int i = 1; i < argc; ++i) {
         const std::string flag = argv[i];
@@ -185,6 +252,12 @@ int main(int argc, char* argv[]) {
             destroy_while_serving = true;
         } else if (flag == "--refuse-mcp-calls" || flag == "--allow-mcp-calls" || flag == "--throwing-mcp-authorizer") {
             mcp_authorizer = flag;
+        } else if (flag == "--refuse-mcp-tool" && has_value) {
+            refused_mcp_tools.insert(argv[++i]);
+        } else if (flag == "--audit-hooks") {
+            audit_hooks = true;
+        } else if (flag == "--throwing-audit-hooks") {
+            throwing_audit_hooks = true;
         } else if (flag == "--mcp-only") {
             options.mcp_only = true;
         } else if (flag == "--no-task-persistence") {
@@ -226,9 +299,18 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    auto audit_state = std::make_shared<RecordedAuditState>();
+
     // A route of the host's own, next to flAPI's endpoints.
-    options.register_routes = [reload_route](flapi::FlapiApp& app) {
+    options.register_routes = [reload_route, audit_hooks, audit_state](flapi::FlapiApp& app) {
         CROW_ROUTE(app, "/host/ping")([] { return crow::response(200, "text/plain", "pong"); });
+        if (audit_hooks) {
+            CROW_ROUTE(app, "/host/audit")([audit_state] {
+                crow::response response(200, audit_state->toJson().dump());
+                response.set_header("Content-Type", "application/json");
+                return response;
+            });
+        }
         if (reload_route) {
             // Host routes are not authenticated by flAPI: a real host guards this.
             CROW_ROUTE(app, "/host/reload").methods(crow::HTTPMethod::Post)([] {
@@ -252,7 +334,7 @@ int main(int argc, char* argv[]) {
 
     if (!mcp_authorizer.empty()) {
         options.authorize_mcp_call =
-            [mcp_authorizer](const flapi::McpCall& call) -> std::optional<flapi::McpCallRefusal> {
+            [mcp_authorizer, refused_mcp_tools](const flapi::McpCall& call) -> std::optional<flapi::McpCallRefusal> {
             std::cerr << "embed_host: asked about " << call.method << " " << call.name
                       << " principal=" << principalText(call.principal)
                       << " endpoint=" << endpointIdentity(call.endpoint) << " arguments="
@@ -261,7 +343,7 @@ int main(int argc, char* argv[]) {
             if (mcp_authorizer == "--throwing-mcp-authorizer") {
                 throw std::runtime_error("the host's authorizer failed on purpose");
             }
-            if (mcp_authorizer == "--allow-mcp-calls") {
+            if (mcp_authorizer == "--allow-mcp-calls" && refused_mcp_tools.count(call.name) == 0) {
                 return std::nullopt;
             }
             flapi::McpCallRefusal refusal;
@@ -272,6 +354,52 @@ int main(int argc, char* argv[]) {
             data["name"] = call.name;
             refusal.data_json = data.dump();
             return refusal;
+        };
+    }
+
+    if (throwing_audit_hooks) {
+        options.mcp_call_finished = [](const flapi::McpCall&, flapi::McpCallOutcome, const std::string&,
+                                       std::int64_t, std::int64_t) {
+            throw std::runtime_error("the host's call-finished audit hook failed on purpose");
+        };
+        options.mcp_auth_failed = [](const crow::request&, const std::string&, const std::string&) {
+            throw std::runtime_error("the host's auth-failed audit hook failed on purpose");
+        };
+    } else if (audit_hooks) {
+        options.mcp_call_finished = [audit_state](const flapi::McpCall& call,
+                                                  flapi::McpCallOutcome outcome,
+                                                  const std::string& error_text,
+                                                  std::int64_t rows,
+                                                  std::int64_t duration_ms) {
+            const std::string outcome_str = (outcome == flapi::McpCallOutcome::Ok) ? "ok" : "error";
+            std::cerr << "embed_host: mcp_call_finished " << call.method << " " << call.name
+                      << " outcome=" << outcome_str << " rows=" << rows << " duration_ms=" << duration_ms
+                      << std::endl;
+            std::lock_guard<std::mutex> lock(audit_state->mutex);
+            audit_state->calls.push_back(RecordedAuditState::CallRecord{
+                call.method,
+                call.name,
+                principalText(call.principal),
+                call.principal.authenticated,
+                endpointIdentity(call.endpoint),
+                outcome_str,
+                error_text,
+                rows,
+                duration_ms,
+            });
+        };
+        options.mcp_auth_failed = [audit_state](const crow::request& req,
+                                                const std::string& reason,
+                                                const std::string& issuer) {
+            std::cerr << "embed_host: mcp_auth_failed url=" << req.url
+                      << " reason=" << reason << " issuer=" << issuer << std::endl;
+            std::lock_guard<std::mutex> lock(audit_state->mutex);
+            audit_state->auth_failures.push_back(RecordedAuditState::AuthFailureRecord{
+                req.url,
+                reason,
+                issuer,
+                !req.get_header_value("Authorization").empty(),
+            });
         };
     }
 

@@ -5,7 +5,7 @@
 - a large integer id is echoed back losslessly (previously mangled by a
   std::stod round-trip);
 - string and null ids are echoed with the correct JSON type;
-- `initialize` honestly advertises `listChanged: false`.
+- `initialize` advertises `listChanged: true` (SSE notification transport enabled, #232).
 """
 
 import os
@@ -137,13 +137,35 @@ class TestMcpProtocolHygiene:
         r = _post(hygiene_server, {"jsonrpc": "2.0", "id": None, "method": "tools/list", "params": {}})
         assert r.json()["id"] is None
 
-    def test_initialize_advertises_listchanged_false(self, hygiene_server):
+    def test_initialize_advertises_listchanged_true(self, hygiene_server):
         r = _post(hygiene_server, {
             "jsonrpc": "2.0", "id": 1, "method": "initialize",
             "params": {"protocolVersion": "2025-11-25", "capabilities": {},
                        "clientInfo": {"name": "c", "version": "1"}},
         })
         caps = r.json()["result"]["capabilities"]
-        assert caps["tools"]["listChanged"] is False
-        assert caps["resources"]["listChanged"] is False
-        assert caps["prompts"]["listChanged"] is False
+        assert caps["tools"]["listChanged"] is True
+        assert caps["resources"]["listChanged"] is True
+        assert caps["prompts"]["listChanged"] is True
+
+    def test_valid_json_invalid_envelope_returns_32600_not_32700(self, hygiene_server):
+        # Missing method
+        r1 = _post(hygiene_server, {"jsonrpc": "2.0", "id": 10})
+        assert r1.json()["error"]["code"] == -32600, r1.text
+
+        # Non-string method
+        r2 = _post(hygiene_server, {"jsonrpc": "2.0", "id": 11, "method": 42})
+        assert r2.json()["error"]["code"] == -32600, r2.text
+
+        # Wrong jsonrpc version
+        r3 = _post(hygiene_server, {"jsonrpc": "1.0", "id": 12, "method": "tools/list"})
+        assert r3.json()["error"]["code"] == -32600, r3.text
+
+        # Truly malformed JSON still returns -32700
+        r4 = requests.post(
+            f"{hygiene_server}/mcp/jsonrpc",
+            headers={"Content-Type": "application/json"},
+            data="{bad json",
+            timeout=10,
+        )
+        assert r4.json()["error"]["code"] == -32700, r4.text

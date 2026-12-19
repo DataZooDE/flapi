@@ -808,5 +808,169 @@ TEST_CASE("QueryExecutor serialises DECIMAL exactly and timestamps at full preci
     duckdb_close(&database);
 }
 
+TEST_CASE("QueryResult::streamResult captures trailing BIGINT COUNT(*) OVER() across edge cases",
+          "[query_executor][streaming][trailing_bigint]") {
+    duckdb_database database;
+    REQUIRE(duckdb_open(NULL, &database) == DuckDBSuccess);
+
+    SECTION("single-pass capture via sink.row excludes trailing column") {
+        QueryExecutor executor(database);
+        executor.execute("SELECT range AS id, COUNT(*) OVER() AS __total FROM range(5) ORDER BY id", "", true);
+        std::vector<std::string> seen_cols;
+        std::vector<int64_t> ids;
+        ResultSink sink;
+        sink.begin = [&](const std::vector<std::string>& cols) { seen_cols = cols; };
+        sink.row = [&](const crow::json::wvalue& row) {
+            auto parsed = crow::json::load(row.dump());
+            REQUIRE(parsed);
+            REQUIRE_FALSE(parsed.has("__total"));
+            ids.push_back(parsed["id"].i());
+        };
+        bool more = false;
+        std::optional<int64_t> captured;
+        const idx_t delivered = QueryResult::streamResult(executor.result, 3, sink, &more, 1, &captured);
+        executor.closeStream(delivered, false, !more);
+
+        REQUIRE(delivered == 3);
+        REQUIRE(more == true);
+        REQUIRE(seen_cols == std::vector<std::string>{"id"});
+        REQUIRE(ids == std::vector<int64_t>{0, 1, 2});
+        REQUIRE(captured.has_value());
+        REQUIRE(*captured == 5);
+    }
+
+    SECTION("single-pass capture via sink.json_rows fast path and duplicate-column fallback") {
+        QueryExecutor executor(database);
+        executor.execute("SELECT range AS id, COUNT(*) OVER() AS __total FROM range(4) ORDER BY id", "", true);
+        std::string json_rows;
+        ResultSink sink;
+        sink.json_rows = &json_rows;
+        bool more = false;
+        std::optional<int64_t> captured;
+        const idx_t delivered = QueryResult::streamResult(executor.result, 4, sink, &more, 1, &captured);
+        executor.closeStream(delivered, false, !more);
+
+        REQUIRE(delivered == 4);
+        REQUIRE(more == false);
+        REQUIRE(captured.has_value());
+        REQUIRE(*captured == 4);
+        auto doc = crow::json::load("[" + json_rows + "]");
+        REQUIRE(doc);
+        REQUIRE(doc.size() == 4);
+        REQUIRE_FALSE(doc[0].has("__total"));
+        REQUIRE(doc[3]["id"].i() == 3);
+
+        // Duplicate column names take the wvalue fallback branch in streamResult.
+        executor.execute("SELECT 1 AS dup, 2 AS dup, 99::BIGINT AS __total", "", true);
+        std::string dup_rows;
+        ResultSink dup_sink;
+        dup_sink.json_rows = &dup_rows;
+        std::optional<int64_t> dup_captured;
+        const idx_t dup_delivered = QueryResult::streamResult(executor.result, 10, dup_sink, nullptr, 1, &dup_captured);
+        executor.closeStream(dup_delivered, false, true);
+        REQUIRE(dup_delivered == 1);
+        REQUIRE(dup_captured.has_value());
+        REQUIRE(*dup_captured == 99);
+    }
+
+    SECTION("empty result leaves captured value unset") {
+        QueryExecutor executor(database);
+        executor.execute("SELECT 1 AS id, COUNT(*) OVER() AS __total WHERE false", "", true);
+        std::string json_rows;
+        ResultSink sink;
+        sink.json_rows = &json_rows;
+        bool more = true;
+        std::optional<int64_t> captured;
+        const idx_t delivered = QueryResult::streamResult(executor.result, 10, sink, &more, 1, &captured);
+        executor.closeStream(delivered, false, true);
+
+        REQUIRE(delivered == 0);
+        REQUIRE(more == false);
+        REQUIRE_FALSE(captured.has_value());
+        REQUIRE(json_rows.empty());
+    }
+
+    SECTION("NULL trailing BIGINT leaves captured value unset") {
+        QueryExecutor executor(database);
+        executor.execute("SELECT 1 AS id, NULL::BIGINT AS __total", "", true);
+        std::optional<int64_t> captured;
+        auto rows = QueryResult::convertResultToJson(executor.result, 10, nullptr, 1, &captured);
+        executor.closeStream(1, false, true);
+
+        REQUIRE(rows.size() == 1);
+        REQUIRE_FALSE(captured.has_value());
+    }
+
+    SECTION("non-BIGINT trailing column leaves captured value unset") {
+        QueryExecutor executor(database);
+        executor.execute("SELECT 1 AS id, 42::INTEGER AS __total", "", true);
+        std::optional<int64_t> captured;
+        auto rows = QueryResult::convertResultToJson(executor.result, 10, nullptr, 1, &captured);
+        executor.closeStream(1, false, true);
+
+        REQUIRE(rows.size() == 1);
+        REQUIRE_FALSE(captured.has_value());
+    }
+
+    SECTION("exclude_trailing_cols=0 does not read past column count") {
+        QueryExecutor executor(database);
+        executor.execute("SELECT 123::BIGINT AS val", "", true);
+        std::optional<int64_t> captured;
+        auto rows = QueryResult::convertResultToJson(executor.result, 10, nullptr, 0, &captured);
+        executor.closeStream(1, false, true);
+
+        REQUIRE(rows.size() == 1);
+        REQUIRE_FALSE(captured.has_value());
+    }
+
+    SECTION("already-populated optional is not overwritten") {
+        QueryExecutor executor(database);
+        executor.execute("SELECT 1 AS id, 777::BIGINT AS __total", "", true);
+        std::optional<int64_t> captured = 555;
+        auto rows = QueryResult::convertResultToJson(executor.result, 10, nullptr, 1, &captured);
+        executor.closeStream(1, false, true);
+
+        REQUIRE(rows.size() == 1);
+        REQUIRE(captured.has_value());
+        REQUIRE(*captured == 555);
+    }
+
+    SECTION("multi-chunk streaming captures total from first chunk and respects chunk boundaries") {
+        QueryExecutor executor(database);
+        executor.execute("SELECT range AS id, 'row' AS label, COUNT(*) OVER() AS __total FROM range(5000) ORDER BY id", "", true);
+        std::string json_rows;
+        ResultSink sink;
+        sink.json_rows = &json_rows;
+        bool more = false;
+        std::optional<int64_t> captured;
+        // 2500 spans two DuckDB vectors (STANDARD_VECTOR_SIZE = 2048).
+        const idx_t delivered = QueryResult::streamResult(executor.result, 2500, sink, &more, 1, &captured);
+        executor.closeStream(delivered, false, !more);
+
+        REQUIRE(delivered == 2500);
+        REQUIRE(more == true);
+        REQUIRE(captured.has_value());
+        REQUIRE(*captured == 5000);
+
+        // Exact chunk boundary (2048 rows) must probe next chunk to report more=true.
+        executor.execute("SELECT range AS id, COUNT(*) OVER() AS __total FROM range(5000) ORDER BY id", "", true);
+        std::string boundary_rows;
+        ResultSink boundary_sink;
+        boundary_sink.json_rows = &boundary_rows;
+        bool boundary_more = false;
+        std::optional<int64_t> boundary_captured;
+        const idx_t boundary_delivered =
+            QueryResult::streamResult(executor.result, 2048, boundary_sink, &boundary_more, 1, &boundary_captured);
+        executor.closeStream(boundary_delivered, false, !boundary_more);
+
+        REQUIRE(boundary_delivered == 2048);
+        REQUIRE(boundary_more == true);
+        REQUIRE(boundary_captured.has_value());
+        REQUIRE(*boundary_captured == 5000);
+    }
+
+    duckdb_close(&database);
+}
+
 }  // namespace test
 }  // namespace flapi

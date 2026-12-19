@@ -141,6 +141,7 @@ MCPToolExecutionResult MCPToolHandler::executeToolImpl(const MCPToolCallRequest&
             ev.request_id = std::string(rc->requestIdView());
             ev.trace_id = std::string(rc->traceIdView());
             ev.span_id = std::string(rc->spanIdView());
+            ev.client_ip = rc->client_ip;
         }
         ev.method = "tools/call";
         ev.target = request.tool_name;

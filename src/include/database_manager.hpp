@@ -126,6 +126,13 @@ public:
     QueryResult executeQuery(const std::string& query, const std::map<std::string, std::string>& params = {},
                              bool with_pagination = true, TotalCount total = TotalCount::Exact,
                              const ResultSink* sink = nullptr);
+    // Explicit positional `?` parameter binding for internal metadata queries
+    // (never triggered by HTTP query parameter names like ?1=x).
+    QueryResult executeQueryPositional(const std::string& query,
+                                       const std::vector<std::string>& positional_values,
+                                       bool with_pagination = false,
+                                       TotalCount total = TotalCount::Exact,
+                                       const ResultSink* sink = nullptr);
 
     // Execute query and return raw QueryExecutor for Arrow serialization
     // The executor owns the duckdb_result and must remain alive while accessing it
@@ -243,10 +250,12 @@ private:
                                          bool with_pagination, TotalCount total = TotalCount::Exact,
                                          const ResultSink* sink = nullptr,
                                          const CountCacheUse* count_cache = nullptr,
-                                         std::optional<idx_t> row_cap = std::nullopt);
+                                         std::optional<idx_t> row_cap = std::nullopt,
+                                         const EndpointConfig* endpoint = nullptr);
     QueryResult executeQueryText(const std::string& query, const std::map<std::string, std::string>& params,
                                  bool with_pagination, TotalCount total, const ResultSink* sink,
-                                 const CountCacheUse* count_cache, std::optional<idx_t> row_cap = std::nullopt);
+                                 const CountCacheUse* count_cache, std::optional<idx_t> row_cap = std::nullopt,
+                                 const EndpointConfig* endpoint = nullptr);
 
     void logDuckDBVersion();
     

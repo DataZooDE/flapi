@@ -13,12 +13,19 @@ Use the `flapi-auth` skill.
 2. Recommend one scheme in a sentence and why: OIDC for an existing IdP, bearer JWT
    for service-to-service, Basic only for internal tools. For MCP clients that
    support it, configure OAuth protected-resource metadata.
-3. Write the config. A top-level `auth:` block in `flapi.yaml` protects every
-   endpoint without its own block (an endpoint block replaces it; public
-   endpoints opt out with `auth: {enabled: false}`); `roles:` restricts an
-   endpoint to callers holding one of the roles (403 otherwise). Secrets (JWT
+3. Write the config. REST `auth:` and `mcp.auth` are separate gates: a top-level
+   `auth:` block in `flapi.yaml` protects every REST endpoint without its own block
+   (an endpoint block replaces it; public endpoints opt out with `auth: {enabled: false}`);
+   `roles:` restricts a REST endpoint to callers holding one of the roles (403 otherwise).
+   For MCP tools, enable `mcp.auth` and set `allowed-roles` on every tool (without
+   `mcp.auth`, tools on role-protected REST endpoints trigger
+   `MCP_BYPASSES_REST_AUTH_ROLES`; with `mcp.auth` enabled, tools missing `allowed-roles`
+   fail closed with 403 and trigger `MCP_TOOL_NO_ALLOWED_ROLES`). Secrets (JWT
    secret, client secret, password hashes) come from whitelisted environment
    variables, never literals; passwords are PBKDF2 hashes (bcrypt cannot log in).
+   For Basic users in AWS Secrets Manager (`from-aws-secretmanager`), configure
+   `refresh:` for periodic rotation and/or rotate on demand via
+   `POST /api/v1/_config/auth/secrets/refresh`.
    Set `cors.allow-origins` (a `*` with auth prints `CORS_WILDCARD_WITH_AUTH`).
 4. Validate (`flapi --validate-config`; read the startup security warnings), start
    the server and prove it with curl:

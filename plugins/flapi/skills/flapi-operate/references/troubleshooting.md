@@ -138,10 +138,11 @@ flapii schema get                                         # tables/columns that 
 Likely causes, by error text:
 - `Binder Error ... not found` / `Catalog Error: Table with name X does not exist`: wrong
   column/table, or a cache table queried before it was built.
-- `Parser Error`: the template rendered invalid SQL (an empty optional section, a quoted
-  `'{{ params.x }}'` that became `'?'`, a missing default).
+- `Parser Error`: the template rendered invalid SQL (an empty optional section, an
+  unquoted/unbalanced expression, or a missing default).
 - `Unable to open database` / `IO Error`: a connection path or remote source is wrong or
-  unreachable (SQLite `ATTACH` is lazy and fails on first use).
+  unreachable (a missing local SQLite file now fails fast at startup unless opened
+  `READ_WRITE` or created by schema statements in `init`).
 - `HTTP 403` / credentials errors from httpfs: cloud secrets missing (`flapi-setup`).
 
 Fix: correct the template (no reload needed for `.sql`), validate, re-test, reset the log
@@ -234,7 +235,7 @@ flapii metrics                             # arrow.active_streams, big endpoints
 Likely causes: no `max_memory` limit (DuckDB defaults to 80% of RAM); huge result sets
 materialised for JSON; many concurrent heavy queries; caches with many old snapshots.
 
-Fix: any key under `duckdb:` other than `db_path` and `default-extensions` is passed to DuckDB
+Fix: any key under `duckdb:` other than `db_path`, `default-extensions`, and `allow-unsigned-extensions` is passed to DuckDB
 as a setting, so `max_memory: 2GB` and `threads: 4` there are applied at startup (verified:
 `current_setting('max_memory')` reported `953.6 MiB` for `1GB`). Cap rows per request, set
 `cache.retention` and run `flapii cache gc <path>`.

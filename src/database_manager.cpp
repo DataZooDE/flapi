@@ -8,6 +8,7 @@
 #include "crow/json.h"
 #include <yaml-cpp/yaml.h>
 
+#include "dashboard_loader.hpp"
 #include "duckdb.hpp"
 #include "duckdb/main/capi/capi_internal.hpp"
 #include "duckdb/parser/parser.hpp"
@@ -15,11 +16,21 @@
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/statement/attach_statement.hpp"
 #include "duckdb/parser/statement/detach_statement.hpp"
+#include "duckdb/parser/statement/insert_statement.hpp"
+#include "duckdb/parser/statement/update_statement.hpp"
+#include "duckdb/parser/statement/delete_statement.hpp"
+#include "duckdb/parser/statement/merge_into_statement.hpp"
+#include "duckdb/parser/query_node/insert_query_node.hpp"
+#include "duckdb/parser/query_node/update_query_node.hpp"
+#include "duckdb/parser/query_node/delete_query_node.hpp"
+#include "duckdb/parser/query_node/merge_query_node.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/parsed_data/attach_info.hpp"
 #include "duckdb/parser/parsed_data/detach_info.hpp"
 
 #include "sql_template_processor.hpp"
 #include "sql_utils.hpp"
+#include "auth_params.hpp"
 #include "database_manager.hpp"
 #include "redaction.hpp"
 #include "database_health.hpp"
@@ -295,79 +306,97 @@ std::string DatabaseManager::DuckLakeAttachErrorMessage(const DuckLakeConfig& du
 }
 
 void DatabaseManager::initializeDBManagerFromConfig(std::shared_ptr<ConfigManager> config_manager) {
-    std::lock_guard<std::mutex> lock(db_mutex);
-    if (!db) {
-        duckdb_config config;
-        std::string db_path = config_manager->getDuckDBPath();
-        createAndInitializeDuckDBConfig(config_manager, config);
-        
-        // Open the database using the configuration
-        char* error = nullptr;
-        if (duckdb_open_ext(db_path.c_str(), &db, config, &error) == DuckDBError) {
-            DuckDBString error_wrapper(error);
-            std::string error_message = error_wrapper.to_string();
-            if (error_message.empty()) {
-                error_message = "Unknown error";
+    {
+        std::lock_guard<std::mutex> lock(db_mutex);
+        if (!db) {
+            duckdb_config config;
+            std::string db_path = config_manager->getDuckDBPath();
+            createAndInitializeDuckDBConfig(config_manager, config);
+            
+            // Open the database using the configuration
+            char* error = nullptr;
+            if (duckdb_open_ext(db_path.c_str(), &db, config, &error) == DuckDBError) {
+                DuckDBString error_wrapper(error);
+                std::string error_message = error_wrapper.to_string();
+                if (error_message.empty()) {
+                    error_message = "Unknown error";
+                }
+                duckdb_destroy_config(&config);
+                throw std::runtime_error("Failed to open database: " + error_message);
             }
+
+            // Cleanup the configuration object
             duckdb_destroy_config(&config);
-            throw std::runtime_error("Failed to open database: " + error_message);
+
+            initializeOpenDatabaseLocked(config_manager);
         }
-
-        // Cleanup the configuration object
-        duckdb_destroy_config(&config);
-
-        initializeOpenDatabaseLocked(config_manager);
+    }
+    try {
+        config_manager->planLoadedDashboards(/*collect_errors=*/false);
+        config_manager->validateDashboardAssets(*this);
+    } catch (...) {
+        shutdown();
+        throw;
     }
 }
 
 void DatabaseManager::initializeDBManagerFromHostDatabase(std::shared_ptr<ConfigManager> config_manager,
                                                           duckdb::DuckDB& host_db) {
-    std::lock_guard<std::mutex> lock(db_mutex);
-    if (db) {
-        return;
-    }
-    // The open-time configuration cannot apply to an instance that is already
-    // open, and must not be applied as SET GLOBAL to one that is not ours.
-    const auto& duckdb_config = config_manager->getDuckDBConfig();
-    if (!duckdb_config.db_path.empty() || !duckdb_config.settings.empty()) {
-        std::vector<std::string> keys;
-        for (const auto& [key, value] : duckdb_config.settings) {
-            keys.push_back(key);
+    {
+        std::lock_guard<std::mutex> lock(db_mutex);
+        if (db) {
+            return;
         }
-        std::sort(keys.begin(), keys.end());
-        std::string list;
-        for (const auto& key : keys) {
-            list += (list.empty() ? "" : ", ") + key;
-        }
-        CROW_LOG_WARNING << "flAPI is embedded and uses the host's DuckDB instance: duckdb.db_path and the "
-                            "duckdb settings [" << list << "] in the configuration are not applied";
-    }
-    // A C API handle that shares the host's DatabaseInstance, built the way
-    // duckdb_open_internal() builds one (duckdb/main/capi/duckdb-c.cpp) but on an
-    // existing instance: duckdb_close() deletes the wrapper and releases this
-    // share only; the host's database stays open.
-    auto* wrapper = new duckdb::DatabaseWrapper();
-    wrapper->database = duckdb::make_shared_ptr<duckdb::DuckDB>(*host_db.instance);
-    db = reinterpret_cast<duckdb_database>(wrapper);
-    host_owned_ = true;
-    // What the connection inits and DuckLake ATTACH is DETACHed again on close.
-    const auto before = AttachedDatabaseNames(db);
-    const auto remember_attached = [&] {
-        host_attached_.clear();
-        for (const auto& name : AttachedDatabaseNames(db)) {
-            if (std::find(before.begin(), before.end(), name) == before.end()) {
-                host_attached_.push_back(name);
+        // The open-time configuration cannot apply to an instance that is already
+        // open, and must not be applied as SET GLOBAL to one that is not ours.
+        const auto& duckdb_config = config_manager->getDuckDBConfig();
+        if (!duckdb_config.db_path.empty() || !duckdb_config.settings.empty()) {
+            std::vector<std::string> keys;
+            for (const auto& [key, value] : duckdb_config.settings) {
+                keys.push_back(key);
             }
+            std::sort(keys.begin(), keys.end());
+            std::string list;
+            for (const auto& key : keys) {
+                list += (list.empty() ? "" : ", ") + key;
+            }
+            CROW_LOG_WARNING << "flAPI is embedded and uses the host's DuckDB instance: duckdb.db_path and the "
+                                "duckdb settings [" << list << "] in the configuration are not applied";
         }
-    };
-    try {
-        initializeOpenDatabaseLocked(config_manager);
-    } catch (...) {
+        // A C API handle that shares the host's DatabaseInstance, built the way
+        // duckdb_open_internal() builds one (duckdb/main/capi/duckdb-c.cpp) but on an
+        // existing instance: duckdb_close() deletes the wrapper and releases this
+        // share only; the host's database stays open.
+        auto* wrapper = new duckdb::DatabaseWrapper();
+        wrapper->database = duckdb::make_shared_ptr<duckdb::DuckDB>(*host_db.instance);
+        db = reinterpret_cast<duckdb_database>(wrapper);
+        host_owned_ = true;
+        // What the connection inits and DuckLake ATTACH is DETACHed again on close.
+        const auto before = AttachedDatabaseNames(db);
+        const auto remember_attached = [&] {
+            host_attached_.clear();
+            for (const auto& name : AttachedDatabaseNames(db)) {
+                if (std::find(before.begin(), before.end(), name) == before.end()) {
+                    host_attached_.push_back(name);
+                }
+            }
+        };
+        try {
+            initializeOpenDatabaseLocked(config_manager);
+        } catch (...) {
+            remember_attached();
+            closeDatabaseLocked(/*graceful=*/false);
+            throw;
+        }
         remember_attached();
-        closeDatabaseLocked(/*graceful=*/false);
+    }
+    try {
+        config_manager->planLoadedDashboards(/*collect_errors=*/false);
+        config_manager->validateDashboardAssets(*this);
+    } catch (...) {
+        shutdown();
         throw;
     }
-    remember_attached();
 }
 
 void DatabaseManager::initializeOpenDatabaseLocked(std::shared_ptr<ConfigManager> config_manager) {
@@ -495,6 +524,10 @@ void DatabaseManager::initializeOpenDatabaseLocked(std::shared_ptr<ConfigManager
                 cache->syncReadinessWithEndpoints(config);
             }
         });
+
+    config_manager->setDashboardPlanner([this](DashboardConfig& dashboard) {
+        DashboardLoader::planAndLint(dashboard, *this);
+    });
 
     // Last statement, deliberately: everything above can throw, and the
     // destructor must be able to tell a half-built manager from a working
@@ -993,8 +1026,9 @@ int64_t DefaultAsyncThreads(const ConfigManager& config) {
 void DatabaseManager::createAndInitializeDuckDBConfig(std::shared_ptr<ConfigManager> config_manager, duckdb_config& config) {
     duckdb_create_config(&config);
 
-    // Allow unsigned extensions
-    if (duckdb_set_config(config, "allow_unsigned_extensions", "true") == DuckDBError) {
+    // Honor duckdb.allow-unsigned-extensions (defaults to true for custom/ERPL extensions).
+    const char* allow_unsigned = config_manager->getDuckDBConfig().allow_unsigned_extensions ? "true" : "false";
+    if (duckdb_set_config(config, "allow_unsigned_extensions", allow_unsigned) == DuckDBError) {
         duckdb_destroy_config(&config);
         throw std::runtime_error("Failed to set DuckDB configuration: allow_unsigned_extensions");
     }
@@ -1145,6 +1179,174 @@ void DatabaseManager::loadDefaultExtensions(std::shared_ptr<ConfigManager> confi
     CROW_LOG_INFO << "Successfully loaded " << loaded_count << " out of " << extensions.size() << " extensions";
 }
 
+namespace {
+
+std::string LowerSqlAscii(std::string value) {
+    std::transform(value.begin(), value.end(), value.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return value;
+}
+
+// Fail fast when a connection init script attaches a missing local SQLite file
+// unless the init script creates schema objects or explicitly asks for READ_WRITE:
+// otherwise DuckDB's sqlite_scanner silently creates a 0-byte empty file and
+// queries fail on the first HTTP request instead of at startup (#278).
+void ValidateSqliteAttachmentsExist(const std::string& init_sql) {
+    duckdb::vector<duckdb::unique_ptr<duckdb::SQLStatement>> stmts;
+    try {
+        auto parser = duckdb::Parser::GetBuiltinParser();
+        parser.ParseQuery(init_sql);
+        stmts = std::move(parser.statements);
+    } catch (const std::exception&) {
+        return;  // Parse errors are surfaced with redaction by executeInitStatement
+    }
+
+    // Collect the catalog/schema aliases explicitly targeted by CREATE statements
+    // (e.g. `CREATE TABLE shop.items ...`), so an unrelated CREATE TABLE /
+    // CREATE SECRET in another database does not exempt a missing SQLite file.
+    std::set<std::string> created_targets;
+    for (const auto& s : stmts) {
+        if (!s || s->type != duckdb::StatementType::CREATE_STATEMENT) {
+            continue;
+        }
+        const auto& create_stmt = s->Cast<duckdb::CreateStatement>();
+        if (!create_stmt.info) {
+            continue;
+        }
+        const auto& qn = create_stmt.info->GetQualifiedName();
+        if (!qn.Catalog().empty()) {
+            created_targets.insert(LowerSqlAscii(qn.Catalog().GetIdentifierName()));
+        } else if (!qn.Schema().empty()) {
+            created_targets.insert(LowerSqlAscii(qn.Schema().GetIdentifierName()));
+        }
+    }
+
+    for (const auto& stmt : stmts) {
+        if (!stmt || stmt->type != duckdb::StatementType::ATTACH_STATEMENT) {
+            continue;
+        }
+        const auto& info = stmt->Cast<duckdb::AttachStatement>().info;
+        if (!info) {
+            continue;
+        }
+        std::string raw_path = info->path;
+        if (raw_path.empty() && info->parsed_path &&
+            info->parsed_path->GetExpressionType() == duckdb::ExpressionType::VALUE_CONSTANT) {
+            const auto& lit = info->parsed_path->Cast<duckdb::ConstantExpression>().GetLiteral();
+            if (lit.kind == duckdb::LiteralKind::STRING) {
+                raw_path = lit.text;
+            }
+        }
+        if (raw_path.empty() || raw_path == ":memory:") {
+            continue;
+        }
+        bool is_sqlite = false;
+        bool explicit_read_write = false;
+        auto inspect_option = [&](const std::string& raw_key, const std::string& raw_val) {
+            const std::string key = LowerSqlAscii(raw_key);
+            const std::string val = LowerSqlAscii(raw_val);
+            if (key == "type" && val.find("sqlite") != std::string::npos) {
+                is_sqlite = true;
+            } else if ((key == "read_write" || key == "readwrite") && val != "false" && val != "0") {
+                explicit_read_write = true;
+            } else if (key == "access_mode" && val.find("read_write") != std::string::npos) {
+                explicit_read_write = true;
+            }
+        };
+        for (const auto& [opt_name, opt_expr] : info->parsed_options) {
+            inspect_option(opt_name, opt_expr ? opt_expr->ToString() : "");
+        }
+        for (const auto& [opt_name, opt_val] : info->options) {
+            inspect_option(opt_name, opt_val.ToString());
+        }
+        if (LowerSqlAscii(raw_path).rfind("sqlite:", 0) == 0) {
+            is_sqlite = true;
+            raw_path = raw_path.substr(7);
+        }
+        if (!is_sqlite || explicit_read_write) {
+            continue;
+        }
+        // Strip SQLite file: URI scheme and query/fragment parameters.
+        if (LowerSqlAscii(raw_path).rfind("file:", 0) == 0) {
+            const auto qpos = raw_path.find('?');
+            if (qpos != std::string::npos) {
+                const std::string query = LowerSqlAscii(raw_path.substr(qpos + 1));
+                if (query.find("mode=memory") != std::string::npos) {
+                    continue;
+                }
+                raw_path.erase(qpos);
+            }
+            const auto fpos = raw_path.find('#');
+            if (fpos != std::string::npos) {
+                raw_path.erase(fpos);
+            }
+            const std::string low_uri = LowerSqlAscii(raw_path);
+            if (low_uri.rfind("file:///", 0) == 0) {
+                raw_path = raw_path.substr(7);
+            } else if (low_uri.rfind("file://localhost/", 0) == 0) {
+                raw_path = raw_path.substr(16);
+            } else if (low_uri.rfind("file://", 0) == 0) {
+                raw_path = raw_path.substr(7);
+            } else {
+                raw_path = raw_path.substr(5);
+            }
+        }
+        if (raw_path.empty() || raw_path == ":memory:" ||
+            PathSchemeUtils::IsRemotePath(raw_path) || raw_path.find("://") != std::string::npos) {
+            continue;
+        }
+        std::string alias = info->name.GetIdentifierName();
+        if (alias.empty()) {
+            alias = std::filesystem::path(raw_path).stem().string();
+        }
+        if (!alias.empty() && created_targets.count(LowerSqlAscii(alias)) > 0) {
+            continue;
+        }
+        std::error_code ec;
+        if (!std::filesystem::exists(std::filesystem::path(raw_path), ec)) {
+            throw std::runtime_error(
+                "SQLite database file does not exist for ATTACH: '" +
+                RedactUrlsInText(raw_path) +
+                "' (ensure the file exists, pass READ_WRITE, or include CREATE TABLE in init)");
+        }
+    }
+}
+
+bool HasReturningClause(const std::string& sql) {
+    try {
+        auto parser = duckdb::Parser::GetBuiltinParser();
+        parser.ParseQuery(sql);
+        if (parser.statements.size() != 1 || !parser.statements[0]) {
+            return false;
+        }
+        const auto& statement = *parser.statements[0];
+        switch (statement.type) {
+            case duckdb::StatementType::INSERT_STATEMENT: {
+                const auto& node = statement.Cast<duckdb::InsertStatement>().node;
+                return node && !node->returning_list.empty();
+            }
+            case duckdb::StatementType::UPDATE_STATEMENT: {
+                const auto& node = statement.Cast<duckdb::UpdateStatement>().node;
+                return node && !node->returning_list.empty();
+            }
+            case duckdb::StatementType::DELETE_STATEMENT: {
+                const auto& node = statement.Cast<duckdb::DeleteStatement>().node;
+                return node && !node->returning_list.empty();
+            }
+            case duckdb::StatementType::MERGE_INTO_STATEMENT: {
+                const auto& node = statement.Cast<duckdb::MergeIntoStatement>().node;
+                return node && !node->returning_list.empty();
+            }
+            default:
+                return false;
+        }
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+}  // namespace
+
 void DatabaseManager::initializeConnections(std::shared_ptr<ConfigManager> config_manager) {
     const auto& connections = config_manager->getConnections();
     for (const auto& [connection_name, connection_config] : connections) {
@@ -1154,6 +1356,7 @@ void DatabaseManager::initializeConnections(std::shared_ptr<ConfigManager> confi
             // Named: with several connections, "IO Error: Extension ... not
             // found" at startup did not say whose init failed.
             try {
+                ValidateSqliteAttachmentsExist(init);
                 executeInitStatement(init);
             } catch (const std::exception& e) {
                 throw std::runtime_error("connection '" + connection_name + "' init: " + e.what());
@@ -1400,10 +1603,10 @@ QueryResult DatabaseManager::executeQueryOnce(const EndpointConfig& endpoint, st
     // Endpoint reads reuse this thread's connection and its prepared statements.
     QueryExecutor::ReuseConnectionScope reuse;
     if (prepared.bindings.empty()) {
-        return executeQueryText(prepared.sql, params, with_pagination, total, sink, count_cache, row_cap);
+        return executeQueryText(prepared.sql, params, with_pagination, total, sink, count_cache, row_cap, &endpoint);
     }
     return executeQueryWithBindings(prepared.sql, prepared.bindings, bind_values, params, with_pagination, total,
-                                    sink, count_cache, row_cap);
+                                    sink, count_cache, row_cap, &endpoint);
 }
 
 QueryResult DatabaseManager::executeCacheQuery(const EndpointConfig& endpoint, const CacheConfig& cacheConfig, std::map<std::string, std::string>& params) 
@@ -2219,12 +2422,50 @@ PageWindow ReadPageWindow(bool with_pagination, const std::map<std::string, std:
     return window;
 }
 
-std::string NextLink(const PageWindow& window, const std::map<std::string, std::string>& params) {
+std::string UrlEncodeComponent(std::string_view input) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(input.size());
+    for (const unsigned char c : input) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '_' || c == '.' || c == '~') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('%');
+            out.push_back(kHex[(c >> 4) & 0x0F]);
+            out.push_back(kHex[c & 0x0F]);
+        }
+    }
+    return out;
+}
+
+bool ShouldIncludeInNextLink(const std::string& key, const EndpointConfig* endpoint) {
+    if (key == "offset") {
+        return false;
+    }
+    if (::flapi::isReservedAuthKey(key)) {
+        return false;
+    }
+    if (endpoint != nullptr) {
+        for (const auto& field : endpoint->request_fields) {
+            if (field.fieldName == key) {
+                if (field.fieldIn == "body" || field.fieldIn == "header" || field.fieldIn == "path") {
+                    return false;
+                }
+                break;
+            }
+        }
+    }
+    return true;
+}
+
+std::string NextLink(const PageWindow& window, const std::map<std::string, std::string>& params,
+                     const EndpointConfig* endpoint = nullptr) {
     std::stringstream next_ss;
     next_ss << "?offset=" << (window.offset + window.limit);
     for (const auto& [key, value] : params) {
-        if (key != "offset") {
-            next_ss << "&" << key << "=" << value;
+        if (ShouldIncludeInNextLink(key, endpoint)) {
+            next_ss << "&" << UrlEncodeComponent(key) << "=" << UrlEncodeComponent(value);
         }
     }
     return next_ss.str();
@@ -2372,35 +2613,71 @@ std::optional<std::int64_t> CountGeneration(QueryExecutor& executor, CountCacheS
 // closed - DuckDB stops there. A result the cap cut is `truncated`, with total_count -1 (counting
 // would be the full read the cap avoids) and, on a page, `next` at offset + row_cap. A result
 // that ended within the cap goes through the paging rules below like any other.
+static bool ContainsRemoteUri(std::string_view sql) {
+    // Detect remote URLs in rendered SQL so paginated REST GET avoids a second
+    // full remote open/fetch (SELECT COUNT(*)) via single-pass COUNT(*) OVER().
+    static constexpr std::string_view kSchemes[] = {
+        "http://", "https://", "s3://", "s3a://", "s3n://",
+        "gs://",   "gcs://",   "az://", "abfs://", "abfss://",
+        "r2://",   "hf://",
+    };
+    std::string lower;
+    lower.reserve(sql.size());
+    for (const char c : sql) {
+        lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+    for (const auto scheme : kSchemes) {
+        if (lower.find(scheme) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
 template <class Run>
 static QueryResult RunPaginated(QueryExecutor& executor, const std::string& sql,
                                 const std::map<std::string, std::string>& params, bool with_pagination,
                                 DatabaseManager::TotalCount total, const ResultSink* sink,
-                                const CountCacheUse* count_cache, std::optional<idx_t> row_cap, Run&& run) {
+                                const CountCacheUse* count_cache, std::optional<idx_t> row_cap,
+                                const EndpointConfig* endpoint, Run&& run) {
     const PageWindow window = ReadPageWindow(with_pagination, params);
     const bool skip = total == DatabaseManager::TotalCount::Skip;
+    const bool use_window_count =
+        with_pagination && window.paged && !skip && window.limit > 0 && !row_cap.has_value() &&
+        ContainsRemoteUri(sql);
     std::string page_sql = sql;
     if (window.paged) {
-        const int64_t fetch = skip ? window.limit + 1 : window.limit;
-        page_sql = "SELECT * FROM (" + sql + ") AS subquery LIMIT " + std::to_string(fetch) +
-                   " OFFSET " + std::to_string(window.offset);
+        if (use_window_count) {
+            page_sql = "SELECT *, COUNT(*) OVER() AS __flapi_window_total_count FROM (" + sql +
+                       ") AS subquery LIMIT " + std::to_string(window.limit) + " OFFSET " +
+                       std::to_string(window.offset);
+        } else {
+            const int64_t fetch = skip ? window.limit + 1 : window.limit;
+            page_sql = "SELECT * FROM (" + sql + ") AS subquery LIMIT " + std::to_string(fetch) +
+                       " OFFSET " + std::to_string(window.offset);
+        }
     }
 
     run(page_sql, "main query", row_cap.has_value());
 
+    const idx_t drop_cols = (use_window_count && executor.columnCount() > 1) ? 1 : 0;
+    std::optional<int64_t> window_total_count;
+
     QueryResult result;
-    result.columns = executor.columnNames();
-    result.varying_types = executor.varyingJsonTypes();
+    result.columns = executor.columnNames(drop_cols);
+    result.varying_types = executor.varyingJsonTypes(drop_cols);
     const auto take = [&](idx_t max_rows, bool* more) {
         if (sink && sink->reset) {
             sink->reset();
         }
+        std::optional<int64_t>* total_capture = drop_cols > 0 ? &window_total_count : nullptr;
         if (sink) {
             result.streamed = true;
-            result.streamed_rows = QueryResult::streamResult(executor.result, max_rows, *sink, more);
+            result.streamed_rows =
+                QueryResult::streamResult(executor.result, max_rows, *sink, more, drop_cols, total_capture);
             return result.streamed_rows;
         }
-        result.data = executor.toJson(max_rows, more);
+        result.data = executor.toJson(max_rows, more, drop_cols, total_capture);
         return static_cast<idx_t>(result.data.size());
     };
 
@@ -2424,7 +2701,7 @@ static QueryResult RunPaginated(QueryExecutor& executor, const std::string& sql,
         if (more && (!window.paged || static_cast<int64_t>(*row_cap) < window.limit)) {
             result.truncated = true;
             if (window.paged) {
-                result.next = NextLink(PageWindow{true, static_cast<int64_t>(*row_cap), window.offset}, params);
+                result.next = NextLink(PageWindow{true, static_cast<int64_t>(*row_cap), window.offset}, params, endpoint);
             }
             return result;
         }
@@ -2454,7 +2731,7 @@ static QueryResult RunPaginated(QueryExecutor& executor, const std::string& sql,
     const bool short_page = rows < window.limit && (rows > 0 || window.offset == 0);
     if (skip) {
         if (rows > window.limit) {
-            result.next = NextLink(window, params);
+            result.next = NextLink(window, params, endpoint);
         } else if (short_page) {
             result.total_count = window.offset + rows;
         }
@@ -2462,6 +2739,8 @@ static QueryResult RunPaginated(QueryExecutor& executor, const std::string& sql,
     }
     if (short_page) {
         result.total_count = window.offset + rows;
+    } else if (window_total_count.has_value()) {
+        result.total_count = *window_total_count;
     } else {
         // #242: on a DuckLake-cached endpoint the count cannot change until the
         // catalog does; reuse it while the catalog's snapshot id is unchanged.
@@ -2496,7 +2775,7 @@ static QueryResult RunPaginated(QueryExecutor& executor, const std::string& sql,
         }
     }
     if (window.offset + window.limit < result.total_count) {
-        result.next = NextLink(window, params);
+        result.next = NextLink(window, params, endpoint);
     }
     return result;
 }
@@ -2507,10 +2786,11 @@ QueryResult DatabaseManager::executeQueryWithBindings(
     const std::map<std::string, std::string>& bind_values,
     const std::map<std::string, std::string>& for_template_params,
     bool with_pagination, TotalCount total, const ResultSink* sink, const CountCacheUse* count_cache,
-    std::optional<idx_t> row_cap)
+    std::optional<idx_t> row_cap, const EndpointConfig* endpoint)
 {
     auto executor = createQueryExecutor();
     return RunPaginated(executor, sql, for_template_params, with_pagination, total, sink, count_cache, row_cap,
+                        endpoint,
                         [&](const std::string& query, const char* what, bool streaming) {
                             executor.executeWithBindings(query, bindings, bind_values, what, streaming);
                         });
@@ -2525,12 +2805,36 @@ QueryResult DatabaseManager::executeQuery(const std::string& query,
 QueryResult DatabaseManager::executeQueryText(const std::string& query,
                                               const std::map<std::string, std::string>& params,
                                               bool with_pagination, TotalCount total, const ResultSink* sink,
-                                              const CountCacheUse* count_cache, std::optional<idx_t> row_cap) {
+                                              const CountCacheUse* count_cache, std::optional<idx_t> row_cap,
+                                              const EndpointConfig* endpoint) {
     auto executor = createQueryExecutor();
-    return RunPaginated(executor, query, params, with_pagination, total, sink, count_cache, row_cap,
+    return RunPaginated(executor, query, params, with_pagination, total, sink, count_cache, row_cap, endpoint,
                         [&](const std::string& sql, const char* what, bool streaming) {
                             executor.execute(sql, what, streaming);
                         });
+}
+
+QueryResult DatabaseManager::executeQueryPositional(const std::string& query,
+                                                    const std::vector<std::string>& positional_values,
+                                                    bool with_pagination, TotalCount total,
+                                                    const ResultSink* sink) {
+    if (positional_values.empty()) {
+        return executeQueryText(query, {}, with_pagination, total, sink, nullptr);
+    }
+    std::vector<PreparedBindingSpec> bindings;
+    bindings.reserve(positional_values.size());
+    std::map<std::string, std::string> bind_values;
+    for (std::size_t i = 0; i < positional_values.size(); ++i) {
+        const std::string key = std::to_string(i + 1);
+        PreparedBindingSpec spec;
+        spec.field_name = key;
+        spec.type = SqlParameterType::Varchar;
+        spec.position = i;
+        spec.absent_as_empty = false;
+        bindings.push_back(std::move(spec));
+        bind_values.emplace(key, positional_values[i]);
+    }
+    return executeQueryWithBindings(query, bindings, bind_values, {}, with_pagination, total, sink, nullptr);
 }
 
 WriteResult DatabaseManager::executeWrite(const EndpointConfig& endpoint, std::map<std::string, std::string>& params) {
@@ -2557,14 +2861,6 @@ WriteResult DatabaseManager::executeWrite(QueryExecutor& executor, const Endpoin
         if (first == std::string::npos) return "";
         size_t last = str.find_last_not_of(" \t\n\r");
         return str.substr(first, (last - first + 1));
-    };
-    auto startsWith = [](const std::string& str, const std::string& prefix) -> bool {
-        if (str.length() < prefix.length()) return false;
-        std::string strLower = str;
-        std::string prefixLower = prefix;
-        std::transform(strLower.begin(), strLower.end(), strLower.begin(), ::tolower);
-        std::transform(prefixLower.begin(), prefixLower.end(), prefixLower.begin(), ::tolower);
-        return strLower.compare(0, prefixLower.length(), prefixLower) == 0;
     };
 
     std::vector<std::string> statements = splitSqlStatements(processedQuery);
@@ -2610,9 +2906,8 @@ WriteResult DatabaseManager::executeWrite(QueryExecutor& executor, const Endpoin
     size_t statementsToExecute = statements.size();
     bool lastStatementIsSelect = false;
 
-    if (statements.size() > 1 && endpoint.operation.returns_data) {
-        std::string lastStatement = trim(statements.back());
-        lastStatementIsSelect = startsWith(lastStatement, "SELECT");
+    if (!statements.empty() && endpoint.operation.returns_data) {
+        lastStatementIsSelect = (ClassifyStatement(statements.back()) == StatementKind::Select);
         if (lastStatementIsSelect) {
             statementsToExecute = statements.size() - 1;
         }
@@ -2621,10 +2916,7 @@ WriteResult DatabaseManager::executeWrite(QueryExecutor& executor, const Endpoin
     for (size_t i = 0; i < statementsToExecute; ++i) {
         runStatement(i, "write operation statement " + std::to_string(i + 1));
 
-        std::string currentStatement = trim(statements[i]);
-        std::string upperStatement = currentStatement;
-        std::transform(upperStatement.begin(), upperStatement.end(), upperStatement.begin(), ::toupper);
-        bool hasReturningClause = upperStatement.find("RETURNING") != std::string::npos;
+        const bool hasReturningClause = HasReturningClause(statements[i]);
 
         // rows_affected is what the DML changed, summed over the statements.
         // It used to be the RESULT's row count - and a DML statement without
@@ -2645,7 +2937,7 @@ WriteResult DatabaseManager::executeWrite(QueryExecutor& executor, const Endpoin
         }
     }
 
-    if (endpoint.operation.returns_data && !hasReturningData && lastStatementIsSelect && statements.size() > 1) {
+    if (endpoint.operation.returns_data && !hasReturningData && lastStatementIsSelect) {
         runStatement(statements.size() - 1, "select returning data");
         if (executor.columnCount() > 0 && executor.rowCount() > 0) {
             result.returned_data = executor.toJson();
@@ -2786,22 +3078,32 @@ std::vector<ColumnInfo> DatabaseManager::getTableColumns(const std::string& sche
                     "WHERE table_schema = ? AND table_name = ? "
                     "ORDER BY ordinal_position";
         
-        // Create parameter map with numbered placeholders
-        std::map<std::string, std::string> params;
-        params["1"] = schema;
-        params["2"] = table;
-        
-        auto result = executeQuery(query, params, false);
+        auto result = executeQueryPositional(query, {schema, table}, false);
         
         if (result.data.t() == crow::json::type::Null || result.data.size() == 0) {
             return columns;
         }
 
         for (std::size_t i = 0; i < result.data.size(); ++i) {
+            const auto row = crow::json::load(result.data[i].dump());
+            if (!row) {
+                continue;
+            }
             ColumnInfo col;
-            col.name = result.data[i]["column_name"].dump();
-            col.type = result.data[i]["data_type"].dump();
-            col.nullable = result.data[i]["is_nullable"].dump() == "YES";
+            if (row.has("column_name") && row["column_name"].t() == crow::json::type::String) {
+                col.name = row["column_name"].s();
+            }
+            if (row.has("data_type") && row["data_type"].t() == crow::json::type::String) {
+                col.type = row["data_type"].s();
+            }
+            if (row.has("is_nullable")) {
+                const auto& nullable_val = row["is_nullable"];
+                if (nullable_val.t() == crow::json::type::True) {
+                    col.nullable = true;
+                } else if (nullable_val.t() == crow::json::type::String) {
+                    col.nullable = std::string(nullable_val.s()) == "YES";
+                }
+            }
             columns.push_back(std::move(col));
         }
     } catch (const std::exception& e) {

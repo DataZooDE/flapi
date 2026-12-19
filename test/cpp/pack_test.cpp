@@ -414,3 +414,96 @@ TEST_CASE("Pack exclude globs", "[pack][exclude]") {
     REQUIRE_FALSE(MatchesPackExclude("a/b/c.txt", {"a/*.txt"}));
     REQUIRE(MatchesPackExclude("a/c.txt", {"a/*.txt"}));
 }
+
+TEST_CASE("Pack embeds external extra_ui_assets_dir under ui-assets/ prefix", "[pack][ui-assets]") {
+    TempDir host_dir;
+    TempDir input;
+    PopulateSampleTree(input);
+    TempDir ui_assets;
+    ui_assets.WriteFile("manifest.json", R"({"version":"1.0","entry":"app.js"})");
+    ui_assets.WriteFile("app.js", "console.log('ui');");
+    ui_assets.WriteFile("chunks/chart.mjs", "export const ok = true;");
+
+    PackOptions opts;
+    opts.host_binary_override = WriteFakeHost(host_dir);
+    opts.source_date_epoch = 0;
+    opts.extra_ui_assets_dir = ui_assets.path();
+
+    TempFilePath out;
+    auto result = Pack(input.path(), out.path(), opts);
+    REQUIRE(result.entry_count == 7);
+
+    auto loc = LocateBundle(out.path());
+    REQUIRE(loc.has_value());
+    auto bytes = ReadAllBytes(out.path());
+    std::vector<std::uint8_t> zip(
+        bytes.begin() + static_cast<std::ptrdiff_t>(loc->offset),
+        bytes.begin() + static_cast<std::ptrdiff_t>(loc->offset + loc->size));
+    auto entries = ReadArchive(zip);
+
+    REQUIRE(entries.count("ui-assets/manifest.json") == 1);
+    REQUIRE(entries.count("ui-assets/app.js") == 1);
+    REQUIRE(entries.count("ui-assets/chunks/chart.mjs") == 1);
+    const auto& app_js = entries["ui-assets/app.js"];
+    REQUIRE(std::string(app_js.begin(), app_js.end()) == "console.log('ui');");
+}
+
+TEST_CASE("Pack refuses missing, symlinked, and secret files in extra_ui_assets_dir", "[pack][ui-assets][secrets]") {
+    TempDir host_dir;
+    TempDir input;
+    PopulateSampleTree(input);
+
+    SECTION("missing extra_ui_assets_dir throws PackError") {
+        PackOptions opts;
+        opts.host_binary_override = WriteFakeHost(host_dir);
+        opts.extra_ui_assets_dir = input.path() / "does-not-exist";
+        TempFilePath out;
+        REQUIRE_THROWS_AS(Pack(input.path(), out.path(), opts), PackError);
+    }
+
+    SECTION("symlink inside extra_ui_assets_dir throws PackError") {
+        TempDir outside;
+        auto target = outside.WriteFile("secret.js", "leak");
+        TempDir ui_assets;
+        ui_assets.WriteFile("app.js", "ok");
+        std::error_code ec;
+        std::filesystem::create_symlink(target, ui_assets.path() / "link.js", ec);
+        if (!ec) {
+            PackOptions opts;
+            opts.host_binary_override = WriteFakeHost(host_dir);
+            opts.extra_ui_assets_dir = ui_assets.path();
+            TempFilePath out;
+            REQUIRE_THROWS_AS(Pack(input.path(), out.path(), opts), PackError);
+        }
+    }
+
+    SECTION("secret files (.env, .key, .pem) inside extra_ui_assets_dir throw PackError") {
+        for (const char* secret_name : {".env", "certs/server.key", "certs/cert.pem"}) {
+            CAPTURE(secret_name);
+            TempDir ui_assets;
+            ui_assets.WriteFile("app.js", "ok");
+            ui_assets.WriteFile(secret_name, "SECRET");
+
+            PackOptions opts;
+            opts.host_binary_override = WriteFakeHost(host_dir);
+            opts.extra_ui_assets_dir = ui_assets.path();
+            TempFilePath out;
+            REQUIRE_THROWS_AS(Pack(input.path(), out.path(), opts), PackError);
+        }
+    }
+
+    SECTION("allow_secrets permits secret-named file inside extra_ui_assets_dir") {
+        TempDir ui_assets;
+        ui_assets.WriteFile("app.js", "ok");
+        ui_assets.WriteFile(".env", "ALLOWED=1");
+
+        PackOptions opts;
+        opts.host_binary_override = WriteFakeHost(host_dir);
+        opts.source_date_epoch = 0;
+        opts.allow_secrets = true;
+        opts.extra_ui_assets_dir = ui_assets.path();
+        TempFilePath out;
+        auto result = Pack(input.path(), out.path(), opts);
+        REQUIRE(result.entry_count == 6);
+    }
+}

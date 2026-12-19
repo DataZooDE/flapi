@@ -32,6 +32,10 @@ struct APIServerHostOptions {
     std::function<void(FlapiApp&)> routes;
     /// Asked about MCP calls (see McpCall).
     McpCallAuthorizer authorize_mcp_call;
+    /// Notified after an allowed MCP call finishes (Embedder::Options::mcp_call_finished).
+    McpCallFinished mcp_call_finished;
+    /// Notified when MCP authentication answers HTTP 401 (Embedder::Options::mcp_auth_failed).
+    McpAuthFailed mcp_auth_failed;
     /// true: authorize_mcp_call is the only authorization of MCP calls; flAPI's
     /// per-endpoint allowed-roles checks are skipped. Requires authorize_mcp_call.
     bool host_authorizes_mcp_calls = false;

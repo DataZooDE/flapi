@@ -150,6 +150,13 @@ public:
     static std::string RedactUrl(const std::string& url);
 
     /**
+     * True when `url` is a URI whose authority contains RFC 3986 userinfo
+     * (`user@host` or `user:pass@host`). An `@` in the path, query, or fragment
+     * returns false.
+     */
+    static bool HasUrlUserinfo(const std::string& url);
+
+    /**
      * The URL without its `?query` / `#fragment` (the part that names the object).
      */
     static std::string StripQuery(const std::string& url);

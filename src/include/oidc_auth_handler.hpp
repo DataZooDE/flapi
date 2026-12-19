@@ -31,6 +31,7 @@ struct OIDCTokenClaims {
     // time_point roughly 57 years after boot, and every comparison against
     // steady_clock::now() was false. Expiry silently never fired.
     std::chrono::system_clock::time_point issued_at;  // 'iat' claim
+    std::optional<std::chrono::system_clock::time_point> not_before; // 'nbf' claim
     std::chrono::system_clock::time_point expires_at; // 'exp' claim
     std::string jti;                  // JWT ID - unique token identifier
 };
@@ -81,7 +82,7 @@ private:
  * locks its own cache.
  */
 struct OIDCIssuerCache {
-    explicit OIDCIssuerCache(int jwks_cache_hours);
+    explicit OIDCIssuerCache(int jwks_cache_hours, int jwks_cooldown_seconds = 30);
 
     OIDCDiscoveryClient discovery;
     OIDCJWKSManager jwks;
@@ -112,6 +113,7 @@ public:
         bool enable_refresh_tokens = false;
         std::vector<std::string> scopes;
         int jwks_cache_hours = 24;
+        int jwks_cooldown_seconds = 30;
         // A field added here must also go into OIDCHandlerRegistry::KeyFor,
         // or endpoints differing only in it share one handler (#293).
     };
@@ -144,6 +146,13 @@ public:
      * @return true if token is expired
      */
     bool isTokenExpired(const OIDCTokenClaims& claims) const;
+
+    /**
+     * Check if a token is not yet valid per 'nbf' (considering clock skew)
+     * @param claims Token claims
+     * @return true if token 'nbf' is in the future beyond clock skew
+     */
+    bool isTokenNotYetValid(const OIDCTokenClaims& claims) const;
 
     /**
      * Check if a token's audience matches allowed audiences

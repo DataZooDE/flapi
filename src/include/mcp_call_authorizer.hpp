@@ -2,6 +2,7 @@
 
 #include <crow.h>
 
+#include <cstdint>
 #include <functional>
 #include <optional>
 #include <string>
@@ -137,5 +138,36 @@ struct McpTaskHooks {
 /// with -32603 "Internal error: the host could not start the task" (its text is
 /// logged, not sent) and no task is created.
 using McpTaskHooksFactory = std::function<McpTaskHooks(const std::string& tool_name, const std::string& principal)>;
+
+/// Outcome of an MCP call reported to flapi::Embedder::Options::mcp_call_finished.
+enum class McpCallOutcome { Ok, Error };
+
+/// Notified once per MCP call after the response is built, when the host's
+/// authorize_mcp_call allowed the call (or was unset) and the method is one
+/// that authorize_mcp_call covers (not listing or negotiation). Never fires
+/// when authorize_mcp_call refused or threw, or when MCP authentication
+/// rejected the request with 401.
+///
+/// Runs on flAPI's request threads, concurrently: it must be thread-safe. An
+/// exception is caught and logged and never alters or breaks the client
+/// response.
+using McpCallFinished = std::function<void(const McpCall& call,
+                                           McpCallOutcome outcome,
+                                           const std::string& error_text,
+                                           std::int64_t rows,
+                                           std::int64_t duration_ms)>;
+
+/// Notified when MCP protocol authentication fails and flAPI answers HTTP 401
+/// (on `initialize` or any authenticated MCP method). `reason` classifies the
+/// failure (e.g. "missing_token", "token_expired", "unknown_issuer",
+/// "invalid_token", "invalid_credentials"); `issuer_if_known` is the
+/// unverified JWT `iss` claim when present, else the configured OIDC issuer
+/// URL when OIDC is configured, else empty.
+///
+/// Runs on flAPI's request threads, concurrently: it must be thread-safe. An
+/// exception is caught and logged and never alters or breaks the 401 response.
+using McpAuthFailed = std::function<void(const crow::request& http_request,
+                                         const std::string& reason,
+                                         const std::string& issuer_if_known)>;
 
 }  // namespace flapi

@@ -143,3 +143,196 @@ TEST_CASE("a default RequestContext does not allocate", "[request_context][perf]
     RequestContext::mintRequestId(rc.request_id);
     REQUIRE(rc.requestIdView().size() == 20);
 }
+
+TEST_CASE("ParseTrustedProxyRule validates IPv4 and IPv6 CIDRs and rejects malformed inputs",
+          "[request_context][trusted_proxy]") {
+    TrustedProxyRule rule;
+    std::string err;
+
+    SECTION("IPv4 single address and CIDRs") {
+        REQUIRE(ParseTrustedProxyRule("10.0.0.1", rule, &err));
+        REQUIRE_FALSE(rule.is_ipv6);
+        REQUIRE(rule.prefix_len == 32);
+
+        REQUIRE(ParseTrustedProxyRule("0.0.0.0/0", rule, &err));
+        REQUIRE_FALSE(rule.is_ipv6);
+        REQUIRE(rule.prefix_len == 0);
+        REQUIRE(IsTrustedProxyIp("203.0.113.42", {rule}));
+        REQUIRE_FALSE(IsTrustedProxyIp("2001:db8::1", {rule}));
+
+        // Non-byte-aligned prefix masks host bits off.
+        REQUIRE(ParseTrustedProxyRule("192.168.1.200/25", rule, &err));
+        REQUIRE(rule.prefix_len == 25);
+        REQUIRE(IsTrustedProxyIp("192.168.1.128", {rule}));
+        REQUIRE(IsTrustedProxyIp("192.168.1.255", {rule}));
+        REQUIRE_FALSE(IsTrustedProxyIp("192.168.1.127", {rule}));
+
+        // Byte-aligned prefix masks trailing bytes off.
+        REQUIRE(ParseTrustedProxyRule("  10.20.30.40/16\t", rule, &err));
+        REQUIRE(rule.prefix_len == 16);
+        REQUIRE(IsTrustedProxyIp("10.20.0.1", {rule}));
+        REQUIRE_FALSE(IsTrustedProxyIp("10.21.0.1", {rule}));
+    }
+
+    SECTION("IPv6 single address and CIDRs (/0, /48, /52, /64, /128)") {
+        REQUIRE(ParseTrustedProxyRule("2001:db8::1", rule, &err));
+        REQUIRE(rule.is_ipv6);
+        REQUIRE(rule.prefix_len == 128);
+        REQUIRE(IsTrustedProxyIp("2001:0db8:0000:0000::1", {rule}));
+        REQUIRE_FALSE(IsTrustedProxyIp("2001:db8::2", {rule}));
+
+        REQUIRE(ParseTrustedProxyRule("::/0", rule, &err));
+        REQUIRE(rule.is_ipv6);
+        REQUIRE(rule.prefix_len == 0);
+        REQUIRE(IsTrustedProxyIp("2001:db8::1", {rule}));
+        REQUIRE(IsTrustedProxyIp("fe80::1", {rule}));
+        REQUIRE_FALSE(IsTrustedProxyIp("10.0.0.1", {rule}));
+
+        REQUIRE(ParseTrustedProxyRule("2001:db8:abcd:ffff::1/48", rule, &err));
+        REQUIRE(rule.is_ipv6);
+        REQUIRE(rule.prefix_len == 48);
+        REQUIRE(IsTrustedProxyIp("2001:db8:abcd:0001::1", {rule}));
+        REQUIRE_FALSE(IsTrustedProxyIp("2001:db8:abce::1", {rule}));
+
+        // Non-byte-aligned /52 prefix checks upper nibble of the 4th hextet (bits 48..51).
+        REQUIRE(ParseTrustedProxyRule("2001:db8:0:1fff::1/52", rule, &err));
+        REQUIRE(rule.is_ipv6);
+        REQUIRE(rule.prefix_len == 52);
+        REQUIRE(IsTrustedProxyIp("2001:db8:0:1000::2", {rule}));
+        REQUIRE(IsTrustedProxyIp("2001:db8:0:1fff:ffff::", {rule}));
+        REQUIRE_FALSE(IsTrustedProxyIp("2001:db8:0:2000::1", {rule}));
+        REQUIRE_FALSE(IsTrustedProxyIp("2001:db8:0:0fff::1", {rule}));
+
+        REQUIRE(ParseTrustedProxyRule("fd00:1234:5678:9abc::/64", rule, &err));
+        REQUIRE(IsTrustedProxyIp("fd00:1234:5678:9abc:dead:beef::1", {rule}));
+        REQUIRE_FALSE(IsTrustedProxyIp("fd00:1234:5678:9abd::1", {rule}));
+
+        REQUIRE(ParseTrustedProxyRule("2001:db8::5/128", rule, &err));
+        REQUIRE(IsTrustedProxyIp("2001:db8::5", {rule}));
+        REQUIRE_FALSE(IsTrustedProxyIp("2001:db8::4", {rule}));
+    }
+
+    SECTION("invalid entries and CIDR prefixes") {
+        const std::vector<std::string> bad_empty = {"", "   \t\r\n"};
+        for (const auto& s : bad_empty) {
+            err.clear();
+            REQUIRE_FALSE(ParseTrustedProxyRule(s, rule, &err));
+            REQUIRE(err.find("empty") != std::string::npos);
+        }
+
+        const std::vector<std::string> bad_ips = {
+            "not-an-ip", "999.0.0.1", "[::1", std::string(65, '1'), "10.0.0.1:80:90"
+        };
+        for (const auto& s : bad_ips) {
+            INFO("bad ip: " << s);
+            err.clear();
+            REQUIRE_FALSE(ParseTrustedProxyRule(s, rule, &err));
+            REQUIRE(err.find("invalid IP address") != std::string::npos);
+        }
+
+        const std::vector<std::string> bad_prefixes = {
+            "10.0.0.0/", "10.0.0.0/abc", "10.0.0.0/-1", "10.0.0.0/1234", "2001:db8::/-8", "2001:db8::/x"
+        };
+        for (const auto& s : bad_prefixes) {
+            INFO("bad prefix: " << s);
+            err.clear();
+            REQUIRE_FALSE(ParseTrustedProxyRule(s, rule, &err));
+            REQUIRE(err.find("invalid CIDR prefix") != std::string::npos);
+        }
+
+        err.clear();
+        REQUIRE_FALSE(ParseTrustedProxyRule("10.0.0.0/33", rule, &err));
+        REQUIRE(err.find("out of range") != std::string::npos);
+
+        err.clear();
+        REQUIRE_FALSE(ParseTrustedProxyRule("2001:db8::/129", rule, &err));
+        REQUIRE(err.find("out of range") != std::string::npos);
+
+        // nullptr error sink is accepted.
+        REQUIRE_FALSE(ParseTrustedProxyRule("", rule, nullptr));
+        REQUIRE_FALSE(ParseTrustedProxyRule("bad", rule, nullptr));
+        REQUIRE_FALSE(ParseTrustedProxyRule("10.0.0.0/33", rule, nullptr));
+    }
+}
+
+TEST_CASE("IPv4-mapped IPv6 normalization and bracketed/port parsing",
+          "[request_context][trusted_proxy]") {
+    TrustedProxyRule v4_rule, v6_rule;
+    REQUIRE(ParseTrustedProxyRule("10.0.0.0/8", v4_rule));
+    REQUIRE(ParseTrustedProxyRule("::/0", v6_rule));
+
+    // ::ffff:10.0.0.1 normalizes to IPv4 10.0.0.1.
+    REQUIRE(IsTrustedProxyIp("::ffff:10.0.0.1", {v4_rule}));
+    REQUIRE_FALSE(IsTrustedProxyIp("::ffff:10.0.0.1", {v6_rule}));
+    REQUIRE_FALSE(IsTrustedProxyIp("::ffff:192.168.1.1", {v4_rule}));
+
+    // Non-v4-mapped IPv6 addresses stay IPv6 (tests prefix non-zero break and ff check).
+    REQUIRE(IsTrustedProxyIp("0:0:0:0:1:ffff:10.0.0.1", {v6_rule}));
+    REQUIRE(IsTrustedProxyIp("::1", {v6_rule}));
+    REQUIRE(IsTrustedProxyIp("::feff:10.0.0.1", {v6_rule}));
+
+    // Bracketed IPv6 with port, IPv4 with port, quoted and padded forms.
+    TrustedProxyRule loopback6;
+    REQUIRE(ParseTrustedProxyRule("::1/128", loopback6));
+    REQUIRE(IsTrustedProxyIp("[::1]:8080", {loopback6}));
+    REQUIRE(IsTrustedProxyIp("  \"[::1]:443\"  ", {loopback6}));
+
+    TrustedProxyRule doc6;
+    REQUIRE(ParseTrustedProxyRule("2001:db8::/32", doc6));
+    REQUIRE(IsTrustedProxyIp("[2001:db8::1]:443", {doc6}));
+
+    REQUIRE(IsTrustedProxyIp("10.0.0.1:12345", {v4_rule}));
+    REQUIRE(IsTrustedProxyIp("\"10.0.0.2:8080\"", {v4_rule}));
+    REQUIRE_FALSE(IsTrustedProxyIp("[::1", {loopback6}));
+    REQUIRE_FALSE(IsTrustedProxyIp("", {v4_rule}));
+    REQUIRE_FALSE(IsTrustedProxyIp("10.0.0.1", {}));
+    REQUIRE_FALSE(IsTrustedProxyIp("not-an-ip", {v4_rule}));
+
+    // FormatIp normalizes dual-stack peer IP to IPv4 dotted quad.
+    REQUIRE(ResolveClientIp("::ffff:10.0.0.5", {}, {v4_rule}) == "10.0.0.5");
+    REQUIRE(ResolveClientIp("[2001:0db8::0001]:443", {}, {doc6}) == "2001:db8::1");
+}
+
+TEST_CASE("ResolveClientIp handles X-Forwarded-For chains, spoofing, and malformed hops",
+          "[request_context][trusted_proxy]") {
+    TrustedProxyRule proxy_v4, proxy_v6;
+    REQUIRE(ParseTrustedProxyRule("10.0.0.0/8", proxy_v4));
+    REQUIRE(ParseTrustedProxyRule("fc00::/7", proxy_v6));
+    const std::vector<TrustedProxyRule> rules{proxy_v4, proxy_v6};
+
+    SECTION("no rules, untrusted peer, or unparseable peer returns peer") {
+        REQUIRE(ResolveClientIp("10.0.0.1", {"203.0.113.9"}, {}) == "10.0.0.1");
+        REQUIRE(ResolveClientIp("203.0.113.5", {"198.51.100.1"}, rules) == "203.0.113.5");
+        REQUIRE(ResolveClientIp("not-an-ip", {"203.0.113.9"}, rules) == "not-an-ip");
+        REQUIRE(ResolveClientIp("10.0.0.1", {}, rules) == "10.0.0.1");
+        REQUIRE(ResolveClientIp("10.0.0.1", {" , ,  "}, rules) == "10.0.0.1");
+    }
+
+    SECTION("multi-hop chain peels trusted proxies from right to left and resists spoofing") {
+        // Left-most IP is spoofed by the client; real client is 198.51.100.7.
+        REQUIRE(ResolveClientIp("10.0.0.1", {"1.2.3.4, 198.51.100.7, 10.0.0.2"}, rules) == "198.51.100.7");
+
+        // Multiple X-Forwarded-For headers are concatenated in order.
+        REQUIRE(ResolveClientIp("10.0.0.1",
+                                {"1.2.3.4, 198.51.100.7", " , fd00::2 , 10.0.0.3:8080 "},
+                                rules) == "198.51.100.7");
+
+        // Dual-stack peer with bracketed IPv6 client hop.
+        REQUIRE(ResolveClientIp("::ffff:10.0.0.9",
+                                {"\"[2001:0db8::000a]:54321\", 10.0.0.4"},
+                                rules) == "2001:db8::a");
+    }
+
+    SECTION("all trusted hops return leftmost valid hop") {
+        REQUIRE(ResolveClientIp("10.0.0.1", {"10.1.1.1, 10.2.2.2, fd00::1"}, rules) == "10.1.1.1");
+    }
+
+    SECTION("malformed hops stop resolution cleanly") {
+        // Garbage encountered before reaching an untrusted hop falls back to peer.
+        REQUIRE(ResolveClientIp("10.0.0.1", {"203.0.113.5, garbage, 10.0.0.2"}, rules) == "10.0.0.1");
+        // Garbage strictly to the left of an untrusted hop is never inspected.
+        REQUIRE(ResolveClientIp("10.0.0.1", {"garbage, 203.0.113.5, 10.0.0.2"}, rules) == "203.0.113.5");
+        // Single garbage hop falls back to formatted peer.
+        REQUIRE(ResolveClientIp("::ffff:10.0.0.1", {"not-an-ip"}, rules) == "10.0.0.1");
+    }
+}

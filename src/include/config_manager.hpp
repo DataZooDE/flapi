@@ -20,12 +20,15 @@
 #include <yaml-cpp/yaml.h>
 
 #include "audit_logger.hpp"
+#include "request_context.hpp"
 #include "trace_capture_policy.hpp"
 #include "tracing_config.hpp"
 #include "route_translator.hpp"
 #include "extended_yaml_parser.hpp"
 #include "path_utils.hpp"
 #include "endpoint_reload.hpp"
+#include "dashboard_config.hpp"
+#include "dashboard_loader.hpp"
 
 namespace flapi {
 
@@ -72,6 +75,11 @@ struct HeartbeatConfig {
     std::unordered_map<std::string, std::string> params;
 };
 
+struct HttpConfig {
+    std::vector<std::string> trusted_proxies;
+    std::vector<TrustedProxyRule> trusted_proxy_rules;
+};
+
 struct RateLimitConfig {
     // True once an endpoint actually declared a `rate-limit:` block. Needed to
     // tell "did not mention it" from "explicitly switched it off": both leave
@@ -106,6 +114,8 @@ struct AuthFromSecretManagerConfig {
     // config has an `init:` key (init_declared), even an empty one.
     std::string init;
     bool init_declared = false;
+    // Optional background refresh interval (e.g. "5m", "30s") parsed via TimeInterval::parseInterval.
+    std::optional<std::string> refresh;
 
     const std::string& getInit() const { return init; }
     void setInit(const std::string& initSql) { init = initSql; }
@@ -134,8 +144,10 @@ struct OIDCConfig {
 
     // Claim mapping
     std::string username_claim = "sub";               // Which claim contains username
+    bool username_claim_explicit = false;             // True when explicitly configured
     std::string email_claim = "email";
     std::string roles_claim = "roles";
+    bool roles_claim_explicit = false;                // True when explicitly configured
     std::string groups_claim = "groups";
 
     // Nested claim paths (for realm_access.roles style)
@@ -148,6 +160,7 @@ struct OIDCConfig {
 
     // JWKS caching
     int jwks_cache_hours = 24;                        // How long to cache JWKS
+    int jwks_cooldown_seconds = 30;                   // Cooldown after unresolved unknown-kid miss
 };
 
 struct AuthConfig {
@@ -156,7 +169,9 @@ struct AuthConfig {
     std::vector<AuthUser> users;
     std::optional<AuthFromSecretManagerConfig> from_aws_secretmanager;
     std::string jwt_secret;
-    std::string jwt_issuer;
+    std::string jwt_issuer = "flapi";
+    std::vector<std::string> allowed_audiences;
+    bool require_exp = false;
     std::optional<OIDCConfig> oidc;                   // NEW: OIDC configuration
     // Roles the authenticated principal must hold (any one of them). Empty
     // means "any authenticated principal". Enforced by AuthMiddleware with 403.
@@ -530,6 +545,8 @@ struct MCPAuthConfig {
     std::vector<AuthUser> users;  // For Basic auth - inline user list
     std::string jwt_secret;
     std::string jwt_issuer = "flapi";
+    std::vector<std::string> allowed_audiences;
+    bool require_exp = false;
     std::optional<OIDCConfig> oidc;  // NEW: OIDC configuration
     std::unordered_map<std::string, MCPMethodAuthConfig> methods;
 
@@ -580,6 +597,7 @@ struct DuckDBConfig {
     std::string db_path;  // New field for database path
     std::vector<std::string> default_extensions;
     bool offline_extensions = false;  // FLAPI_EXTENSIONS_OFFLINE: never download, fail fast on a missing extension
+    bool allow_unsigned_extensions = true;  // duckdb.allow-unsigned-extensions (defaults to true for custom/ERPL extensions)
 };
 
 // duckdb-hardening (#253): what SQL templates may reach. A top-level block, not under
@@ -587,8 +605,11 @@ struct DuckDBConfig {
 enum class ExternalAccessMode { Auto, Full, Restricted };
 
 struct DuckDBHardeningConfig {
+    // Effective mode after applying any operator-side external-access floor (#262).
     // auto = restricted when the main config file is remote, full otherwise.
     ExternalAccessMode external_access = ExternalAccessMode::Auto;
+    // The mode parsed from `duckdb-hardening.external-access` (before floor composition).
+    ExternalAccessMode configured_external_access = ExternalAccessMode::Auto;
     // Absolute (relative entries resolve against the working directory, like every
     // relative path a template reads) and each ending in '/'; URLs kept as written.
     std::vector<std::string> allowed_directories;
@@ -622,6 +643,15 @@ struct HttpsConfig {
     bool enabled = false;
     std::string ssl_cert_file;
     std::string ssl_key_file;
+};
+
+struct DashboardsGlobalConfig {
+    std::string ui_assets_dir;
+    bool ui_assets_dir_explicit = false;
+    std::string ui_assets_version;
+    std::string ui_assets_entry = "app.js";
+    std::string extension_version;
+    std::string public_origin;
 };
 
 // W1.2: CORS allowlist configuration. Empty fields preserve the historic
@@ -735,7 +765,9 @@ public:
     // failure aborting loadConfig(). Off by default - a server must not start with
     // a file it could not load. Set before loadConfig().
     void setCollectLoadErrors(bool collect) { collect_load_errors_ = collect; }
+    void setOpenAuditSink(bool open) { open_audit_sink_ = open; }
     const std::vector<std::string>& getLoadErrors() const { return load_errors_; }
+    const std::vector<std::string>& getLoadWarnings() const { return load_warnings_; }
 
     // Getters for configuration values
     std::string getProjectName() const;
@@ -761,6 +793,8 @@ public:
     const DuckDBConfig& getDuckDBConfig() const;
     const HttpsConfig& getHttpsConfig() const;
     const CorsConfig& getCorsConfig() const { return cors_config; }
+    const HttpConfig& getHttpConfig() const { return http_config; }
+    std::string resolveClientIp(const crow::request& req) const;
     bool isHttpsEnforced() const;
     bool isAuthEnabled() const;
     std::optional<OIDCConfig> getGlobalOIDCConfig() const;
@@ -843,6 +877,15 @@ public:
     /// overlaps) and state shared across requests (the MCP list cache) use
     /// this: a write lands on the live table, so it must be judged against it.
     std::shared_ptr<const std::vector<EndpointConfig>> liveEndpointsSnapshot() const;
+
+    // Dashboards (#307/#308/#309/#310): copy-on-write snapshot mirroring endpoints.
+    std::shared_ptr<const std::vector<DashboardConfig>> getDashboards() const;
+    std::shared_ptr<const std::vector<DashboardConfig>> liveDashboardsSnapshot() const;
+    std::optional<DashboardConfig> getDashboardById(const std::string& id) const;
+    const DashboardsGlobalConfig& getDashboardsGlobalConfig() const { return dashboards_global_config; }
+    void setDashboardPlanner(std::function<void(DashboardConfig&)> planner);
+    std::vector<std::string> planLoadedDashboards(bool collect_errors = false);
+    void validateDashboardAssets(class DatabaseManager& db_manager);
     static const EndpointConfig* findEndpoint(const std::vector<EndpointConfig>& endpoints,
                                               const std::string& path);
     static const EndpointConfig* findEndpoint(const std::vector<EndpointConfig>& endpoints,
@@ -868,6 +911,7 @@ public:
     // silently diverge.
     const CapturePolicy& getCapturePolicy() const;
     const std::string& getLogLevel() const { return log_level; }
+    void setLogLevel(const std::string& level) { log_level = level; }
     int getStallTimeoutSeconds() const { return stall_timeout_s; }
     /// `max-request-body-bytes`: a request with a larger body is refused with 413
     /// while it is read, before any middleware or route. 0: no limit.
@@ -1097,6 +1141,8 @@ public:
     /// removed GET and POST alike.
     bool removeEndpoint(const EndpointConfig& endpoint);
 
+    std::vector<std::string> collectHtmlEscapingWarnings(const EndpointConfig& config,
+                                                         const std::string& source) const;
     void warnOnUnknownTopLevelKeys() const;
     // Warns about keys that are parsed but acted on by nothing (server-name,
     // storage: with a local template path, connections.*.log-queries /
@@ -1111,6 +1157,7 @@ protected:
     // Set while the startup scan of template.path loads endpoint files: a template-source outside it is refused.
     bool enforce_template_containment_ = false;
     std::vector<std::string> load_errors_;
+    mutable std::vector<std::string> load_warnings_;
     YAML::Node config;
     std::string project_name;
     TracingConfig tracing_config;
@@ -1143,6 +1190,13 @@ protected:
     // mutex and then need no lock at all. See endpointsSnapshot().
     std::shared_ptr<const std::vector<EndpointConfig>> endpoints_snapshot{
         std::make_shared<const std::vector<EndpointConfig>>()};
+    std::shared_ptr<const std::vector<DashboardConfig>> dashboards_snapshot{
+        std::make_shared<const std::vector<DashboardConfig>>()};
+    std::function<void(DashboardConfig&)> dashboard_planner_;
+    std::vector<std::string> dashboardFilesToScan() const;
+    DashboardConfig loadDashboardCandidate(const std::string& config_file,
+                                           ExtendedYamlParser& yaml,
+                                           const std::function<void(DashboardConfig&)>& planner) const;
     // std::mutex is not movable, but ConfigManager is (config_manager_test.cpp
     // move-assigns one). Moving must not carry lock state: a freshly constructed
     // mutex is the correct result, because moving an object other threads are
@@ -1221,6 +1275,7 @@ protected:
     // Throws when mcp.path or the /mcp/jsonrpc alias is a configured endpoint's url-path.
     void checkMcpPathAgainstEndpoints() const;
     HttpsConfig https_config;
+    DashboardsGlobalConfig dashboards_global_config;
     CorsConfig cors_config;
     GlobalHeartbeatConfig global_heartbeat_config;
     DuckLakeConfig ducklake_config;
@@ -1229,7 +1284,9 @@ protected:
     MCPConfig mcp_config;
     StorageConfig storage_config;
     AuditConfig audit_config;
+    HttpConfig http_config;
     std::shared_ptr<AuditLogger> audit_logger_;   // built in parseAuditConfig()
+    bool open_audit_sink_ = true;
     bool telemetry_enabled = true;
     double telemetry_sample_rate = 1.0;
     ExtendedYamlParser yaml_parser;
@@ -1252,9 +1309,12 @@ protected:
     void parseDuckDBConfig();
     void parseHttpsConfig();
     void parseCorsConfig();
+    void parseHttpConfig();
     void parseTemplateConfig();
+    void parseDashboardsConfig();
     void parseDuckLakeConfig();
     void parseDuckDBHardeningConfig();
+    void validateDuckDBHardeningPolicy() const;
     void parseMCPConfig();
     void parseAuditConfig();
     void parseTracingConfig();

@@ -20,6 +20,7 @@ This document provides a complete reference for the `flapi` server executable's 
    - [Configuration Service](#configuration-service---config-service)
    - [Configuration Service Token](#configuration-service-token---config-service-token)
    - [Cache Warm-up](#cache-warm-up---cache-warmup---no-cache-warmup)
+   - [External Access Floor](#external-access-floor---external-access-floor)
 3. [Self-Packaging Subcommands](#3-self-packaging-subcommands)
    - [`flapi pack`](#flapi-pack----create-a-self-contained-binary)
    - [`flapi info`](#flapi-info----inspect-the-running-binarys-bundle)
@@ -84,7 +85,7 @@ flAPI runs as a unified server providing both REST API and MCP (Model Context Pr
 ```
 
 Once the port is bound the server logs
-`flAPI server listening on http://<host>:<port> (REST API; MCP at http://<host>:<port>/mcp/jsonrpc)`.
+`flAPI server listening on http://<host>:<port> (REST API; MCP at http://<host>:<port>/mcp and http://<host>:<port>/mcp/jsonrpc)` (using the configured `mcp.path` if customized).
 
 ---
 
@@ -237,7 +238,8 @@ Controls the amount of log output. More verbose levels include all messages from
 **Precedence (highest wins):**
 1. `--log-level` CLI flag
 2. `FLAPI_LOG_LEVEL` environment variable
-3. Built-in default (`info`)
+3. `log-level` from `flapi.yaml`
+4. Built-in default (`info`)
 
 `warn` is accepted as an alias of `warning` everywhere (flag,
 `FLAPI_LOG_LEVEL`, and `log-level:` in `flapi.yaml`). Invalid values cause
@@ -305,6 +307,7 @@ Loads and validates the configuration file, checking for:
   and the remaining files are still checked. A normal start still stops at the first.
 - Connection configuration validity
 - URL path format compliance
+- Dashboard YAML and SQL script linting/planning (when dashboards or `dashboards.ui-assets-dir` are configured, `--validate-config` initializes DuckDB to run the `anofox_lint_dashboard` / `anofox_plan_dashboard` contract and verify UI asset manifests; otherwise DuckDB is not opened). Audit log sinks are never opened or created during `--validate-config`, and all config-load warnings (such as unknown endpoint keys, `${VAR}` usage, or security auditor warnings) are printed regardless of `--log-level`.
 
 After validation, the server exits immediately with an appropriate exit code.
 
@@ -362,6 +365,7 @@ When enabled, exposes REST API endpoints and MCP tools for managing endpoints, t
 | `PUT /api/v1/_config/endpoints/{path}/template` | Update SQL template |
 | `POST /api/v1/_config/endpoints/{path}/cache/refresh` | Refresh a cache now (`?full=true`: drop and rebuild) |
 | `GET /api/v1/_config/schema` | Database schema introspection |
+| `POST /api/v1/_config/auth/secrets/refresh` | Refresh AWS Secrets Manager basic-auth users on demand |
 | `GET /api/v1/_config/health` | Health and server version |
 | `GET /api/v1/_config/metrics` | Runtime metrics |
 
@@ -457,6 +461,23 @@ Overrides `ducklake.warmup` and every endpoint's `cache.warmup` for this run.
 wants: `./flapi -c flapi.yaml --no-cache-warmup` and probe `/health` (it answers `200`, `degraded`, listing
 the unbuilt caches). An invalid value exits with code 1. `ducklake.read-only: true` always means `never`.
 
+### External Access Floor (`--external-access-floor`)
+
+Sets an operator-side minimum for `duckdb-hardening.external-access` that `flapi.yaml` cannot lower (`restricted` > `full`).
+
+| Property | Value |
+|----------|-------|
+| Long form | `--external-access-floor <full\|restricted>` |
+| Type | string (enum) |
+| Default | unset (config controls) |
+| Valid values | `full`, `restricted` |
+| Environment variable | `FLAPI_EXTERNAL_ACCESS_FLOOR` |
+
+**Precedence and composition:**
+- `--external-access-floor` overrides `FLAPI_EXTERNAL_ACCESS_FLOOR` when both are set; invalid values exit 1 before config loading.
+- Effective external-access mode is the stricter of the floor and `duckdb-hardening.external-access` (`restricted` > `full`). Under a `restricted` floor, a config setting `external-access: full` or omitting `duckdb-hardening:` still runs in `restricted` mode.
+- Startup logs both the configured mode and the floor/effective mode (`duckdb-hardening policy: configured=..., floor=..., effective=...`).
+
 ### Disable Telemetry (`--no-telemetry`)
 
 Disables all telemetry events.
@@ -536,6 +557,8 @@ with no network access. Precedence: `duckdb.extension_directory` in the config >
 Extensions are platform-specific, so pack on (or `--extensions-dir` for) the target platform. On macOS
 they usually exceed the 16 MiB reserved segment; raise `FLAPI_RESERVED_BUNDLE_MIB` at build time or use
 `--macos-append`.
+
+**Dashboards and UI assets.** `flapi pack` automatically bundles dashboard definitions in `dashboards/` (as well as any under `template.path`) and, when `dashboards.ui-assets-dir` points outside `--in`, copies those UI assets into the bundle under `ui-assets/` so `ui://` MCP Apps work out of the single executable with no external asset directory.
 
 **Never bundled: the DuckLake catalog.** The configured `ducklake.metadata-path` (and its `.wal`) and
 `data-path`, when they lie inside `--in`, and any `*.ducklake`, `*.ducklake.wal` or `*.ducklake.files`
@@ -688,7 +711,7 @@ refreshes from its source tree.
 
 `--config` falls back to `FLAPI_CONFIG`, then `flapi.yaml`. `--log-level` (default `warning`) and
 `--no-telemetry` are accepted after the subcommand too (`flapi cache refresh --all --no-telemetry`); the
-one-shot sends no telemetry either way.
+one-shot sends no telemetry either way. `flapi cache refresh` enforces `FLAPI_EXTERNAL_ACCESS_FLOOR` (and the config's `duckdb-hardening.external-access` policy) before running populate templates, matching the server's external-access restrictions.
 
 A refresh whose cursor watermark does not look like `cursor.type` (e.g. `type: integer` over a VARCHAR
 column) drops the watermark and loads the full source; the audit row's `message` says so
@@ -701,12 +724,15 @@ column) drops the watermark and loads the full source; the audit row's `message`
 # and every INSTALL in connections.*.init
 flapi extensions install --config flapi.yaml --dir /opt/flapi/extensions
 
-# Or name them; @repo for non-core repositories
+# Or name them; @repo for non-core repositories or full HTTP(S) repository URLs
 flapi extensions install --dir /opt/flapi/extensions httpfs parquet ducklake bigquery@community
+flapi extensions install --dir /opt/flapi/extensions myext@https://extensions.example.com/repo
 
 # flAPI's default set (httpfs ducklake fts postgres sqlite): what a release ships in extensions/
 flapi extensions install --defaults --dir ./extensions
 ```
+
+In `connections.*.init` or CLI arguments, `@<repo>` accepts both named repositories (e.g., `@community`) and full `http://` / `https://` repository URLs (`INSTALL ext FROM 'https://...'`).
 
 Installs into `--dir` (default: `FLAPI_EXTENSION_DIRECTORY`, then DuckDB's own default) and exits `1` if
 any extension failed, after reporting every failure. Run it at image build time; at runtime set
@@ -737,6 +763,7 @@ builds keep their symbols unless you pass the option.
 | `FLAPI_CONFIG_SERVICE_TOKEN` | Authentication token for configuration service API | `--config-service-token` fallback |
 | `FLAPI_NO_TELEMETRY` | Disable telemetry when set to `1`, `true`, or `yes` | `--no-telemetry` fallback |
 | `FLAPI_CACHE_WARMUP` | `always`, `if-empty` or `never`; invalid values exit 1 | `--cache-warmup` fallback |
+| `FLAPI_EXTERNAL_ACCESS_FLOOR` | `full` or `restricted`; operator minimum that `flapi.yaml` cannot lower; invalid values exit 1 | `--external-access-floor` fallback |
 | `FLAPI_EXTENSION_DIRECTORY` | Default `extension_directory` when the config sets none; replaces the bundled and shipped directories | DuckDB startup, `flapi extensions install` |
 | `FLAPI_EXTENSIONS_OFFLINE` | `1`/`true`/`yes`: never download extensions; a missing one stops startup | DuckDB startup |
 | `AWS_ENDPOINT_URL_SECRETS_MANAGER` | Secrets Manager endpoint for `auth.from-aws-secretmanager` (startup warns; `AWS_ENDPOINT_URL` is not used for it) | startup |
@@ -809,7 +836,8 @@ deployment ready for traffic.
 ### CI/CD Validation
 
 ```bash
-# Validate configuration in CI pipeline (does not open the database)
+# Validate configuration in CI pipeline (skips audit sink, prints all config-load warnings;
+# opens DuckDB only when dashboards or dashboards.ui-assets-dir are configured)
 ./flapi -c flapi.yaml --validate-config
 
 # Start the real server without touching any data source

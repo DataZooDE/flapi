@@ -117,7 +117,14 @@ Children of that span:
 
 Both query paths are covered: the unprepared path and the prepared path that any
 endpoint with typed request fields takes. A paginated endpoint produces a
-separate span for its count query, so the two costs are visible apart.
+separate span for its count query when needed (short pages, DuckLake-cached
+hits, and remote-URI queries computed via single-pass `COUNT(*) OVER()` avoid
+the second query).
+
+The HTTP `SERVER` span sets `flapi.url.has_query` from the raw request URL/query
+parameters and `db.response.returned_rows` on completed REST reads/writes (and
+MCP tool calls). Each REST and MCP audit record also records `row_count` and
+`client_ip` (resolved via `http.trusted-proxies` when configured).
 
 An MCP `tools/call` is **one** span carrying both the `http.*` and the
 `mcp.*`/`gen_ai.*` attribute sets, named `tools/call <tool>`.
@@ -194,7 +201,7 @@ keeps one connection per request thread).
 
 Note the overhead is per *query*, and fixed. On a request doing real work it does
 not show; on a trivial one it is a third of the database time. A paginated
-endpoint runs two queries and pays it twice.
+endpoint runs two queries (and pays it twice) only when it needs a separate `COUNT` query — remote-URI GETs use a single-pass `COUNT(*) OVER()`, short pages and `total-count: false` endpoints run one query, and DuckLake-cached endpoints reuse the cached snapshot count.
 
 It is off by default, and applies only to requests that are actually sampled — a
 1% sampling ratio pays 1% of this, not all of it.
@@ -414,7 +421,23 @@ every outcome: a 200 from an offloaded handler, and a 401/403/429 a middleware
 answered before any handler ran. So does the `Request: <conn> <url> HTTP/1.1 GET /path`
 line: Crow writes it before any middleware has run, so the handler holds it for the
 few instructions until the request has an id and then writes it - once - with the id
-attached.
+attached. `FlapiLogHandler` also protects against log injection across text and JSON
+outputs by escaping C0/ANSI control characters, `DEL` (`0x7F`), Unicode line
+separators (`U+0085`, `U+2028`, `U+2029`), and delimiter-preceded correlation keys
+before writing log lines.
+
+### Embedded host MCP audit hooks
+
+When flAPI runs inside a C++ host program via `flapi::Embedder`, two optional
+callbacks on `Embedder::Options` feed MCP events directly into the host's own
+audit or telemetry pipeline without parsing log files:
+
+- **`mcp_call_finished`** — invoked after every MCP call completes, with
+  `McpCallOutcome` (method, resolved endpoint/tool name, caller principal,
+  timing, returned row count, and outcome status).
+- **`mcp_auth_failed`** — invoked whenever Layer-1 MCP authentication refuses
+  a request, allowing the host to record failed logins and client IPs alongside
+  its own security events.
 
 ### Which object store requests did a request cause?
 

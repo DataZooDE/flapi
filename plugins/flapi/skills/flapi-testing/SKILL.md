@@ -21,19 +21,21 @@ against a running server, then HTTP/MCP tests against a running server.
 
 ## Critical gotchas
 
-- **`--validate-config` never opens the database or renders a template.** SQL
-  errors, missing tables, misspelt variable names, failing connection `init` and
-  wrong column names all pass; they surface as 500s at request time. Always run
-  at least one real request per endpoint. It does check Mustache *syntax* of every
-  serving and cache template (unbalanced/crossed sections, `{{{` without `}}}`,
-  partials, `{{= =}}`) and exits 1 with `<file>:<line>:<col>`.
-- **A missing template file is only a warning; exit code stays 0.** Errors
-  (bad `url-path`, unknown connection) exit 1. CI that must fail on warnings has
-  to grep the output.
-- **Unknown keys inside endpoint files are silently ignored** (`methd:`,
-  `requird:`); only unknown TOP-level keys of `flapi.yaml` and a few known-inert
-  keys (`field-type`, `server-name`, connection `log-queries`) log a warning. A
-  typo'd optional key validates fine and does nothing.
+- **`--validate-config` skips database startup unless dashboards or
+  `dashboards.ui-assets-dir` are configured** (in which case it opens DuckDB to
+  validate dashboards). Without dashboards, SQL errors, missing tables, failing
+  connection `init` and wrong column names pass and surface at startup/request time.
+  Always run at least one real request per endpoint. It does check Mustache *syntax*
+  of every serving and cache template (unbalanced/crossed sections, `{{{` without `}}}`,
+  partials, `{{= =}}`), warns on undeclared `params.*` and HTML-escaped `conn.*`/string
+  `params.*`, and exits 1 with `<file>:<line>:<col>` on syntax errors.
+- **A missing template file IS an error in `--validate-config` (exits 1)**, as are
+  bad `url-path` or unknown connections. Warnings still exit 0; CI that must fail on
+  warnings has to grep the output.
+- **Unknown keys inside endpoint files emit a warning** on load and `--validate-config`
+  (naming the file, the key and the known keys), and **fail** (exit 1 / load error) when
+  `template.strict-endpoint-keys: true`. Declare third-party top-level endpoint keys in
+  `template.endpoint-extension-keys` to opt out cleanly.
 - **`POST .../template/expand?validate_only=1` checks SQL without running it**
   (add `target=cache` for the populate template, rendered with the live watermark):
   each statement is parsed, then bound in a rolled-back transaction - unknown
@@ -42,13 +44,15 @@ against a running server, then HTTP/MCP tests against a running server.
   SQL inside `{{#params.x}}` is only checked when `x` is in `parameters`; the
   plugin hook sends a sample value per typed field. A cache not built yet is a
   `cache_not_built` warning, not an error.
-- **`flapii templates expand` skips validators and pastes values in**; the real
-  request binds `{{ params.x }}` as `?`. Use `templates test` (validates, then
-  runs the SQL) or a real HTTP call to see true behaviour.
+- **`flapii templates expand` returns the rewritten `?` SQL and `bindings` array**
+  (mirroring prepared-statement binding for typed fields outside sections, without
+  executing SQL). Use `templates test` (validates, then runs the SQL) or a real HTTP
+  call to verify execution end-to-end.
 - **`flapii endpoints validate` runs the server's real endpoint parser**, so a
   broken validator (`Missing required key: values (or allowedValues)`) fails
-  there too. Its path argument is the endpoint, the YAML comes from `--file` or
-  stdin (neither: `No YAML given: pass --file <path> or pipe the YAML on stdin`).
+  there too. On an interactive TTY with no `--file`, it validates the live endpoint
+  config; pass `--file <path>`, `--file -` (stdin), or pipe YAML on stdin to validate
+  a local/proposed file.
 - **Every `flapii` command needs the server started with `--config-service`**
   and the same token in `FLAPI_CONFIG_SERVICE_TOKEN` (or `-t`).
 - **Endpoint YAML is read at startup.** Restart (or `flapii endpoints reload
@@ -67,11 +71,11 @@ echo "exit=$?"
 
 | Caught (exit 1 or startup error) | Reported as warning (exit 0) | Not checked at all |
 |---|---|---|
-| YAML syntax in `flapi.yaml` or any endpoint file | template file does not exist | SQL syntax, tables, columns |
-| missing `project-name` | `No database connection specified` | Mustache variable names (`{{ params.typo }}` renders empty) |
-| `{{env.X}}` not in `template.environment-whitelist` | unknown top-level key (log line) | connection `init` SQL, extensions |
-| `url-path` not starting with `/` or containing `//`, no `url-path`/`mcp-*` | security warnings (stderr) | unknown keys inside endpoint files |
-| `connection:` naming an undefined connection | `field-type`, other known-inert keys | |
+| YAML syntax in `flapi.yaml` or any endpoint file; missing template file | `No database connection specified` | SQL syntax, tables, columns (unless dashboards configured) |
+| missing `project-name` | undeclared `params.*` and HTML-escaped `conn.*` / string `params.*` in templates | connection `init` SQL, extensions (unless dashboards configured) |
+| `{{env.X}}` not in `template.environment-whitelist` | unknown top-level key (log line); `${VAR}` literal | |
+| `url-path` not starting with `/` or containing `//`, no `url-path`/`mcp-*`/`dashboard` | unknown keys inside endpoint files (error with `template.strict-endpoint-keys: true`; opt-out via `template.endpoint-extension-keys`) | |
+| `connection:` naming an undefined connection | security warnings (stderr); `field-type` and other known-inert keys | |
 | missing required validator keys (`allowedValues`/`values`) | | DuckLake / cache SQL |
 | bad `log-level`, `compaction.schedule`, `scan-interval`, OIDC placeholder | | |
 | empty Basic-auth password from an unset env var | | |
@@ -97,10 +101,11 @@ not the `SECURITY WARNINGS` banner; add `|SECURITY WARNINGS` to fail on those.
 export FLAPI_CONFIG_SERVICE_TOKEN=dev-token-0123456789
 flapi -c flapi.yaml --config-service &        # same token picked up from the env
 
-flapii templates expand /customers --params '{"nation":"5"}'          # JSON {"expanded": "..."}
-flapii templates expand /customers --params '{"nation":"5"}' -o table # raw SQL
+flapii templates expand /customers --params '{"nation":"5"}'          # JSON {"expanded": "...?...", "bindings": [...]}
+flapii templates expand /customers --params '{"nation":"5"}' -o table # rewritten SQL + bindings
 flapii templates test /customers --params '{"nation":"5"}'            # validates, runs: {columns, rows}
-flapii endpoints validate /customers --file sqls/customers.yaml       # {valid, errors, warnings}
+flapii endpoints validate /customers                                  # validates live config (on a TTY)
+flapii endpoints validate /customers --file sqls/customers.yaml       # {valid, errors, warnings}; `--file -` reads stdin
 flapii endpoints list
 flapii endpoints parameters /customers
 ```
@@ -356,7 +361,7 @@ jobs:
   `env: FLAPI_DB_PASSWORD: ${{ secrets.FLAPI_DB_PASSWORD }}` on the start step.
 - The validate step ignores the `SECURITY WARNINGS` banner on purpose; add
   `|SECURITY WARNINGS` to the grep once the config has none (PBKDF2 users
-  currently always trigger one, see `flapi-auth`).
+  produce zero security warnings; see `flapi-auth`).
 - `/health/live` answers as soon as the HTTP server is up; caches may still be
   warming (503 `cache_warming`). Poll `/health` or retry if tests hit cached
   endpoints (see `flapi-cache-design`).

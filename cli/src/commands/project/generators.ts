@@ -8,6 +8,7 @@ import {
 } from '../../lib/types';
 import { PROJECT_TEMPLATES, getDirectoriesToCreate } from './templates';
 import chalk from 'chalk';
+import { dump as dumpYaml, load as loadYaml } from 'js-yaml';
 
 /**
  * Generate standard project structure and files
@@ -57,13 +58,20 @@ export class ProjectGenerator {
       }
 
       // Create files from templates
-      const filesToCreate = options.noExamples
+      const skipExamples = options.examples === false || options.noExamples === true;
+      const filesToCreate = skipExamples
         ? ['flapi.yaml', '.gitignore']
         : Object.keys(PROJECT_TEMPLATES);
 
+      const defaultProjectName = path.basename(path.resolve(projectDir)) || 'my-flapi-project';
+
       for (const filePath of filesToCreate) {
         const fullPath = path.join(projectDir, filePath);
-        const content = PROJECT_TEMPLATES[filePath as keyof typeof PROJECT_TEMPLATES];
+        let content = PROJECT_TEMPLATES[filePath as keyof typeof PROJECT_TEMPLATES];
+        if (content && filePath === 'flapi.yaml') {
+          const projectNameLine = dumpYaml({ 'project-name': defaultProjectName }, { lineWidth: -1 }).trim();
+          content = content.replace(/^project-name:\s*my-flapi-project$/m, projectNameLine);
+        }
 
         if (!content) {
           result.warnings.push(`Unknown template: ${filePath}`);
@@ -114,16 +122,17 @@ export class ProjectGenerator {
   ): void {
     const displayDir = projectDir === '.' ? 'current directory' : projectDir;
 
+    const hasExamples = result.filesCreated.some((f) => f.includes('sample'));
     let summary = `Directory structure created:
 ${displayDir === 'current directory' ? '  (current directory)' : `  ${projectDir}/`}
   ├── flapi.yaml          (main configuration)
-  ├── sqls/               (endpoint definitions)
+  ├── sqls/               (endpoint definitions)${hasExamples ? `
   │  ├── sample.yaml
-  │  └── sample.sql
+  │  └── sample.sql` : ''}
   ├── data/               (data files)
-  ├── common/             (shared configs)
+  ├── common/             (shared configs)${hasExamples ? `
   │  ├── auth.yaml
-  │  └── rate-limit.yaml
+  │  └── rate-limit.yaml` : ''}
   └── .gitignore`;
 
     if (config) {
@@ -174,13 +183,18 @@ Documentation:
       // Check file exists
       await fs.access(filePath);
 
-      // Basic YAML validation (would call validateYamlFile in real implementation)
       const content = await fs.readFile(filePath, 'utf-8');
-
-      // Check for required fields
-      const hasProjectName = content.includes('project-name:');
-      const hasConnections = content.includes('connections:');
-      const hasTemplateSource = content.includes('template:');
+      const parsed = loadYaml(content);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return {
+          valid: false,
+          errors: ['Invalid flapi.yaml: expected a YAML mapping'],
+        };
+      }
+      const doc = parsed as Record<string, unknown>;
+      const hasProjectName = typeof doc['project-name'] === 'string' && doc['project-name'].trim().length > 0;
+      const hasConnections = doc['connections'] !== undefined && doc['connections'] !== null && typeof doc['connections'] === 'object';
+      const hasTemplateSource = doc['template'] !== undefined && doc['template'] !== null && typeof doc['template'] === 'object';
 
       if (!hasProjectName || !hasConnections || !hasTemplateSource) {
         return {
@@ -232,8 +246,11 @@ export function validateProjectName(name: string): { valid: boolean; error?: str
   }
 
   // Check for special cases
-  if (name === '.' || name === '..') {
-    return { valid: true }; // These are valid directory references
+  if (name === '.') {
+    return { valid: true };
+  }
+  if (name === '..' || name.includes('..')) {
+    return { valid: false, error: 'Project name cannot contain parent directory traversal (..)' };
   }
 
   // Check for invalid names

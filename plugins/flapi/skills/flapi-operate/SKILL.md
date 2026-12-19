@@ -47,8 +47,10 @@ user-invocable: false
 - **`flapi cache refresh` (the one-shot) cannot run next to a server on the same DuckLake
   file catalog.** It exits 1 with a JSON `error` saying a running server holds the catalog
   lock; refresh through that server with `flapii cache refresh <path>`.
-- **`--validate-config` does not open the database.** A missing extension, a bad `ATTACH`
-  or a DuckLake lock passes validation and fails at startup.
+- **`--validate-config` does not create the audit log file and skips opening DuckDB unless
+  dashboards or `dashboards.ui-assets-dir` are configured.** Without dashboards, a missing
+  extension, a bad `ATTACH` or a DuckLake lock passes validation and fails at startup; `audit.path`
+  is validated without creating directories or files.
 - **`flapii` errors show the server's reason**: a status line such as `✘ [400] Bad Request:
   Cache refresh failed`, followed by the JSON body whose `reason` holds the DuckDB error.
 - **SIGTERM interrupts running populate scripts** (shutdown within ~10 s); later refreshes
@@ -56,6 +58,13 @@ user-invocable: false
 - **Log levels are `debug`, `info`, `warning` (or `warn`), `error`**, on `--log-level`,
   `FLAPI_LOG_LEVEL` and `log-level:`, and on the runtime `flapii config log-level set` /
   `PUT /api/v1/_config/log-level`. An unknown value in the config stops startup.
+- **Operator external-access floor (`--external-access-floor` / `FLAPI_EXTERNAL_ACCESS_FLOOR`)**:
+  `full` or `restricted` (CLI overrides env; effective policy is the stricter of floor and
+  `duckdb-hardening.external-access`). Under a `restricted` floor, a config setting
+  `external-access: full` or omitting `duckdb-hardening:` still runs restricted; startup logs
+  both configured mode and floor/effective mode (`duckdb-hardening policy: configured=..., floor=..., effective=...`).
+  Under `restricted`, HTTP(S) URLs with userinfo (`user@` / `user:pass@`) in `allowed-directories`
+  or `--config` are refused at startup/`--validate-config`, and `write_log(...)` in templates is refused.
 - **`flapi --version`** and `server.version` in `GET /api/v1/_config/health` give the real
   build version: quote it in a bug report.
 
@@ -227,7 +236,8 @@ SELECT * FROM {{cache.catalog}}.{{cache.schema}}.{{cache.table}}
   the DuckDB error is only in the log.
 - Change the level at runtime: `flapii config log-level set debug` (until restart). `debug`
   logs the template context and the rendered SQL of each request.
-- Precedence: `--log-level`, then `FLAPI_LOG_LEVEL`, then `log-level:` in the config.
+- **Precedence:** `--log-level`, then `FLAPI_LOG_LEVEL`, then `log-level:` in the config (`GET /api/v1/_config/log-level` reflects this initial level before any `PUT`).
+- **Trusted proxies (`http.trusted-proxies`):** By default `X-Forwarded-For` is ignored. Setting `http.trusted-proxies` (IP/CIDR list) resolves the right-most untrusted hop for rate limiting and audit `client_ip`. REST audit lines and spans also record `row_count` / `db.response.returned_rows`.
 - Which object store requests did a call cause? `log-http-requests: true` (or
   `FLAPI_LOG_HTTP_REQUESTS=1`, which wins over the key both ways) logs one `info` line per
   HTTP request DuckDB makes: `duckdb http GET <url> -> 206 4ms request_id=req-...`. The id

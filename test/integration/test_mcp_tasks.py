@@ -75,8 +75,13 @@ mcp:
         f.write("SELECT count(*) AS n FROM range(100000000000)\n")
     with open(os.path.join(sqls, "slow.yaml"), "w") as f:
         f.write("template-source: slow.sql\nconnection: [inmem]\nmcp-tool: {name: slow, description: s, async: true}\n")
+    with open(os.path.join(sqls, "broken.sql"), "w") as f:
+        f.write("SELECT * FROM nonexistent_async_table_xyz\n")
+    with open(os.path.join(sqls, "broken.yaml"), "w") as f:
+        f.write("template-source: broken.sql\nconnection: [inmem]\nmcp-tool: {name: broken_async, description: b, async: true}\n")
 
-    log = open(os.path.join(tmp, "server.log"), "w")
+    log_path = os.path.join(tmp, "server.log")
+    log = open(log_path, "w")
     proc = subprocess.Popen([binary, "-c", os.path.join(tmp, "flapi.yaml"), "--no-telemetry"],
                             cwd=tmp, stdout=log, stderr=subprocess.STDOUT)
     base = f"http://127.0.0.1:{port}"
@@ -90,7 +95,7 @@ mcp:
                     break
             except requests.exceptions.RequestException:
                 time.sleep(0.5)
-        yield base
+        yield base, log_path
     finally:
         proc.terminate()
         try:
@@ -122,6 +127,7 @@ def _get(base, meta, task_id):
 @pytest.mark.standalone_server
 class TestTasks:
     def test_async_tool_returns_task_then_completes(self, server):
+        server, _ = server
         r = _call(server, META_TASKS)
         assert r.status_code == 200, r.text
         result = r.json()["result"]
@@ -141,6 +147,7 @@ class TestTasks:
         assert "7" in completed["result"]["content"][0]["text"]
 
     def test_client_without_tasks_capability_is_synchronous(self, server):
+        server, _ = server
         r = _call(server, META_NO_TASKS)
         result = r.json()["result"]
         # No task handle — a normal completed result with the rows inline.
@@ -149,6 +156,7 @@ class TestTasks:
         assert "7" in result["content"][0]["text"]
 
     def test_legacy_client_is_synchronous(self, server):
+        server, _ = server
         # No _meta at all -> legacy path, always synchronous, no task.
         r = requests.post(f"{server}/mcp/jsonrpc", headers={"Content-Type": "application/json"},
                           json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -158,11 +166,13 @@ class TestTasks:
         assert "7" in result["content"][0]["text"]
 
     def test_tasks_get_unknown_id_is_not_found(self, server):
+        server, _ = server
         g = _get(server, META_TASKS, "task_does_not_exist")
         assert "error" in g.json()
         assert g.json()["error"]["code"] == -32602
 
     def test_tasks_cancel(self, server):
+        server, _ = server
         r = _call(server, META_TASKS)
         task_id = r.json()["result"]["task"]["taskId"]
         c = requests.post(f"{server}/mcp/jsonrpc", headers=_headers("tasks/cancel"),
@@ -173,6 +183,7 @@ class TestTasks:
         assert body["result"]["taskId"] == task_id
 
     def test_tasks_cancel_preempts_long_query(self, server):
+        server, _ = server
         # Submit a query that would run for many minutes, then cancel it. With
         # preemptive cancellation (issue #111) the in-flight DuckDB query is
         # interrupted, so the task reaches `cancelled` in seconds rather than
@@ -192,6 +203,58 @@ class TestTasks:
         # Must transition to cancelled quickly — proof the query was interrupted.
         cancelled = _wait_status(server, task_id, "cancelled", tries=20)
         assert cancelled is not None, "long query was not cancelled preemptively"
+
+    def test_failed_async_task_propagates_request_id_and_failed_status(self, server):
+        import re
+        base, log_path = server
+        r = _call(base, META_TASKS, name="broken_async")
+        assert r.status_code == 200, r.text
+        task_id = r.json()["result"]["task"]["taskId"]
+
+        failed = _wait_status(base, task_id, "failed", tries=20)
+        assert failed is not None, f"Expected failed task status, got: {_get(base, META_TASKS, task_id).json()}"
+        err = failed.get("error", "")
+        match = re.search(r"request_id (req-[0-9a-f]{16})", err)
+        assert match, f"Expected request_id in failed task error: {err!r}"
+        req_id = match.group(1)
+
+        log_text = open(log_path).read()
+        assert any(req_id in line and "nonexistent_async_table_xyz" in line for line in log_text.splitlines()), (
+            f"Expected {req_id} correlated with SQL error in server log:\n{log_text[-2000:]}"
+        )
+
+    def test_dry_run_on_async_tool_runs_inline_without_task(self, server):
+        base, _ = server
+        r = requests.post(
+            f"{base}/mcp/jsonrpc",
+            headers=_headers("tools/call", "report"),
+            json={
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {"name": "report", "arguments": {"_dryRun": True}, "_meta": META_TASKS},
+            },
+            timeout=10,
+        )
+        assert r.status_code == 200, r.text
+        res = r.json()["result"]
+        assert res["resultType"] == "complete", res
+        assert "task" not in res, res
+        assert res["structuredContent"]["dry_run"] is True, res
+
+    def test_cancel_completed_task_reports_completed_status(self, server):
+        base, _ = server
+        r = _call(base, META_TASKS)
+        task_id = r.json()["result"]["task"]["taskId"]
+        assert _wait_status(base, task_id, "completed") is not None
+        c = requests.post(
+            f"{base}/mcp/jsonrpc",
+            headers=_headers("tasks/cancel"),
+            json={"jsonrpc": "2.0", "id": 100, "method": "tasks/cancel", "params": {"taskId": task_id, "_meta": META_TASKS}},
+            timeout=10,
+        )
+        assert c.status_code == 200, c.text
+        assert c.json()["result"]["status"] == "completed", c.text
 
 
 def _wait_status(base, task_id, want, tries=40):

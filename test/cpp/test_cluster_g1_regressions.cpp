@@ -99,9 +99,10 @@ connections:
 
 void writeCached(TempTestConfig& temp, const std::string& file, const std::string& path, const std::string& table,
                  const std::string& method = "GET") {
+    std::string extra = (method != "GET") ? "  template-file: serve.sql\n" : "";
     temp.writeEndpoint(file, "url-path: " + path + "\nmethod: " + method +
                                  "\ntemplate-source: serve.sql\nconnection: [test]\ncache:\n  enabled: true\n"
-                                 "  schema: main\n  table: " + table + "\n");
+                                 "  schema: main\n  table: " + table + "\n" + extra);
 }
 
 const EndpointConfig& endpointFor(const std::shared_ptr<ConfigManager>& cm, const std::string& table) {

@@ -296,3 +296,17 @@ TEST_CASE("the location exemption belongs to connection properties alone",
     environment.add("DATA_PATH", location, Source::Environment);
     REQUIRE(environment.values().size() == 1);
 }
+
+TEST_CASE("publicErrorMessage safely quotes and escapes DuckDB error text (#259)", "[secrets][security]") {
+    TemplateSecrets secrets;
+    const std::string detail =
+        "HTTP Error: HTTP HEAD error on 'http://127.0.0.1:8080/ request_id=FAKE' \"quoted\"\nnewline";
+    const std::string msg = publicErrorMessage("Error handling request", detail, secrets);
+    INFO(msg);
+    REQUIRE(msg.rfind("Error handling request: \"", 0) == 0);
+    REQUIRE(msg.back() == '"');
+    // Embedded quotes/newlines must be escaped so nothing can break out of the quoted field.
+    REQUIRE(msg.find("\\\"quoted\\\"") != std::string::npos);
+    REQUIRE(msg.find("\\nnewline") != std::string::npos);
+    REQUIRE(msg.find('\n') == std::string::npos);
+}

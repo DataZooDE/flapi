@@ -20,10 +20,13 @@ resource, `flapi-testing` for the test, `flapi-auth` if it needs auth).
      no SQL escaping; `field-type` does nothing (load warning)
    - `field-in: header` reads the request header (case-insensitive) - a query
      parameter of the same name does not satisfy it
-   - `WHERE 1=1` + `{{#params.x}} AND ... {{/params.x}}` for optional filters
-   - triple braces inside quoted string literals, double braces only for validated
-     numbers; no `LIMIT` in the SQL (pagination wraps it): bound rows with a
-     `limit` request field (`int`, default, max) or `mcp-tool.response.max-rows`
+   - bound `{{ params.x }}` with `(? IS NULL OR ...)` for optional filters (or
+     `WHERE 1=1` + `{{#params.x}} AND ... {{/params.x}}` with `'{{{ params.x }}}'`
+     for quoted strings inside sections); no `LIMIT` in the SQL (pagination wraps it).
+     Never declare a `limit` request field on a paginated GET endpoint — REST
+     pagination owns `?limit=`/`?offset=`; bound MCP rows with
+     `mcp-tool.response.max-rows` (only MCP-only tools or `with-pagination: false`
+     endpoints may declare a `limit` field)
    - for MCP: a description an agent can act on (what it returns, when to use it,
      parameter meanings and units)
 4. Validate with `flapi -c flapi.yaml --validate-config`; render the SQL with

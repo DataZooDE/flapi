@@ -291,3 +291,59 @@ def test_a_hyphenated_slug_404_explains_the_escaping(tmp_path):
         if proc.poll() is None:
             os.killpg(proc.pid, signal.SIGTERM)
             proc.wait(timeout=20)
+
+
+def test_put_auth_null_keeps_global_auth_and_delete_preserves_unloaded_sql(tmp_path):
+    """CC-01 & CC-05: PUT {'auth': null} preserves global auth; DELETE preserves unloaded YAML's .sql."""
+    import signal, subprocess, time
+    import requests
+    from otel_helpers import flapi_binary, free_port
+
+    (tmp_path / "sqls").mkdir()
+    (tmp_path / "sqls" / "shared.sql").write_text("SELECT 1 AS ok\n")
+    (tmp_path / "sqls" / "a.yaml").write_text(
+        "url-path: /a\nmethod: GET\ntemplate-source: shared.sql\nconnection: [inmem]\n"
+        "auth:\n  enabled: true\n  type: basic\n  users:\n    - username: own\n      password: ownpw\n"
+    )
+    (tmp_path / "flapi.yaml").write_text(
+        "project-name: cc01-cc05\nproject-description: t\ntemplate:\n  path: ./sqls\n"
+        "auth:\n  enabled: true\n  type: basic\n  users:\n    - username: global\n      password: globalpw\n"
+        "connections:\n  inmem:\n    properties:\n      database: ':memory:'\n"
+    )
+    port = free_port()
+    log = open(tmp_path / "s.log", "w")
+    proc = subprocess.Popen(
+        [flapi_binary(), "-c", "flapi.yaml", "-p", str(port), "--config-service", "--config-service-token", "tok"],
+        cwd=tmp_path, stdout=log, stderr=subprocess.STDOUT, preexec_fn=os.setsid,
+        env={**os.environ, "DATAZOO_DISABLE_TELEMETRY": "1"},
+    )
+    try:
+        base = f"http://127.0.0.1:{port}"
+        h = {"Authorization": "Bearer tok"}
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            try:
+                if requests.get(f"{base}/health/live", timeout=1).status_code == 200:
+                    break
+            except requests.RequestException:
+                time.sleep(0.2)
+
+        # Put {"auth": null}: must revert to global auth, NEVER open the endpoint unauthenticated
+        r_put = requests.put(f"{base}/api/v1/_config/endpoints/-a", headers=h, json={"auth": None}, timeout=10)
+        assert r_put.status_code == 200, r_put.text
+        assert requests.get(f"{base}/a", timeout=10).status_code == 401
+        assert requests.get(f"{base}/a", auth=("global", "globalpw"), timeout=10).status_code == 200
+
+        # Add an unloaded YAML referencing shared.sql after startup, then DELETE /a
+        (tmp_path / "sqls" / "unloaded.yaml").write_text(
+            "url-path: /unloaded\nmethod: GET\ntemplate-source: shared.sql\nconnection: [inmem]\n"
+        )
+        r_del = requests.delete(f"{base}/api/v1/_config/endpoints/-a", headers=h, timeout=10)
+        assert r_del.status_code == 200, r_del.text
+        assert not (tmp_path / "sqls" / "a.yaml").exists()
+        assert (tmp_path / "sqls" / "shared.sql").exists(), "unloaded YAML template was deleted!"
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGTERM)
+            proc.wait(timeout=20)
+        log.close()

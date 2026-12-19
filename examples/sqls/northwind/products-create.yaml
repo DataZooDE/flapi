@@ -88,7 +88,7 @@ request:
       - type: int
         min: 0
         max: 1
-    defaultValue: "0"
+    default: "0"
 
 template-source: products-create.sql
 connection:

@@ -868,12 +868,13 @@ void QueryExecutor::executeWithBindings(const std::string& sql,
     keepForStreamOrDestroy(stmt);
 }
 
-crow::json::wvalue QueryExecutor::toJson(idx_t max_rows, bool* more) const {
+crow::json::wvalue QueryExecutor::toJson(idx_t max_rows, bool* more, idx_t exclude_trailing_cols,
+                                         std::optional<int64_t>* captured_trailing_int64) const {
     if (!has_result) {
         throw std::runtime_error("No result available - execute query first");
     }
 
-    return QueryResult::convertResultToJson(result, max_rows, more);
+    return QueryResult::convertResultToJson(result, max_rows, more, exclude_trailing_cols, captured_trailing_int64);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1100,8 +1101,29 @@ duckdb_data_chunk FetchChunk(duckdb_result& result) {
 // Hands `deliver(chunk, rows, delivered_before)` the rows of each chunk until `max_rows` rows
 // went out, then stops fetching. `more`: whether a row past `max_rows` exists - the rest of the
 // last chunk, else one more fetch (B3: a row cap reads max_rows + 1 rows, not the result).
+inline void CaptureTrailingBigintFromChunk(const duckdb_result& result, duckdb_data_chunk chunk,
+                                           idx_t col_idx, std::optional<int64_t>* out) {
+    if (out == nullptr || out->has_value() || col_idx >= duckdb_column_count(const_cast<duckdb_result*>(&result))) {
+        return;
+    }
+    if (duckdb_data_chunk_get_size(chunk) == 0) {
+        return;
+    }
+    duckdb_vector vec = duckdb_data_chunk_get_vector(chunk, col_idx);
+    uint64_t* validity = duckdb_vector_get_validity(vec);
+    if (!duckdb_validity_row_is_valid(validity, 0)) {
+        return;
+    }
+    if (duckdb_column_type(const_cast<duckdb_result*>(&result), col_idx) == DUCKDB_TYPE_BIGINT) {
+        const auto* ints = static_cast<const int64_t*>(duckdb_vector_get_data(vec));
+        *out = ints[0];
+    }
+}
+
 template <class Deliver>
-idx_t DriveChunks(duckdb_result& result, idx_t max_rows, bool* more, Deliver&& deliver) {
+idx_t DriveChunks(duckdb_result& result, idx_t max_rows, bool* more, Deliver&& deliver,
+                  idx_t capture_col_idx = static_cast<idx_t>(-1),
+                  std::optional<int64_t>* out_captured_int64 = nullptr) {
     idx_t delivered = 0;
     bool past = false;
     while (delivered < max_rows) {
@@ -1110,6 +1132,9 @@ idx_t DriveChunks(duckdb_result& result, idx_t max_rows, bool* more, Deliver&& d
             break;
         }
         const idx_t size = duckdb_data_chunk_get_size(chunk);
+        if (delivered == 0 && out_captured_int64 != nullptr) {
+            CaptureTrailingBigintFromChunk(result, chunk, capture_col_idx, out_captured_int64);
+        }
         const idx_t take = std::min<idx_t>(size, max_rows - delivered);
         if (take > 0) {
             deliver(chunk, take, delivered);
@@ -1135,7 +1160,8 @@ idx_t DriveChunks(duckdb_result& result, idx_t max_rows, bool* more, Deliver&& d
 }  // namespace
 
 idx_t QueryResult::streamResultAsJsonText(const duckdb_result& const_result, const std::vector<std::string>& names,
-                                          idx_t max_rows, std::string& out, bool* more) {
+                                          idx_t max_rows, std::string& out, bool* more,
+                                          std::optional<int64_t>* captured_trailing_int64) {
     auto& result = const_cast<duckdb_result&>(const_result);
     const idx_t cols = names.size();
     std::vector<CellKind> kinds(cols);
@@ -1253,11 +1279,12 @@ idx_t QueryResult::streamResultAsJsonText(const duckdb_result& const_result, con
             }
             out += '}';
         }
-    });
+    }, names.size(), captured_trailing_int64);
 }
 
-idx_t QueryResult::streamResult(const duckdb_result& result, idx_t max_rows, const ResultSink& sink, bool* more) {
-    auto [names, types] = extractNamesAndTypes(const_cast<duckdb_result&>(result));
+idx_t QueryResult::streamResult(const duckdb_result& result, idx_t max_rows, const ResultSink& sink, bool* more,
+                                idx_t exclude_trailing_cols, std::optional<int64_t>* captured_trailing_int64) {
+    auto [names, types] = extractNamesAndTypes(const_cast<duckdb_result&>(result), exclude_trailing_cols);
     if (sink.begin) {
         sink.begin(names);
     }
@@ -1267,7 +1294,7 @@ idx_t QueryResult::streamResult(const duckdb_result& result, idx_t max_rows, con
         std::vector<std::string> sorted = names;
         std::sort(sorted.begin(), sorted.end());
         if (std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end()) {
-            return streamResultAsJsonText(result, names, max_rows, *sink.json_rows, more);
+            return streamResultAsJsonText(result, names, max_rows, *sink.json_rows, more, captured_trailing_int64);
         }
         return DriveChunks(const_cast<duckdb_result&>(result), max_rows, more,
                            [&](duckdb_data_chunk chunk, idx_t row_count, idx_t before) {
@@ -1282,7 +1309,7 @@ idx_t QueryResult::streamResult(const duckdb_result& result, idx_t max_rows, con
                 }
                 appendRow(row, names, *sink.json_rows);
             }
-        });
+        }, names.size(), captured_trailing_int64);
     }
     return DriveChunks(const_cast<duckdb_result&>(result), max_rows, more,
                        [&](duckdb_data_chunk chunk, idx_t row_count, idx_t) {
@@ -1294,15 +1321,17 @@ idx_t QueryResult::streamResult(const duckdb_result& result, idx_t max_rows, con
             }
             sink.row(row);
         }
-    });
+    }, names.size(), captured_trailing_int64);
 }
 
 void QueryResult::appendRow(const crow::json::wvalue& row, const std::vector<std::string>& columns, std::string& out) {
     appendJson(row, out, columns.empty() ? nullptr : &columns, true);
 }
 
-crow::json::wvalue QueryResult::convertResultToJson(const duckdb_result& result, idx_t max_rows, bool* more) {
-    auto [names, types] = extractNamesAndTypes(const_cast<duckdb_result&>(result));
+crow::json::wvalue QueryResult::convertResultToJson(const duckdb_result& result, idx_t max_rows, bool* more,
+                                                     idx_t exclude_trailing_cols,
+                                                     std::optional<int64_t>* captured_trailing_int64) {
+    auto [names, types] = extractNamesAndTypes(const_cast<duckdb_result&>(result), exclude_trailing_cols);
 
     std::vector<crow::json::wvalue> rows;
     DriveChunks(const_cast<duckdb_result&>(result), max_rows, more,
@@ -1314,16 +1343,19 @@ crow::json::wvalue QueryResult::convertResultToJson(const duckdb_result& result,
             }
             rows.push_back(std::move(row));
         }
-    });
+    }, names.size(), captured_trailing_int64);
     crow::json::wvalue out;
     out = std::move(rows);   // crow has no list&& constructor; the copying one deep-copied every row
     return out;
 }
 
-std::tuple<std::vector<std::string>, std::vector<duckdb_type>> QueryResult::extractNamesAndTypes(duckdb_result& result) {
+std::tuple<std::vector<std::string>, std::vector<duckdb_type>> QueryResult::extractNamesAndTypes(
+    duckdb_result& result, idx_t exclude_trailing_cols) {
     std::vector<std::string> names;
     std::vector<duckdb_type> types;
-    for (idx_t i = 0; i < duckdb_column_count(&result); i++) {
+    const idx_t total = duckdb_column_count(&result);
+    const idx_t count = total > exclude_trailing_cols ? total - exclude_trailing_cols : 0;
+    for (idx_t i = 0; i < count; i++) {
         names.push_back(std::string(duckdb_column_name(&result, i)));
         types.push_back(duckdb_column_type(&result, i));
     }
@@ -1534,10 +1566,12 @@ crow::json::wvalue QueryResult::convertVectorDecimalToJson(const duckdb_vector &
     return decimalToJson(decimal);
 }
 
-VaryingJsonTypes QueryExecutor::varyingJsonTypes() const {
+VaryingJsonTypes QueryExecutor::varyingJsonTypes(idx_t exclude_trailing_cols) const {
     VaryingJsonTypes out;
     auto* res = const_cast<duckdb_result*>(&result);
-    for (idx_t col = 0; col < columnCount(); ++col) {
+    const idx_t total = columnCount();
+    const idx_t count = total > exclude_trailing_cols ? total - exclude_trailing_cols : 0;
+    for (idx_t col = 0; col < count; ++col) {
         duckdb_logical_type type = duckdb_column_logical_type(res, col);
         const std::string name = duckdb_column_name(res, col);
         switch (duckdb_get_type_id(type)) {

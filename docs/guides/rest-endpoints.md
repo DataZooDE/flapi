@@ -50,11 +50,14 @@ template `LIMIT {{ params.limit }}` applies the limit *before* flAPI's offset, s
 `?limit=2&offset=2` returns `"data": []`. Set `with-pagination: false` if you
 want to return a bare array and control `LIMIT` yourself.
 
-`total_count` costs a second query (`SELECT COUNT(*)` over your SQL) on a full
+`total_count` normally costs a second query (`SELECT COUNT(*)` over your SQL) on a full
 page; a shorter page tells the total by itself, so the last page and small
-results run one query. For endpoints whose clients only page forward, set
-`total-count: false`: the response then has `data` and `next` only (no
-`total_count`, no `X-Total-Count`) and no count query ever runs.
+results run one query. For templates reading remote URIs (`http(s)://`, `s3://`,
+`gs://`, `az://`, `abfss://`, `r2://`), flAPI automatically uses single-pass
+`COUNT(*) OVER()` so the remote file is fetched only once. For endpoints whose
+clients only page forward, set `total-count: false`: the response then has
+`data` and `next` only (no `total_count`, no `X-Total-Count`) and no count query
+ever runs.
 
 The full key list is in [CONFIG_REFERENCE § 3](../CONFIG_REFERENCE.md).
 
@@ -178,7 +181,9 @@ so grep the server log for the `request_id` to see what went wrong.
 
 ## Writes, including DELETE
 
-`POST`, `PUT`, `PATCH` and `DELETE` endpoints all run their template as a write:
+`POST`, `PUT`, `PATCH` and `DELETE` endpoints run their template as a write by
+default, unless `operation: {type: read}` is set (which runs the read path with
+`field-in: body` parameters and pagination, returning `200`). On the write path,
 parameters are validated, the template is rendered and executed, and the answer
 is `{"rows_affected": n}`, with status `201` for `POST` and `200` for the others. `n` is the number of rows the statements changed
 (DuckDB's count, summed over a multi-statement template; with `RETURNING`, the
@@ -201,9 +206,11 @@ template-source: customer-delete.sql   # DELETE FROM customers WHERE id = {{ par
 connection: [my-data]
 ```
 
-If the endpoint also has a cache, `cache.invalidate-on-write: true` refreshes it
-before the response is sent, and `cache.refresh-on-write: true` refreshes it
-in the background after the response; see [Caching](./caching.md).
+If the endpoint also has a cache (`cache.enabled: true`), it **must** declare
+`cache.template-file` (omitting it on a write endpoint is rejected at load time
+and by `--validate-config`). `cache.invalidate-on-write: true` refreshes the
+cache before the response is sent, and `cache.refresh-on-write: true` refreshes
+it in the background after the response; see [Caching](./caching.md).
 
 ## Common next steps
 

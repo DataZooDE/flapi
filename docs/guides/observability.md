@@ -430,9 +430,9 @@ GET /customers                SERVER    6.1 ms
 
 | Span | Attributes for triage |
 |---|---|
-| `GET /customers`, the request | `http.route`, `http.response.status_code`, `error.type` |
-| `main query`, the DuckDB query | `db.response.returned_rows`, `flapi.db.latency_ms`, `flapi.db.bytes_read`, `flapi.db.blocked_thread_time_ms` |
-| `count query` | the `total_count` query of a full page; a shorter page needs none |
+| `GET /customers`, the request | `http.route`, `http.response.status_code`, `flapi.url.has_query`, `error.type` |
+| `main query`, the DuckDB query | `db.response.returned_rows` (populated for REST reads/writes and MCP tool calls), `flapi.db.latency_ms`, `flapi.db.bytes_read`, `flapi.db.blocked_thread_time_ms` |
+| `count query` | the `total_count` query of a full page; a shorter page needs none, and paginated GETs over remote URIs compute `COUNT(*) OVER()` in a single pass inside `main query` |
 
 If the request span is long and the queries are short, the time went into
 something else, such as rendering, serialisation or a slow client. If
@@ -548,8 +548,10 @@ CSV over HTTP from a template whose URL ends in `?sig=...`:
 - `?redacted` replaces the whole query string. A URL without a query string is
   logged without it.
 - One file often shows up several times. DuckDB checks the file (`HEAD`)
-  separately from reading it, and a full page runs a second query
-  (`count query`) for `total_count`.
+  separately from reading it; paginated GETs over remote URIs use single-pass
+  `COUNT(*) OVER()` so a full page does not fetch the remote file a second time
+  for `total_count` (local queries and non-remote sources still run a separate
+  `count query` on a full page).
 
 **This is a debugging switch.** Turn it on to answer a question, then off again:
 
@@ -573,25 +575,32 @@ cat audit.jsonl
 ```
 
 ```json
-{"params":{"id":"3"},"latency_ms":3,"target":"/customers","row_count":-1,"status":"success","method":"GET","principal":"anonymous","span_id":"7e9f64b9b93597f9","request_id":"req-bc8a5c39c9237e45","trace_id":"373c9c086ef9553fefc36d88f1fc99ea","timestamp":"2026-11-25T12:53:32.473659Z"}
-{"params":{"id":"abc"},"latency_ms":0,"target":"/customers","row_count":-1,"status":"error:400","method":"GET","principal":"anonymous","span_id":"7c257f1a3097e480","request_id":"req-15b1a41f0ee12c4d","trace_id":"a1ba7bf180c2b389bfa63c590277e260","timestamp":"2026-11-25T12:53:32.479336Z"}
-{"params":{},"latency_ms":2,"target":"/broken","row_count":-1,"status":"error:500","method":"GET","principal":"anonymous","span_id":"5452a8c331fbb598","request_id":"req-9248425d44c3d9f6","trace_id":"3efbd06af66dffb89f25a1cb3cbe6777","timestamp":"2026-11-25T12:53:32.498142Z"}
+{"params":{"id":"3"},"latency_ms":3,"target":"/customers","row_count":1,"status":"success","method":"GET","principal":"anonymous","client_ip":"127.0.0.1","span_id":"7e9f64b9b93597f9","request_id":"req-bc8a5c39c9237e45","trace_id":"373c9c086ef9553fefc36d88f1fc99ea","timestamp":"2026-11-25T12:53:32.473659Z"}
+{"params":{"id":"abc"},"latency_ms":0,"target":"/customers","row_count":-1,"status":"error:400","method":"GET","principal":"anonymous","client_ip":"127.0.0.1","span_id":"7c257f1a3097e480","request_id":"req-15b1a41f0ee12c4d","trace_id":"a1ba7bf180c2b389bfa63c590277e260","timestamp":"2026-11-25T12:53:32.479336Z"}
+{"params":{},"latency_ms":2,"target":"/broken","row_count":-1,"status":"error:500","method":"GET","principal":"anonymous","client_ip":"127.0.0.1","span_id":"5452a8c331fbb598","request_id":"req-9248425d44c3d9f6","trace_id":"3efbd06af66dffb89f25a1cb3cbe6777","timestamp":"2026-11-25T12:53:32.498142Z"}
 ```
 
 - `sink` is `stdout` (the default, mixed into the log stream), `file` or `null`.
   `path` is required for `file`. A relative path is resolved against the
-  working directory. The file is created if missing, but its directory is not:
-  if the file cannot be opened, flAPI does not start.
+  working directory. The file is created if missing when the server starts
+  (`--validate-config` and `flapi pack` skip creating the audit file), but its
+  parent directory is not: if the file cannot be opened at server startup,
+  flAPI does not start.
 - `status`:
   - `success`;
   - `denied` (401 or 403);
   - `rate_limited` (429);
   - `error:<HTTP status>` for REST;
   - for MCP, `dry_run` or `error:<reason>`.
-- `principal` is the authenticated user, or `anonymous`. `target` is the route
+- `principal` is the authenticated user, or `anonymous`. `client_ip` records the
+  caller's IP on both REST and MCP audit entries (resolved via
+  `http.trusted-proxies` when behind a proxy). `target` is the route
   or the MCP tool name, and `method` is the HTTP method or `tools/call`.
-- `row_count` is filled for MCP tool calls. **REST requests always log `-1`**,
-  a known limitation.
+- `row_count` records returned rows for REST reads, `rows_affected` for REST
+  writes, and returned rows for MCP tool calls (matching
+  `db.response.returned_rows` on the query span); it is `-1` only when not
+  applicable, such as middleware rejections (`400`/`401`/`403`/`429`) or failed
+  queries (`500`).
 - `trace_id` and `span_id` are present when the request has a trace context.
 - `redact` replaces the value of each listed parameter with `<redacted>`.
   Names are matched whole, ignoring case, `-` and `_`, so `tax_id` covers
@@ -666,8 +675,13 @@ Before you build alerts on these, know the limits:
 - An HTTP `traceparent` header is honoured on every route, REST included, so a
   traced gateway becomes the parent span. For MCP, a `traceparent` in `_meta`
   takes precedence.
-- `X-Forwarded-For` is not read. Rate limiting by IP sees the proxy's address,
-  so all clients share one budget, and the audit log records no client address.
+- By default `X-Forwarded-For` is ignored so direct callers cannot spoof their
+  IP. Configure `http.trusted-proxies` in `flapi.yaml` with your proxy IPv4/IPv6
+  addresses or CIDRs (for example `127.0.0.1/32`, `10.0.0.0/8`, `::1/128`): when
+  the direct peer matches a trusted proxy, flAPI resolves the right-most
+  untrusted address in `X-Forwarded-For` for both IP-based rate limiting and
+  audit `client_ip` (across REST and MCP). See
+  [CONFIG_REFERENCE § 2.9.3](../CONFIG_REFERENCE.md#293-trusted-proxies-http).
 - `/health` is unauthenticated and lists cache table names. Restrict it at the
   ingress to your probes.
 
@@ -680,9 +694,6 @@ Before you build alerts on these, know the limits:
   `request_id`.
 - **`FLAPI_LOG_LEVEL=DEBUG`.** Startup refuses it. The flag, the variable and
   `log-level:` take lower case. `flapii config log-level set` accepts any case.
-- **Trusting `flapii config log-level get` after startup.** It reports `info`
-  until a level is set at runtime, even when the server started with
-  `--log-level debug`.
 - **Changing `tracing:` without a restart.** flAPI reads the block only at startup.
 - **Leaving `log-http-requests` on.** URL paths, and the parameters in them, end
   up in your log store.

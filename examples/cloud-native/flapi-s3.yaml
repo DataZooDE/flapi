@@ -39,13 +39,12 @@ connections:
   # Local data for hybrid setup
   local-data:
     properties:
-      path: ./data/customers.parquet
+      path: ../data/customers.parquet
 
-# DuckDB settings for serverless (read-only, in-memory)
+# DuckDB settings for serverless (in-memory)
+# Note: in-memory DuckDB cannot be opened with access_mode: READ_ONLY.
 duckdb:
   db_path: ':memory:'
-  access_mode: READ_ONLY
 
 # Server settings
 http-port: 8080
-server-name: localhost

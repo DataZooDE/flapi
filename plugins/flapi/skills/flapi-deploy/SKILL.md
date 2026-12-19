@@ -48,7 +48,11 @@ user-invocable: false
 - **A remote `--config` (`s3://...`, `https://...`) starts with DuckDB external access off.**
   Templates reach only the config's prefix, `template.path`, the DuckLake `data-path` and
   `duckdb-hardening.allowed-directories`; other buckets and local paths fail with `Permission Error`
-  until listed there (or `duckdb-hardening.external-access: full`). A packed bundle is local (`full`
+  until listed there (or `duckdb-hardening.external-access: full`). Set `--external-access-floor
+  restricted` (or `FLAPI_EXTERNAL_ACCESS_FLOOR=restricted`) so `flapi.yaml` cannot lower the policy
+  to `full`. Under `restricted`, HTTP(S) URLs with userinfo (`user@` / `user:pass@`) in
+  `allowed-directories` or `--config` are refused at startup/`--validate-config`, and
+  `write_log(...)` calls in templates are refused. A packed bundle is local (`full`
   under `auto`); with `restricted` it still reads `embed://`. See `flapi-setup`.
 - **`--config-service` without a token generates one** and prints it in the log. In
   production, leave the config service off, or set `FLAPI_CONFIG_SERVICE_TOKEN` from a
@@ -80,7 +84,7 @@ SOURCE_DATE_EPOCH=1700000000 flapi pack --in ./my-api --out api   # bit-identica
 
 | Option | Meaning |
 |---|---|
-| `--in DIR` / `--out FILE` | required: the tree with `flapi.yaml` + `sqls/` (+ `data/`) and the output binary |
+| `--in DIR` / `--out FILE` | required: the tree with `flapi.yaml` + `sqls/` (+ `data/`) and the output binary; a configured `dashboards.ui-assets-dir` is auto-bundled too |
 | `--with-extensions` | install the config's extensions (`duckdb.default-extensions`, `INSTALL`s in `connections.*.init`) for this platform and embed them under `.flapi/extensions/` |
 | `--extensions-dir DIR` | embed an already filled extension directory instead (another platform) |
 | `--allow-secrets` | bundle secret-looking files anyway (testing only) |
@@ -123,11 +127,12 @@ ducklake:
 
 ```bash
 flapi extensions install --config flapi.yaml --dir /opt/flapi/extensions   # what the config needs
-flapi extensions install --dir /opt/flapi/extensions httpfs parquet bigquery@community
+flapi extensions install --dir /opt/flapi/extensions httpfs parquet bigquery@community erpl@http://get.erpl.io
 FLAPI_EXTENSION_DIRECTORY=/opt/flapi/extensions FLAPI_EXTENSIONS_OFFLINE=1 flapi -c flapi.yaml
 ```
 
-- `--config` installs `duckdb.default-extensions` + every `INSTALL` in `connections.*.init`,
+- `--config` installs `duckdb.default-extensions` + every `INSTALL` in `connections.*.init`
+  (named repositories like `community` and HTTP(S) URL repositories like `FROM 'http://...'`),
   except the extensions built into flapi (`core_functions`, `parquet`, `json`, `icu`).
   The default directory is `FLAPI_EXTENSION_DIRECTORY`, then DuckDB's own default.
 - `FLAPI_EXTENSIONS_OFFLINE=1|true|yes` skips `INSTALL`, disables autoinstall, and turns a
@@ -271,7 +276,7 @@ properties are fine) and the same endpoint YAMLs.
 
 Fast startup: any release image (extensions in `/app/extensions`) with
 `FLAPI_EXTENSIONS_OFFLINE=1`, or `flapi pack --with-extensions`. CI smoke test without touching data: `flapi --validate-config`
-never opens the database. `flapi -c flapi.yaml --no-cache-warmup` starts with every cache
+skips opening DuckDB unless dashboards or `dashboards.ui-assets-dir` are configured. `flapi -c flapi.yaml --no-cache-warmup` starts with every cache
 unbuilt: `/health` answers 200 `degraded`, and cached endpoints answer 503
 `cache_not_built`.
 
@@ -354,6 +359,7 @@ and audit logs are covered in `flapi-operate`.
 | `FLAPI_CONFIG_SERVICE_TOKEN` | token for `--config-service` (server) and for `flapii` (client) |
 | `FLAPI_BASE_URL` (or `FLAPI_URL`) | server URL for `flapii` |
 | `FLAPI_CACHE_WARMUP` | `always`, `if-empty`, `never` (`--cache-warmup` / `--no-cache-warmup` win) |
+| `FLAPI_EXTERNAL_ACCESS_FLOOR` | `full` or `restricted` (`--external-access-floor` wins); floor that `flapi.yaml` cannot lower (under `restricted`, URL userinfo in `allowed-directories`/`--config` and `write_log()` in templates are refused) |
 | `FLAPI_EXTENSION_DIRECTORY`, `FLAPI_EXTENSIONS_OFFLINE` | where extensions live / never download |
 | `FLAPI_NO_TELEMETRY=1`, `DATAZOO_DISABLE_TELEMETRY=1` | telemetry off (as do `--no-telemetry` and `telemetry.enabled: false`) |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, `AWS_SESSION_TOKEN`, `AWS_ENDPOINT_URL` | copied into DuckDB's `s3_*` settings at startup |

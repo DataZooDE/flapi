@@ -401,3 +401,46 @@ TEST_CASE("YAML Serialization Preserves Structure", "[config_manager][yaml][seri
     std::filesystem::remove(config_file);
 }
 
+TEST_CASE("validateEndpointConfig warns on HTML-escaping {{ }} for string params and conn.* (#277)",
+          "[config_manager][yaml][validation][277]") {
+    const auto dir = std::filesystem::temp_directory_path() / "flapi_html_escape_warn_test";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir / "sqls");
+    {
+        std::ofstream(dir / "flapi.yaml")
+            << "project-name: p\nproject-description: d\ntemplate:\n  path: " << (dir / "sqls").string() << "\n"
+            << "connections:\n  src:\n    properties:\n      path: ./data.csv\n";
+        std::ofstream(dir / "sqls" / "double_brace.sql")
+            << "SELECT * FROM read_csv('{{ conn.path }}') WHERE id = {{ params.id }} AND name = '{{ params.name }}'";
+        std::ofstream(dir / "sqls" / "double_brace.yaml")
+            << "url-path: /double-brace\nmethod: GET\ntemplate-source: double_brace.sql\nconnection: [src]\n"
+            << "request:\n"
+            << "  - field-name: id\n    field-in: query\n    validators: [{type: int}]\n"
+            << "  - field-name: name\n    field-in: query\n    validators: [{type: string}]\n";
+    }
+    ConfigManager cm(dir / "flapi.yaml");
+    cm.loadConfig();
+    auto ep = cm.getEndpointForPathAndMethod("/double-brace", "GET");
+    REQUIRE(ep);
+    auto res = cm.validateEndpointConfig(*ep);
+    REQUIRE(res.valid == true);
+    bool warned_conn = false;
+    bool warned_name = false;
+    bool warned_id = false;
+    for (const auto& w : res.warnings) {
+        if (w.find("conn.path") != std::string::npos && w.find("{{{") != std::string::npos) {
+            warned_conn = true;
+        }
+        if (w.find("params.name") != std::string::npos && w.find("{{{") != std::string::npos) {
+            warned_name = true;
+        }
+        if (w.find("params.id") != std::string::npos) {
+            warned_id = true;
+        }
+    }
+    REQUIRE(warned_conn);
+    REQUIRE(warned_name);
+    REQUIRE_FALSE(warned_id);
+    std::filesystem::remove_all(dir);
+}
+

@@ -196,3 +196,53 @@ TEST_CASE("text format escapes CR and LF, so a message cannot forge a line", "[l
     REQUIRE(line.find('\r') == std::string::npos);
     REQUIRE(line.find("a\\r\\n(2026") != std::string::npos);
 }
+
+TEST_CASE("text format prevents embedded error text from forging request_id/trace_id fields (#259)",
+          "[log_handler][security]") {
+    FlapiLogHandler handler(FlapiLogHandler::Format::Text);
+    RequestContext rc;
+    RequestContext::mintRequestId(rc.request_id);
+    rc.setTraceId("4bf92f3577b34da6a3ce929d0e0e4736");
+    rc.setSpanId("00f067aa0ba902b7");
+    RequestContextScope scope(&rc);
+
+    const std::string line = handler.formatForTest(
+        "Error handling request: \"HTTP Error: HTTP HEAD error on 'http://127.0.0.1:8080/ request_id=FAKE "
+        "trace_id=DEAD span_id=BEEF'\"",
+        crow::LogLevel::Error);
+    INFO(line);
+    REQUIRE(countOf(line, "request_id=") == 1);
+    REQUIRE(countOf(line, "trace_id=") == 1);
+    REQUIRE(countOf(line, "span_id=") == 1);
+    REQUIRE(line.find("request_id=FAKE") == std::string::npos);
+    REQUIRE(line.find("trace_id=DEAD") == std::string::npos);
+    REQUIRE(line.find("span_id=BEEF") == std::string::npos);
+    REQUIRE(line.find(std::string(rc.requestIdView())) != std::string::npos);
+}
+
+TEST_CASE("text format escapes C0/ANSI controls, DEL, Unicode line separators, and delimiter-preceded keys (AS-08)",
+          "[log_handler][security]") {
+    FlapiLogHandler handler(FlapiLogHandler::Format::Text);
+    RequestContext rc;
+    RequestContext::mintRequestId(rc.request_id);
+    rc.setTraceId("4bf92f3577b34da6a3ce929d0e0e4736");
+    rc.setSpanId("00f067aa0ba902b7");
+    RequestContextScope scope(&rc);
+
+    const std::string msg =
+        "ansi=\x1b[31mRED\x1b[0m nul=a" + std::string(1, '\0') +
+        "b del=\x7f nel=\xc2\x85 ls=\xe2\x80\xa8 ps=\xe2\x80\xa9"
+        " ;request_id=FAKE,trace_id=DEAD(span_id=BEEF)";
+    const std::string line = handler.formatForTest(msg, crow::LogLevel::Warning);
+    INFO(line);
+
+    REQUIRE(line.find('\x1b') == std::string::npos);
+    REQUIRE(line.find('\0') == std::string::npos);
+    REQUIRE(line.find('\x7f') == std::string::npos);
+    REQUIRE(line.find("\xc2\x85") == std::string::npos);
+    REQUIRE(line.find("\xe2\x80\xa8") == std::string::npos);
+    REQUIRE(line.find("\xe2\x80\xa9") == std::string::npos);
+    REQUIRE(countOf(line, "request_id=") == 1);
+    REQUIRE(countOf(line, "trace_id=") == 1);
+    REQUIRE(countOf(line, "span_id=") == 1);
+}

@@ -1,14 +1,90 @@
 #include "include/oidc_auth_handler.hpp"
 #include "include/http_client.hpp"
+#include "redaction.hpp"
 #include <crow/logging.h>
+#include <algorithm>
+#include <cctype>
 #include <sstream>
 #include <ctime>
 
 namespace flapi {
 
-OIDCIssuerCache::OIDCIssuerCache(int jwks_cache_hours) {
+namespace {
+
+std::string stripTrailingSlashes(std::string s) {
+    while (!s.empty() && s.back() == '/') {
+        s.pop_back();
+    }
+    return s;
+}
+
+std::string urlFormEncode(std::string_view value) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(value.size());
+    for (const unsigned char c : value) {
+        if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+            out.push_back(static_cast<char>(c));
+        } else if (c == ' ') {
+            out.push_back('+');
+        } else {
+            out.push_back('%');
+            out.push_back(kHex[(c >> 4) & 0x0f]);
+            out.push_back(kHex[c & 0x0f]);
+        }
+    }
+    return out;
+}
+
+bool parseEpochSecondsClaim(const crow::json::rvalue& payload,
+                            const char* name,
+                            std::chrono::system_clock::time_point& out) {
+    if (!payload.has(name) || payload[name].t() != crow::json::type::Number) {
+        return false;
+    }
+    try {
+        const auto secs = payload[name].i();
+        if (secs < 0) {
+            return false;
+        }
+        out = std::chrono::system_clock::time_point(std::chrono::seconds(secs));
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+std::optional<crow::json::rvalue> resolveClaimNode(
+    const crow::json::rvalue& payload,
+    const std::string& claim_path) {
+    if (payload.t() != crow::json::type::Object) {
+        return std::nullopt;
+    }
+    // Literal flat claim lookup first so URL-namespaced claims like
+    // "https://app.example.com/roles" resolve directly instead of splitting on `.`.
+    if (payload.has(claim_path.c_str())) {
+        return payload[claim_path.c_str()];
+    }
+    const size_t dot_pos = claim_path.find('.');
+    if (dot_pos == std::string::npos) {
+        return std::nullopt;
+    }
+    const std::string parent = claim_path.substr(0, dot_pos);
+    const std::string child = claim_path.substr(dot_pos + 1);
+    if (!payload.has(parent.c_str())) {
+        return std::nullopt;
+    }
+    return resolveClaimNode(payload[parent.c_str()], child);
+}
+
+}  // namespace
+
+OIDCIssuerCache::OIDCIssuerCache(int jwks_cache_hours, int jwks_cooldown_seconds) {
     if (jwks_cache_hours > 0) {
         jwks.setCacheTTL(jwks_cache_hours);
+    }
+    if (jwks_cooldown_seconds >= 0) {
+        jwks.setMissCooldown(std::chrono::seconds(jwks_cooldown_seconds));
     }
 }
 
@@ -16,7 +92,8 @@ OIDCAuthHandler::OIDCAuthHandler(const Config& config,
                                  std::shared_ptr<OIDCIssuerCache> issuer_cache)
     : config_(config),
       issuer_(issuer_cache ? std::move(issuer_cache)
-                           : std::make_shared<OIDCIssuerCache>(config.jwks_cache_hours)) {
+                           : std::make_shared<OIDCIssuerCache>(config.jwks_cache_hours,
+                                                               config.jwks_cooldown_seconds)) {
     CROW_LOG_INFO << "Initialized OIDCAuthHandler for issuer: " << config_.issuer_url;
 }
 
@@ -57,7 +134,7 @@ std::optional<OIDCTokenClaims> OIDCAuthHandler::validateToken(const std::string&
     }
     const auto accepted_alg = ParseAcceptedJwsAlgorithm(alg);
     if (!accepted_alg) {
-        logError("JWT alg '" + alg + "' is not accepted (accepted: " +
+        logError("JWT alg '" + sanitizeLogToken(alg) + "' is not accepted (accepted: " +
                  AcceptedJwsAlgorithmsList() + ")");
         return std::nullopt;
     }
@@ -104,17 +181,21 @@ std::optional<OIDCTokenClaims> OIDCAuthHandler::validateToken(const std::string&
     // Extract claims
     OIDCTokenClaims claims;
 
-    // Subject (required)
+    // Subject (required, non-empty)
     auto sub = getClaimValue(payload, "sub");
-    if (!sub) {
-        logError("Token missing 'sub' claim");
+    if (!sub || sub->empty()) {
+        logError("Token missing or empty 'sub' claim");
         return std::nullopt;
     }
     claims.subject = *sub;
 
-    // Username (mapped from configurable claim)
+    // Username (mapped from configurable claim; fall back to sub if missing or empty)
     auto username = getClaimValue(payload, config_.username_claim);
-    claims.username = username ? *username : claims.subject;
+    claims.username = (username && !username->empty()) ? *username : claims.subject;
+    if (claims.username.empty()) {
+        logError("Resolved empty username claim");
+        return std::nullopt;
+    }
 
     // Issuer (required for validation)
     auto iss = getClaimValue(payload, "iss");
@@ -124,8 +205,10 @@ std::optional<OIDCTokenClaims> OIDCAuthHandler::validateToken(const std::string&
     }
     claims.issuer = *iss;
 
-    // Validate issuer matches
-    if (claims.issuer != config_.issuer_url) {
+    // Validate issuer matches (normalize trailing slash for IdPs like Auth0)
+    const std::string norm_token_iss = stripTrailingSlashes(claims.issuer);
+    const std::string norm_cfg_iss = stripTrailingSlashes(config_.issuer_url);
+    if (norm_token_iss.empty() || norm_token_iss != norm_cfg_iss) {
         logError("Token issuer mismatch: " + claims.issuer + " != " + config_.issuer_url);
         return std::nullopt;
     }
@@ -149,12 +232,7 @@ std::optional<OIDCTokenClaims> OIDCAuthHandler::validateToken(const std::string&
         return std::nullopt;
     }
     if (payload.has("exp")) {
-        try {
-            uint64_t exp_seconds = (uint64_t)payload["exp"].i();
-            claims.expires_at = std::chrono::system_clock::time_point(
-                std::chrono::seconds(exp_seconds)
-            );
-        } catch (...) {
+        if (!parseEpochSecondsClaim(payload, "exp", claims.expires_at)) {
             logError("Failed to parse 'exp' claim");
             return std::nullopt;
         }
@@ -166,15 +244,32 @@ std::optional<OIDCTokenClaims> OIDCAuthHandler::validateToken(const std::string&
         return std::nullopt;
     }
 
-    // Issued at
+    const auto now = std::chrono::system_clock::now();
+    const auto skew = std::chrono::seconds(std::max(0, config_.clock_skew_seconds));
+
+    // Not-before ('nbf'): reject malformed or future-dated tokens beyond skew
+    if (payload.has("nbf")) {
+        std::chrono::system_clock::time_point nbf_tp;
+        if (!parseEpochSecondsClaim(payload, "nbf", nbf_tp)) {
+            logError("Failed to parse 'nbf' claim");
+            return std::nullopt;
+        }
+        claims.not_before = nbf_tp;
+        if (isTokenNotYetValid(claims)) {
+            logError("Token is not yet valid ('nbf' claim in the future)");
+            return std::nullopt;
+        }
+    }
+
+    // Issued at ('iat'): reject malformed or future-dated tokens beyond skew
     if (payload.has("iat")) {
-        try {
-            uint64_t iat_seconds = (uint64_t)payload["iat"].i();
-            claims.issued_at = std::chrono::system_clock::time_point(
-                std::chrono::seconds(iat_seconds)
-            );
-        } catch (...) {
-            CROW_LOG_DEBUG << "Failed to parse 'iat' claim";
+        if (!parseEpochSecondsClaim(payload, "iat", claims.issued_at)) {
+            logError("Failed to parse 'iat' claim");
+            return std::nullopt;
+        }
+        if (claims.issued_at > now + skew) {
+            logError("Token issued in the future ('iat' claim)");
+            return std::nullopt;
         }
     }
 
@@ -228,26 +323,44 @@ std::optional<OIDCProviderMetadata> OIDCAuthHandler::getProviderMetadata() {
 bool OIDCAuthHandler::isTokenExpired(const OIDCTokenClaims& claims) const {
     // system_clock, to match the epoch `exp` is expressed in.
     auto now = std::chrono::system_clock::now();
-    auto skew = std::chrono::seconds(config_.clock_skew_seconds);
+    auto skew = std::chrono::seconds(std::max(0, config_.clock_skew_seconds));
     return now > (claims.expires_at + skew);
 }
 
+bool OIDCAuthHandler::isTokenNotYetValid(const OIDCTokenClaims& claims) const {
+    if (!claims.not_before) {
+        return false;
+    }
+    auto now = std::chrono::system_clock::now();
+    auto skew = std::chrono::seconds(std::max(0, config_.clock_skew_seconds));
+    return (now + skew) < *claims.not_before;
+}
+
 bool OIDCAuthHandler::validateAudience(const OIDCTokenClaims& claims) const {
-    if (config_.allowed_audiences.empty()) {
-        // No audience restrictions
-        return true;
+    if (!config_.allowed_audiences.empty()) {
+        for (const auto& aud : claims.audience) {
+            for (const auto& allowed : config_.allowed_audiences) {
+                if (aud == allowed) {
+                    return true;
+                }
+            }
+        }
+        logError("Token audience not in allowed list");
+        return false;
     }
 
-    for (const auto& aud : claims.audience) {
-        for (const auto& allowed : config_.allowed_audiences) {
-            if (aud == allowed) {
+    // When allowed-audiences is omitted, fall back to verifying aud contains client-id when set.
+    if (!config_.client_id.empty()) {
+        for (const auto& aud : claims.audience) {
+            if (aud == config_.client_id) {
                 return true;
             }
         }
+        logError("Token audience does not match configured client-id");
+        return false;
     }
 
-    logError("Token audience not in allowed list");
-    return false;
+    return true;
 }
 
 std::optional<std::string> OIDCAuthHandler::cachedJwksUri() {
@@ -324,32 +437,14 @@ std::optional<std::string> OIDCAuthHandler::getClaimValue(
     const std::string& claim_path) {
 
     try {
-        // Handle nested claims (e.g., "realm_access.roles")
-        size_t dot_pos = claim_path.find('.');
-        if (dot_pos != std::string::npos) {
-            std::string parent = claim_path.substr(0, dot_pos);
-            std::string child = claim_path.substr(dot_pos + 1);
-
-            if (!payload.has(parent)) {
-                return std::nullopt;
-            }
-
-            auto parent_obj = payload[parent.c_str()];
-            return getClaimValue(parent_obj, child);
-        }
-
-        // Simple claim lookup
-        if (!payload.has(claim_path.c_str())) {
+        auto node = resolveClaimNode(payload, claim_path);
+        if (!node) {
             return std::nullopt;
         }
-
-        auto value = payload[claim_path.c_str()];
-        if (value.t() == crow::json::type::String) {
-            return value.s();
+        if (node->t() == crow::json::type::String) {
+            return node->s();
         }
-
         return std::nullopt;
-
     } catch (const std::exception& e) {
         CROW_LOG_DEBUG << "Error extracting claim '" << claim_path << "': " << e.what();
         return std::nullopt;
@@ -361,42 +456,24 @@ std::optional<std::vector<std::string>> OIDCAuthHandler::getClaimArray(
     const std::string& claim_path) {
 
     try {
-        // Handle nested claims
-        size_t dot_pos = claim_path.find('.');
-        if (dot_pos != std::string::npos) {
-            std::string parent = claim_path.substr(0, dot_pos);
-            std::string child = claim_path.substr(dot_pos + 1);
-
-            if (!payload.has(parent.c_str())) {
-                return std::nullopt;
-            }
-
-            auto parent_obj = payload[parent.c_str()];
-            return getClaimArray(parent_obj, child);
-        }
-
-        if (!payload.has(claim_path.c_str())) {
+        auto node = resolveClaimNode(payload, claim_path);
+        if (!node) {
             return std::nullopt;
         }
-
-        auto value = payload[claim_path.c_str()];
         std::vector<std::string> result;
-
-        if (value.t() == crow::json::type::List) {
-            for (const auto& item : value) {
+        if (node->t() == crow::json::type::List) {
+            for (const auto& item : *node) {
                 if (item.t() == crow::json::type::String) {
                     result.push_back(item.s());
                 }
             }
             return result;
-        } else if (value.t() == crow::json::type::String) {
+        } else if (node->t() == crow::json::type::String) {
             // Single value treated as array of one
-            result.push_back(value.s());
+            result.push_back(node->s());
             return result;
         }
-
         return std::nullopt;
-
     } catch (const std::exception& e) {
         CROW_LOG_DEBUG << "Error extracting array claim '" << claim_path << "': " << e.what();
         return std::nullopt;
@@ -505,8 +582,8 @@ std::optional<OIDCAuthHandler::TokenResponse> OIDCAuthHandler::exchangeClientCre
     // Build form data for token request
     std::ostringstream form_data_stream;
     form_data_stream << "grant_type=client_credentials";
-    form_data_stream << "&client_id=" << config_.client_id;
-    form_data_stream << "&client_secret=" << config_.client_secret;
+    form_data_stream << "&client_id=" << urlFormEncode(config_.client_id);
+    form_data_stream << "&client_secret=" << urlFormEncode(config_.client_secret);
 
     // Add scopes if provided
     std::vector<std::string> request_scopes = scopes;
@@ -520,7 +597,7 @@ std::optional<OIDCAuthHandler::TokenResponse> OIDCAuthHandler::exchangeClientCre
             if (i > 0) scope_stream << " ";
             scope_stream << request_scopes[i];
         }
-        form_data_stream << "&scope=" << scope_stream.str();
+        form_data_stream << "&scope=" << urlFormEncode(scope_stream.str());
     }
 
     std::string form_data = form_data_stream.str();
@@ -535,7 +612,8 @@ std::optional<OIDCAuthHandler::TokenResponse> OIDCAuthHandler::exchangeClientCre
     // Check HTTP status
     if (response->status_code != 200) {
         logError("Token endpoint returned status " + std::to_string(response->status_code));
-        CROW_LOG_DEBUG << "Token endpoint response: " << response->body;
+        CROW_LOG_DEBUG << "Token endpoint returned non-200 response ("
+                       << response->body.size() << " bytes, body redacted)";
         return std::nullopt;
     }
 

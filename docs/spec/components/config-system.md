@@ -96,21 +96,21 @@ safe to hold for the life of a request. See
 > then frees the table being walked. Bind the snapshot to a variable first.
 > `scripts/check_pinned_endpoint_tables.sh` (CI) refuses the pattern.
 
-**Whole-set reload.** `ConfigManager::reloadEndpoints(check)` re-reads every
-endpoint file under `template.path` into a new table aside, validates it whole
-(parser, `validateEndpointConfig` with a missing template as an error,
+**Whole-set reload (endpoints & dashboards).** `ConfigManager::reloadEndpoints(check)` re-reads every
+endpoint and dashboard file under `template.path` (and sibling `dashboards/`) into new tables aside, validates them whole
+(parser, `validateEndpointConfig` with a missing template as an error, dashboard lint/plan contract,
 `DuplicateEndpointProblemIn` across the new set, `mcp.path`, the caller's
-`check`) and either returns every problem with its file, the served table
-untouched, or publishes the new table with one pointer swap (serialised by
-`reload_mutex`). The swap is a compare-and-swap against the table the reload
-started from: if another writer published meanwhile, the reload is refused
+`check`) and either returns every problem with its file, the served tables
+untouched, or publishes both `endpoints_snapshot` and `dashboards_snapshot` atomically with compare-and-swap (CAS) against the snapshots the reload
+started from (serialised by `reload_mutex`). If another writer published meanwhile, the reload is refused
 (`Outcome::Conflict`; a bad set is `Outcome::Invalid`) instead of overwriting
 that write - a retry then reverts it. Every parse uses its own copy of the
 loader's `ExtendedYamlParser` (`endpointYamlParser()`): the parser keeps
 per-parse `{{env.X}}` state, so a reload and a config-service reload or
-validation must not share one. The MCP list cache rebuilds from
-`liveEndpointsSnapshot()` (never a thread's pin), so it only moves forward.
-`flapi::Embedder::reloadEndpoints()` calls it.
+validation must not share one. After a successful swap, the MCP list cache rebuilds from
+`liveEndpointsSnapshot()` / `liveDashboardsSnapshot()` (never a thread's pin), connected plain-HTTP
+SSE clients receive `notifications/*/list_changed`, and `AuthMiddleware::onEndpointsChanged()` syncs
+AWS Secrets Manager configs and evicts removed entries. `flapi::Embedder::reloadEndpoints()` calls it.
 
 **Pinning a thread's view.** `ConfigManager::EndpointTablePin` makes
 `getEndpoints()`, `endpointsSnapshot()` and the `getEndpointFor*` lookups on one
@@ -265,6 +265,12 @@ sequenceDiagram
 ```yaml
 project-name: my-project
 http-port: 8080                 # top-level; there is no `server:` block
+http:
+  trusted-proxies: []           # CIDR/IP allowlist for X-Forwarded-For / X-Forwarded-Proto
+dashboards:
+  ui-assets-dir: ./ui-assets    # optional MCP Apps bundle dir
+  public-origin: ""             # optional explicit public origin for ui:// CSP & asset URLs
+cli: {}                         # optional flapii client metadata (accepted without warning)
 connections:
   my-data:
     properties:
@@ -332,9 +338,11 @@ auth:
 ```
 
 **Global auth inheritance.** `ConfigManager::applyGlobalAuthDefault` copies the top-level `auth:` block
-(when `enabled: true`) into every REST endpoint that has no `auth:` block of its own and marks it
-`auth.inherited`. It runs wherever an endpoint is parsed: initial load, reload, and config-service
-creates. An endpoint's own block replaces the global one; `auth: {enabled: false}` opts out.
+(when `enabled: true`) into every REST endpoint that has no `auth:` block of its own (including YAML
+`auth: null`) and marks it `auth.inherited`. It runs wherever an endpoint is parsed: initial load,
+reload, and config-service creates/updates. An endpoint's own block replaces the global one;
+`auth: {enabled: false}` opts out, while patching `auth: null` through Config Service clears the
+endpoint's own auth block so it reverts to inheriting global auth.
 
 **Load-time warnings for inert keys.** Keys that are parsed but read by nothing warn instead of being
 silently accepted: `field-type` on a request field, `server-name`, `connections.<n>.log-queries`,
@@ -389,16 +397,22 @@ These operations go through the same loader as a YAML file on disk, so `mcp-tool
    any write while serving a packed bundle; a body that does not parse is `400`. Loading two files that
    serve the same url-path and method is a startup error naming both (`DuplicateEndpointProblem`); a
    reload that would create such a pair fails with that reason.
-2. **Update** deep-merges the body onto the endpoint's YAML file and re-parses the result. Changing
-   `url-path`, `method` or the name is `400` (delete and re-create instead); an endpoint built from
-   `{{include}}` files is `409`. A partial body (`{"template-source": "x.sql"}`) is a patch like any
+2. **Update** accepts `Content-Type: application/json` (deep-merged onto the endpoint's YAML file via a
+   text-preserving patcher that keeps comments, blank lines, and key order outside replaced values, falling
+   back to full re-emission only for files with document markers or complex/quoted keys) or
+   `Content-Type: application/yaml` (raw YAML write preserving comments and block formatting). Sending
+   `auth: null` cleanly clears the endpoint's own `auth:` block so global auth inheritance resumes.
+   Changing `url-path`, `method` or the name is `400` (delete and re-create instead); an endpoint built from
+   `{{include}}` files is `409`. A partial JSON body (`{"template-source": "x.sql"}`) is a patch like any
    other: url-path comes from the target. A camelCase body is applied in memory only and the answer says
-   `"persisted": false`; what it leaves out (url-path, template-source, method) is taken from the target. The rewritten YAML loses its comments.
-3. **Delete** removes the endpoint and its YAML file.
+   `"persisted": false`; what it leaves out (url-path, template-source, method) is taken from the target.
+3. **Delete** removes the endpoint, its YAML file, and its `.sql` template unless referenced by another
+   loaded endpoint or by an unloaded YAML file under `template.path`.
 
 Errors are JSON `{"error": "..."}`. A reload that fails to parse is `400` with a `reason`; `404` means
 only that the endpoint is unknown. Every change rebuilds the MCP `tools/list`, `resources/list` and
-`prompts/list` answers.
+`prompts/list` caches, pushes `notifications/*/list_changed` to connected plain-HTTP SSE subscribers,
+and invokes `AuthMiddleware::onEndpointsChanged()` so AWS Secrets Manager auth entries stay in sync.
 
 ## Path Resolution
 

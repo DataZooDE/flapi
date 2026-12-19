@@ -76,12 +76,21 @@ per line) at the root of `template.path`. See
 > (`s3://my-bucket/configs/`), `template.path` and the DuckLake `data-path`; a local file, another bucket or a URL
 > fails with `Permission Error: ... disabled by configuration`, and so do `SET`, `INSTALL`/`LOAD` and
 > `CREATE SECRET` in a template. List what else they read under `duckdb-hardening.allowed-directories`, or set
-> `duckdb-hardening.external-access: full`. Startup logs the policy: `external access: restricted (...)`. See
+> `duckdb-hardening.external-access: full`. Operators can prevent a remote config from downgrading to `full` by
+> passing `--external-access-floor restricted` or setting `FLAPI_EXTERNAL_ACCESS_FLOOR=restricted` (CLI overrides
+> env; effective mode is `max(floor, config)`). Under `restricted`, any `http://` or `https://` URL with embedded
+> userinfo (`user@host` or `user:pass@host`) in `--config`, `template.path`, `ducklake.data-path`,
+> `allowed-directories`, or `allowed-paths` is refused at startup and `--validate-config` without disclosing the
+> password. Startup logs the policy: `external access: restricted (...)`. See
 > [CONFIG_REFERENCE § 2.4.1](../CONFIG_REFERENCE.md#241-duckdb-hardening-duckdb-hardening).
 
 > **Air-gapped hosts:** a remote `--config` is read before the config exists, so `duckdb.extension_directory`
 > in that file does not apply to this first read. Set `FLAPI_EXTENSION_DIRECTORY` (httpfs pre-installed there)
 > and `FLAPI_EXTENSIONS_OFFLINE=1` in the environment instead.
+
+> **Symlinked `data/` directories under `restricted`:** if a local `data/` directory inside the config or
+> working tree is a symlink pointing outside it, add the symlink's target directory to
+> `duckdb-hardening.allowed-directories` as well (DuckDB checks resolved target paths).
 
 > The alternative for immutable deployments is to bake the config tree into the
 > binary instead: see [self-packaging](./self-packaging.md). Choose cloud config

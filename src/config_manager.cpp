@@ -5,14 +5,18 @@
 #include "route_translator.hpp"
 #include "request_context.hpp"
 #include "mustache_syntax_check.hpp"
+#include "prepared_template_rewriter.hpp"
+#include "sql_parameter_classifier.hpp"
 
 #include <set>
 #include <string_view>
 #include "extension_installer.hpp"
+#include "external_access_policy.hpp"
 #include "redaction.hpp"
 #include "duckdb_http_log_sink.hpp"
 #include "endpoint_config_parser.hpp"
 #include "config_loader.hpp"
+#include "dashboard_app_handler.hpp"
 #include "endpoint_repository.hpp"
 #include "caching_file_provider.hpp"
 #include "oidc_provider_presets.hpp"
@@ -213,6 +217,24 @@ ConfigManager& ConfigManager::operator=(ConfigManager&&) noexcept = default;
 void ConfigManager::loadConfig() {
     try {
         CROW_LOG_INFO << "Loading configuration file: " << PathSchemeUtils::RedactUrl(config_file.string());
+        load_warnings_.clear();
+
+        // Under a restricted floor (#262, #266), refuse an http(s) remote config URL
+        // carrying userinfo before even fetching it.
+        ExternalAccessFloor floor = ExternalAccessFloor::None;
+        try {
+            floor = CurrentExternalAccessFloor();
+        } catch (const std::invalid_argument& e) {
+            throw ConfigurationError(e.what(), "FLAPI_EXTERNAL_ACCESS_FLOOR");
+        }
+        if (floor == ExternalAccessFloor::Restricted &&
+            PathSchemeUtils::IsHttpPath(config_file.string()) &&
+            PathSchemeUtils::HasUrlUserinfo(config_file.string())) {
+            throw ConfigurationError(
+                "URL userinfo is not allowed in remote config URL (`--config` / `FLAPI_CONFIG`) "
+                "under external-access: restricted: " + PathSchemeUtils::RedactUrl(config_file.string()),
+                "config");
+        }
 
         // BEFORE the main file is read for real: its `{{env.NAME}}` references
         // are checked against a whitelist that lives in that same file.
@@ -227,6 +249,11 @@ void ConfigManager::loadConfig() {
             throw std::runtime_error("Failed to parse config file: " + result.error_message);
         }
         config = result.node;
+        for (const auto& warning : result.warnings) {
+            if (std::find(load_warnings_.begin(), load_warnings_.end(), warning) == load_warnings_.end()) {
+                load_warnings_.push_back(warning);
+            }
+        }
 
         parseMainConfig();
 
@@ -265,7 +292,8 @@ void ConfigManager::loadConfig() {
         CROW_LOG_INFO << "Configuration loaded successfully";
     } catch (const YAML::Exception& e) {
         std::ostringstream error_msg;
-        error_msg << "Error loading configuration file: " << config_file << ", Error: " << e.what();
+        error_msg << "Error loading configuration file: " << PathSchemeUtils::RedactUrl(config_file.string())
+                  << ", Error: " << e.what();
         CROW_LOG_ERROR << error_msg.str();
         CROW_LOG_DEBUG << "Current configuration structure:";
         printConfig();
@@ -383,9 +411,9 @@ const std::vector<std::string>& ConfigManager::KnownTopLevelKeys() {
     static const std::vector<std::string> keys = {
         "project-name", "project-description", "server-name", "http-port", "http-host",
         "log-level", "stall-timeout-s", "log-format", "log-http-requests", "cache-schema", "telemetry",
-        "template", "duckdb", "ducklake", "audit", "tracing", "storage", "mcp",
+        "template", "duckdb", "ducklake", "audit", "tracing", "storage", "mcp", "http",
         "heartbeat", "connections", "rate_limit", "cors", "enforce-https", "auth",
-        "version", "environment-whitelist", "server", "duckdb-hardening",
+        "cli", "dashboards", "version", "environment-whitelist", "server", "duckdb-hardening",
         "max-request-body-bytes"};
     return keys;
 }
@@ -548,6 +576,7 @@ void ConfigManager::parseMainConfig() {
 
         parseHttpsConfig();
         parseCorsConfig();
+        parseHttpConfig();
         parseConnections();
         parseRateLimitConfig();
         parseAuthConfig();
@@ -559,7 +588,9 @@ void ConfigManager::parseMainConfig() {
         parseTracingConfig();
         parseStorageConfig();
         parseTemplateConfig();
+        parseDashboardsConfig();
         parseGlobalHeartbeatConfig();
+        validateDuckDBHardeningPolicy();
         warnOnInertKeys();
 
         if (config["cache-schema"]) {
@@ -696,6 +727,13 @@ void ConfigManager::parseDuckDBConfig() {
                 }
                 continue;
             }
+            if (key == "allow-unsigned-extensions" || key == "allow_unsigned_extensions") {
+                duckdb_config.allow_unsigned_extensions =
+                    safeGet<bool>(duckdb_node, key, "duckdb." + key, true);
+                CROW_LOG_DEBUG << "\tDuckDB Allow Unsigned Extensions: "
+                               << (duckdb_config.allow_unsigned_extensions ? "true" : "false");
+                continue;
+            }
             std::string value = setting.second.as<std::string>();
             if (key == "db_path") {
                 duckdb_config.db_path = value;
@@ -733,76 +771,130 @@ bool ConfigManager::isRemoteConfig() const {
     return PathSchemeUtils::IsRemotePath(config_file.string());
 }
 
-// duckdb-hardening (#253). Read here, applied by DatabaseManager::applyExternalAccessPolicy
+// duckdb-hardening (#253, #262, #266). Read here, applied by DatabaseManager::applyExternalAccessPolicy
 // once startup is done. A security block, so a typo fails instead of silently meaning auto.
 void ConfigManager::parseDuckDBHardeningConfig() {
     duckdb_hardening_config = DuckDBHardeningConfig{};
     const auto node = config["duckdb-hardening"];
-    if (!node) {
+    if (node) {
+        if (!node.IsMap()) {
+            throw ConfigurationError("`duckdb-hardening` must be a mapping with external-access, "
+                                     "allowed-directories and allowed-paths",
+                                     "duckdb-hardening");
+        }
+        for (const auto& entry : node) {
+            const auto key = entry.first.as<std::string>();
+            if (key != "external-access" && key != "allowed-directories" && key != "allowed-paths") {
+                throw ConfigurationError("unknown key `duckdb-hardening." + key +
+                                             "`; the keys are external-access, allowed-directories and allowed-paths",
+                                         "duckdb-hardening." + key);
+            }
+        }
+
+        if (node["external-access"]) {
+            const auto mode = safeGet<std::string>(node, "external-access", "duckdb-hardening.external-access");
+            if (mode == "auto") {
+                duckdb_hardening_config.configured_external_access = ExternalAccessMode::Auto;
+            } else if (mode == "full") {
+                duckdb_hardening_config.configured_external_access = ExternalAccessMode::Full;
+            } else if (mode == "restricted") {
+                duckdb_hardening_config.configured_external_access = ExternalAccessMode::Restricted;
+            } else {
+                throw ConfigurationError("invalid duckdb-hardening.external-access '" + mode +
+                                             "'; must be one of: auto, full, restricted",
+                                         "duckdb-hardening.external-access");
+            }
+        }
+
+        // Made absolute HERE, against the working directory, so the startup log line and
+        // the allow list show exactly what is allowed (DuckDB 2.0.1 would canonicalise a
+        // relative entry the same way). `file://` is stripped: DuckDB compares plain paths.
+        const auto read_list = [&](const YAML::Node& list, const char* key, bool directories) {
+            std::vector<std::string> out;
+            if (!list) {
+                return out;
+            }
+            const std::string yaml_path = std::string("duckdb-hardening.") + key;
+            if (!list.IsSequence()) {
+                throw ConfigurationError("`" + yaml_path + "` must be a list of paths", yaml_path);
+            }
+            for (const auto& item : list) {
+                if (!item.IsScalar() || item.Scalar().empty()) {
+                    throw ConfigurationError("every entry of `" + yaml_path + "` must be a non-empty path", yaml_path);
+                }
+                std::string value = item.Scalar();
+                if (value.rfind("file://", 0) == 0) {
+                    value = value.substr(7);
+                }
+                if (value.find("://") == std::string::npos) {
+                    value = std::filesystem::absolute(std::filesystem::path(value)).lexically_normal().string();
+                }
+                if (directories && value.back() != '/') {
+                    value += '/';
+                }
+                out.push_back(value);
+            }
+            return out;
+        };
+        duckdb_hardening_config.allowed_directories =
+            read_list(node["allowed-directories"], "allowed-directories", true);
+        duckdb_hardening_config.allowed_paths = read_list(node["allowed-paths"], "allowed-paths", false);
+    }
+
+    // Apply operator-side external-access floor (#262): effective = max(floor, configured),
+    // where restricted > full. Runs even when `duckdb-hardening:` is omitted.
+    ExternalAccessFloor floor = ExternalAccessFloor::None;
+    try {
+        floor = CurrentExternalAccessFloor();
+    } catch (const std::invalid_argument& e) {
+        throw ConfigurationError(e.what(), "FLAPI_EXTERNAL_ACCESS_FLOOR");
+    }
+    duckdb_hardening_config.external_access =
+        (floor == ExternalAccessFloor::Restricted)
+            ? ExternalAccessMode::Restricted
+            : duckdb_hardening_config.configured_external_access;
+}
+
+void ConfigManager::validateDuckDBHardeningPolicy() const {
+    const bool effective_restricted =
+        (duckdb_hardening_config.external_access == ExternalAccessMode::Restricted) ||
+        (duckdb_hardening_config.external_access == ExternalAccessMode::Auto && isRemoteConfig());
+    if (!effective_restricted) {
         return;
     }
-    if (!node.IsMap()) {
-        throw ConfigurationError("`duckdb-hardening` must be a mapping with external-access, "
-                                 "allowed-directories and allowed-paths",
-                                 "duckdb-hardening");
-    }
-    for (const auto& entry : node) {
-        const auto key = entry.first.as<std::string>();
-        if (key != "external-access" && key != "allowed-directories" && key != "allowed-paths") {
-            throw ConfigurationError("unknown key `duckdb-hardening." + key +
-                                         "`; the keys are external-access, allowed-directories and allowed-paths",
-                                     "duckdb-hardening." + key);
+
+    if (duckdb_config.allow_unsigned_extensions) {
+        const std::string warning =
+            "duckdb.allow-unsigned-extensions is true while external-access is restricted; "
+            "unsigned extensions can still load if reachable. Set duckdb.allow-unsigned-extensions: false "
+            "to disallow unsigned DuckDB extensions.";
+        CROW_LOG_WARNING << warning;
+        if (std::find(load_warnings_.begin(), load_warnings_.end(), warning) == load_warnings_.end()) {
+            load_warnings_.push_back(warning);
         }
     }
 
-    if (node["external-access"]) {
-        const auto mode = safeGet<std::string>(node, "external-access", "duckdb-hardening.external-access");
-        if (mode == "auto") {
-            duckdb_hardening_config.external_access = ExternalAccessMode::Auto;
-        } else if (mode == "full") {
-            duckdb_hardening_config.external_access = ExternalAccessMode::Full;
-        } else if (mode == "restricted") {
-            duckdb_hardening_config.external_access = ExternalAccessMode::Restricted;
-        } else {
-            throw ConfigurationError("invalid duckdb-hardening.external-access '" + mode +
-                                         "'; must be one of: auto, full, restricted",
-                                     "duckdb-hardening.external-access");
+    const auto reject_if_http_userinfo = [](const std::string& url, const std::string& key_label,
+                                            const std::string& yaml_path) {
+        if (PathSchemeUtils::IsHttpPath(url) && PathSchemeUtils::HasUrlUserinfo(url)) {
+            throw ConfigurationError(
+                "URL userinfo (user@ or user:pass@) is not allowed in " + key_label +
+                    " under external-access: restricted: " + PathSchemeUtils::RedactUrl(url),
+                yaml_path);
         }
-    }
-
-    // Made absolute HERE, against the working directory, so the startup log line and
-    // the allow list show exactly what is allowed (DuckDB 2.0.1 would canonicalise a
-    // relative entry the same way). `file://` is stripped: DuckDB compares plain paths.
-    const auto read_list = [&](const YAML::Node& list, const char* key, bool directories) {
-        std::vector<std::string> out;
-        if (!list) {
-            return out;
-        }
-        const std::string yaml_path = std::string("duckdb-hardening.") + key;
-        if (!list.IsSequence()) {
-            throw ConfigurationError("`" + yaml_path + "` must be a list of paths", yaml_path);
-        }
-        for (const auto& item : list) {
-            if (!item.IsScalar() || item.Scalar().empty()) {
-                throw ConfigurationError("every entry of `" + yaml_path + "` must be a non-empty path", yaml_path);
-            }
-            std::string value = item.Scalar();
-            if (value.rfind("file://", 0) == 0) {
-                value = value.substr(7);
-            }
-            if (value.find("://") == std::string::npos) {
-                value = std::filesystem::absolute(std::filesystem::path(value)).lexically_normal().string();
-            }
-            if (directories && value.back() != '/') {
-                value += '/';
-            }
-            out.push_back(value);
-        }
-        return out;
     };
-    duckdb_hardening_config.allowed_directories =
-        read_list(node["allowed-directories"], "allowed-directories", true);
-    duckdb_hardening_config.allowed_paths = read_list(node["allowed-paths"], "allowed-paths", false);
+
+    reject_if_http_userinfo(config_file.string(), "remote config URL (`--config` / `FLAPI_CONFIG`)", "config");
+    for (const auto& dir : duckdb_hardening_config.allowed_directories) {
+        reject_if_http_userinfo(dir, "`duckdb-hardening.allowed-directories`", "duckdb-hardening.allowed-directories");
+    }
+    for (const auto& path : duckdb_hardening_config.allowed_paths) {
+        reject_if_http_userinfo(path, "`duckdb-hardening.allowed-paths`", "duckdb-hardening.allowed-paths");
+    }
+    reject_if_http_userinfo(template_config.path, "`template.path`", "template.path");
+    if (ducklake_config.enabled) {
+        reject_if_http_userinfo(ducklake_config.data_path, "`ducklake.data-path`", "ducklake.data-path");
+    }
 }
 
 // DuckLake configuration methods
@@ -928,9 +1020,75 @@ void ConfigManager::parseAuditConfig() {
         CROW_LOG_DEBUG << "Audit path: " << audit_config.path;
     }
 
+    if (audit_config.enabled) {
+        if (audit_config.sink != "stdout" && audit_config.sink != "file" && audit_config.sink != "null") {
+            throw std::runtime_error("audit log: unknown sink '" + audit_config.sink + "'");
+        }
+        if (audit_config.sink == "file" && audit_config.path.empty()) {
+            throw std::runtime_error("audit log: cannot open ");
+        }
+    }
+
     // Construct here, on the single-threaded configuration path, so that
-    // getAuditLogger() is a plain read for every request thread.
-    audit_logger_ = std::make_shared<AuditLogger>(audit_config);
+    // getAuditLogger() is a plain read for every request thread. Skipped
+    // during --validate-config / pack validation so no audit file is created.
+    if (open_audit_sink_) {
+        audit_logger_ = std::make_shared<AuditLogger>(audit_config);
+    } else {
+        audit_logger_.reset();
+    }
+}
+
+void ConfigManager::parseHttpConfig() {
+    http_config = HttpConfig{};
+    if (!config["http"]) {
+        return;
+    }
+    const auto& http_node = config["http"];
+    if (!http_node.IsMap()) {
+        throw ConfigurationError("'http' must be a YAML map", "http");
+    }
+    for (const auto& kv : http_node) {
+        if (!kv.first.IsScalar()) {
+            continue;
+        }
+        const std::string key = kv.first.Scalar();
+        if (key != "trusted-proxies") {
+            CROW_LOG_WARNING << "Unknown configuration key `http." << key << "` is ignored; nothing reads it.";
+        }
+    }
+    if (const auto proxies = http_node["trusted-proxies"]) {
+        if (!proxies.IsSequence()) {
+            throw ConfigurationError("'http.trusted-proxies' must be a list of IP addresses or CIDRs",
+                                     "http.trusted-proxies");
+        }
+        for (const auto& item : proxies) {
+            if (!item.IsScalar()) {
+                throw ConfigurationError("'http.trusted-proxies' entries must be strings",
+                                         "http.trusted-proxies");
+            }
+            const std::string cidr = item.as<std::string>();
+            TrustedProxyRule rule;
+            std::string err;
+            if (!ParseTrustedProxyRule(cidr, rule, &err)) {
+                throw ConfigurationError(err, "http.trusted-proxies");
+            }
+            http_config.trusted_proxies.push_back(cidr);
+            http_config.trusted_proxy_rules.push_back(rule);
+        }
+    }
+}
+
+std::string ConfigManager::resolveClientIp(const crow::request& req) const {
+    if (http_config.trusted_proxy_rules.empty()) {
+        return ResolveClientIp(req.remote_ip_address, {}, http_config.trusted_proxy_rules);
+    }
+    std::vector<std::string_view> xff_headers;
+    auto range = req.headers.equal_range("X-Forwarded-For");
+    for (auto it = range.first; it != range.second; ++it) {
+        xff_headers.emplace_back(it->second);
+    }
+    return ResolveClientIp(req.remote_ip_address, xff_headers, http_config.trusted_proxy_rules);
 }
 
 const CapturePolicy& ConfigManager::getCapturePolicy() const {
@@ -1229,6 +1387,11 @@ void ConfigManager::parseMCPConfig() {
 
             mcp_config.auth.jwt_issuer = safeGet<std::string>(auth, "jwt-issuer", "mcp.auth.jwt-issuer", "flapi");
             CROW_LOG_DEBUG << "MCP JWT Issuer: " << mcp_config.auth.jwt_issuer;
+            if (auth["allowed-audiences"]) {
+                mcp_config.auth.allowed_audiences = safeGet<std::vector<std::string>>(
+                    auth, "allowed-audiences", "mcp.auth.allowed-audiences", std::vector<std::string>{});
+            }
+            mcp_config.auth.require_exp = safeGet<bool>(auth, "require-exp", "mcp.auth.require-exp", false);
         }
 
         // Parse OIDC configuration if present
@@ -1362,7 +1525,19 @@ std::vector<std::string> ConfigManager::listRemoteEndpointFiles(const std::strin
 // Endpoint configuration methods
 void ConfigManager::loadEndpointConfigsRecursively(const std::filesystem::path& template_path) {
     CROW_LOG_INFO << "Loading endpoint configs recursively from: " << PathSchemeUtils::RedactUrl(template_path.string());
-    mutateEndpointsVoid([](std::vector<EndpointConfig>& eps) { eps.clear(); });
+    {
+        std::vector<std::function<void()>> listeners;
+        std::shared_ptr<const std::vector<EndpointConfig>> published;
+        {
+            std::lock_guard<MovableMutex> guard(endpoints_mutex);
+            endpoints_snapshot = std::make_shared<const std::vector<EndpointConfig>>();
+            dashboards_snapshot = std::make_shared<const std::vector<DashboardConfig>>();
+            published = endpoints_snapshot;
+            listeners = endpoints_changed_listeners;
+        }
+        movePinTo(published);
+        notifyEndpointsChanged(listeners);
+    }
 
     size_t total_yaml_files = 0;
     size_t loaded_endpoints = 0;
@@ -1410,6 +1585,13 @@ void ConfigManager::loadEndpointConfigsRecursively(const std::filesystem::path& 
         }
     }
 
+    // Also scan sibling `<base_path>/dashboards` directory (if not already scanned under template_path).
+    for (const auto& dash_file : dashboardFilesToScan()) {
+        if (std::find(files.begin(), files.end(), dash_file) == files.end()) {
+            loadOne(dash_file);
+        }
+    }
+
     size_t skipped_files = total_yaml_files - loaded_endpoints;
     CROW_LOG_INFO << "Loaded " << loaded_endpoints << " endpoint configurations";
     if (skipped_files > 0) {
@@ -1427,16 +1609,8 @@ std::vector<std::string> ConfigManager::endpointFilesUnder(const std::filesystem
     // in-memory archive. EmbeddedArchiveFileProvider::ListFiles is
     // non-recursive on purpose, so we walk the bundle directly here.
     if (auto bundle = FileProviderFactory::GetBundleContents(); bundle != nullptr) {
-        std::string prefix = template_path.string();
-        // Normalise to a key shape that matches archive entries (no
-        // leading "./", no leading "/", a single trailing "/").
-        while (prefix.size() >= 2 && prefix[0] == '.' && prefix[1] == '/') {
-            prefix.erase(0, 2);
-        }
-        if (!prefix.empty() && prefix.front() == '/') {
-            prefix.erase(0, 1);
-        }
-        if (!prefix.empty() && prefix.back() != '/') {
+        std::string prefix = normalizeBundleKey(template_path.string());
+        if (!prefix.empty()) {
             prefix += '/';
         }
         // Sorted, so the load order (and with it the order of log lines and
@@ -1485,8 +1659,32 @@ void ConfigManager::loadEndpointConfig(const std::string& config_file) {
     try {
         CROW_LOG_DEBUG << "\tLoading endpoint config from file: " << PathSchemeUtils::RedactUrl(config_file);
 
-        // Use EndpointConfigParser for consistent path resolution
+        // Detect `dashboard:` configs before EndpointConfigParser so strict-endpoint-keys
+        // never rejects them and dashboard loading handles its own schema & SQL script.
         auto yaml = endpointYamlParser();
+        auto raw_parse = yaml.parseFile(config_file);
+        if (raw_parse.success && DashboardLoader::isDashboardYaml(raw_parse.node)) {
+            auto dash = loadDashboardCandidate(config_file, yaml, nullptr);
+            std::vector<std::function<void()>> listeners;
+            {
+                std::lock_guard<MovableMutex> guard(endpoints_mutex);
+                for (const auto& existing : *dashboards_snapshot) {
+                    if (existing.id == dash.id) {
+                        throw std::runtime_error("Duplicate dashboard id '" + dash.id + "' in '" +
+                                                 config_file + "' (already defined in '" +
+                                                 existing.config_file_path + "')");
+                    }
+                }
+                auto next = std::make_shared<std::vector<DashboardConfig>>(*dashboards_snapshot);
+                next->push_back(std::move(dash));
+                dashboards_snapshot = std::shared_ptr<const std::vector<DashboardConfig>>(std::move(next));
+                listeners = endpoints_changed_listeners;
+            }
+            notifyEndpointsChanged(listeners);
+            return;
+        }
+
+        // Use EndpointConfigParser for consistent path resolution
         EndpointConfigParser parser(yaml, this);
         auto parse_result = parser.parseFromFile(config_file);
         
@@ -1532,6 +1730,12 @@ void ConfigManager::loadEndpointConfig(const std::string& config_file) {
 
         // Add to endpoints list
         mutateEndpointsVoid([&](std::vector<EndpointConfig>& eps) { eps.push_back(endpoint); });
+
+        if (!endpoint.isMCPPrompt() && !endpoint.templateSource.empty()) {
+            for (const auto& warning : collectHtmlEscapingWarnings(endpoint, endpoint.templateSource)) {
+                CROW_LOG_WARNING << warning;
+            }
+        }
 
         // Log configuration summary
         CROW_LOG_DEBUG << "\t\tConfiguration loaded: " << endpoint.getShortDescription();
@@ -1714,7 +1918,11 @@ namespace {
 // endpoint OPEN - and, under a global auth block, counted it as an opt-out.
 // Only an explicit `enabled: false` turns authentication off.
 bool DeclaresAuthentication(const YAML::Node& auth_node) {
-    for (const char* key : {"type", "roles", "users", "jwt-secret", "jwt-issuer", "oidc",
+    if (!auth_node || !auth_node.IsMap()) {
+        return false;
+    }
+    for (const char* key : {"type", "roles", "users", "jwt-secret", "jwt-issuer",
+                            "allowed-audiences", "require-exp", "oidc",
                             "from-aws-secretmanager"}) {
         if (auth_node[key]) {
             return true;
@@ -1727,7 +1935,11 @@ bool DeclaresAuthentication(const YAML::Node& auth_node) {
 // any of them (`roles:` only, or just `enabled: true`) has nothing to check a
 // request against on its own.
 bool DeclaresCredentials(const YAML::Node& auth_node) {
-    for (const char* key : {"type", "users", "jwt-secret", "jwt-issuer", "oidc",
+    if (!auth_node || !auth_node.IsMap()) {
+        return false;
+    }
+    for (const char* key : {"type", "users", "jwt-secret", "jwt-issuer",
+                            "allowed-audiences", "require-exp", "oidc",
                             "from-aws-secretmanager"}) {
         if (auth_node[key]) {
             return true;
@@ -1770,6 +1982,8 @@ void ConfigManager::inheritGlobalCredentials(AuthConfig& auth, bool declares_cre
     auth.users = global_auth_config.users;
     auth.jwt_secret = global_auth_config.jwt_secret;
     auth.jwt_issuer = global_auth_config.jwt_issuer;
+    auth.allowed_audiences = global_auth_config.allowed_audiences;
+    auth.require_exp = global_auth_config.require_exp;
     auth.oidc = global_auth_config.oidc;
     auth.from_aws_secretmanager = global_auth_config.from_aws_secretmanager;
     auth.roles = declares_roles ? own_roles : global_auth_config.roles;
@@ -1787,11 +2001,12 @@ void ConfigManager::warnIgnoredAuthKeys(const YAML::Node& auth_node, const std::
     // What each scheme reads. Anything else in this list is set but unread.
     std::vector<const char*> unread;
     if (type == "basic") {
-        unread = {"jwt-secret", "jwt-issuer", "oidc"};
+        unread = {"jwt-secret", "jwt-issuer", "allowed-audiences", "require-exp", "oidc"};
     } else if (type == "bearer") {
         unread = {"users", "oidc", "from-aws-secretmanager"};
     } else if (type == "oidc") {
-        unread = {"users", "jwt-secret", "jwt-issuer", "from-aws-secretmanager"};
+        unread = {"users", "jwt-secret", "jwt-issuer", "allowed-audiences", "require-exp",
+                  "from-aws-secretmanager"};
     } else {
         return;
     }
@@ -1825,7 +2040,7 @@ void ConfigManager::applyGlobalAuthDefault(EndpointConfig& endpoint) const {
 
 void ConfigManager::parseEndpointAuth(const YAML::Node& endpoint_config, EndpointConfig& endpoint) {
     CROW_LOG_DEBUG << "\tParsing endpoint auth configuration";
-    if (!endpoint_config["auth"]) {
+    if (!endpoint_config["auth"] || endpoint_config["auth"].IsNull()) {
         applyGlobalAuthDefault(endpoint);
         return;
     }
@@ -1850,6 +2065,13 @@ void ConfigManager::parseEndpointAuth(const YAML::Node& endpoint_config, Endpoin
         }
         if (auth_node["jwt-issuer"]) {
             endpoint.auth.jwt_issuer = safeGet<std::string>(auth_node, "jwt-issuer", "auth.jwt-issuer");
+        }
+        if (auth_node["allowed-audiences"]) {
+            endpoint.auth.allowed_audiences = safeGet<std::vector<std::string>>(
+                auth_node, "allowed-audiences", "auth.allowed-audiences", std::vector<std::string>{});
+        }
+        if (auth_node["require-exp"]) {
+            endpoint.auth.require_exp = safeGet<bool>(auth_node, "require-exp", "auth.require-exp", false);
         }
         
         if (auth_node["from-aws-secretmanager"]) {
@@ -1940,6 +2162,17 @@ AuthFromSecretManagerConfig ConfigManager::parseAwsSecretManagerNode(const YAML:
         // runs in a private DuckDB instance, never in the main database.
         aws_config.init = safeGet<std::string>(aws_node, "init", "auth.from-aws-secretmanager.init");
         aws_config.init_declared = true;
+    }
+    if (aws_node["refresh"]) {
+        const std::string refresh_str = safeGet<std::string>(
+            aws_node, "refresh", "auth.from-aws-secretmanager.refresh");
+        if (!TimeInterval::parseInterval(refresh_str)) {
+            throw ConfigurationError(
+                "auth.from-aws-secretmanager.refresh: invalid duration '" + refresh_str +
+                "'; expected a positive duration such as '30s', '5m', '1h', or '1d'",
+                "auth.from-aws-secretmanager.refresh");
+        }
+        aws_config.refresh = refresh_str;
     }
     // Never the init SQL or a credential itself: both are secrets.
     CROW_LOG_DEBUG << "\t\tAWS Secrets Manager configuration: secret " << aws_config.secret_name
@@ -2241,6 +2474,13 @@ void ConfigManager::parseAuthConfig() {
             global_auth_config.jwt_issuer = auth_node["jwt-issuer"].as<std::string>();
             CROW_LOG_DEBUG << "JWT issuer: " << global_auth_config.jwt_issuer;
         }
+        if (auth_node["allowed-audiences"]) {
+            global_auth_config.allowed_audiences = safeGet<std::vector<std::string>>(
+                auth_node, "allowed-audiences", "auth.allowed-audiences", std::vector<std::string>{});
+        }
+        if (auth_node["require-exp"]) {
+            global_auth_config.require_exp = safeGet<bool>(auth_node, "require-exp", "auth.require-exp", false);
+        }
 
         if (auth_node["users"]) {
             for (const auto& user : auth_node["users"]) {
@@ -2331,6 +2571,7 @@ OIDCConfig ConfigManager::parseOIDCConfigNode(const YAML::Node& oidc_node, const
     // Claim mapping
     if (oidc_node["username-claim"]) {
         oidc_config.username_claim = oidc_node["username-claim"].as<std::string>();
+        oidc_config.username_claim_explicit = true;
     }
 
     if (oidc_node["email-claim"]) {
@@ -2339,6 +2580,7 @@ OIDCConfig ConfigManager::parseOIDCConfigNode(const YAML::Node& oidc_node, const
 
     if (oidc_node["roles-claim"]) {
         oidc_config.roles_claim = oidc_node["roles-claim"].as<std::string>();
+        oidc_config.roles_claim_explicit = true;
     }
 
     if (oidc_node["groups-claim"]) {
@@ -2366,6 +2608,25 @@ OIDCConfig ConfigManager::parseOIDCConfigNode(const YAML::Node& oidc_node, const
     // JWKS caching
     if (oidc_node["jwks-cache-hours"]) {
         oidc_config.jwks_cache_hours = oidc_node["jwks-cache-hours"].as<int>();
+    }
+    if (oidc_node["jwks-cooldown-seconds"]) {
+        oidc_config.jwks_cooldown_seconds = oidc_node["jwks-cooldown-seconds"].as<int>();
+        if (oidc_config.jwks_cooldown_seconds < 0) {
+            throw ConfigurationError("must be >= 0", "auth.oidc.jwks-cooldown-seconds");
+        }
+    }
+
+    // Warn on OIDC keys that are parsed for config completeness / presets but unused by token validation.
+    std::string unused_oidc_keys;
+    for (const char* key : {"client-secret", "groups-claim", "enable-client-credentials",
+                            "enable-refresh-tokens", "scopes"}) {
+        if (oidc_node[key]) {
+            unused_oidc_keys += (unused_oidc_keys.empty() ? "" : ", ") + std::string(key);
+        }
+    }
+    if (!unused_oidc_keys.empty()) {
+        CROW_LOG_WARNING << log_prefix << "OIDC configuration sets key(s) that are not enforced during "
+                         << "request token validation and have no effect: " << unused_oidc_keys;
     }
 
     // Validate at LOAD, against the preset as it will be applied at request
@@ -2665,6 +2926,254 @@ std::shared_ptr<const std::vector<EndpointConfig>> ConfigManager::endpointsSnaps
 std::shared_ptr<const std::vector<EndpointConfig>> ConfigManager::liveEndpointsSnapshot() const {
     std::lock_guard<MovableMutex> guard(endpoints_mutex);
     return endpoints_snapshot;
+}
+
+std::shared_ptr<const std::vector<DashboardConfig>> ConfigManager::getDashboards() const {
+    return liveDashboardsSnapshot();
+}
+
+std::shared_ptr<const std::vector<DashboardConfig>> ConfigManager::liveDashboardsSnapshot() const {
+    std::lock_guard<MovableMutex> guard(endpoints_mutex);
+    return dashboards_snapshot;
+}
+
+std::optional<DashboardConfig> ConfigManager::getDashboardById(const std::string& id) const {
+    auto snap = liveDashboardsSnapshot();
+    for (const auto& d : *snap) {
+        if (d.id == id) {
+            return d;
+        }
+    }
+    return std::nullopt;
+}
+
+void ConfigManager::setDashboardPlanner(std::function<void(DashboardConfig&)> planner) {
+    std::lock_guard<MovableMutex> guard(endpoints_mutex);
+    dashboard_planner_ = std::move(planner);
+}
+
+DashboardConfig ConfigManager::loadDashboardCandidate(
+    const std::string& config_file,
+    ExtendedYamlParser& yaml,
+    const std::function<void(DashboardConfig&)>& planner) const {
+    auto provider = getFileProvider();
+    if (!provider) {
+        provider = std::make_shared<LocalFileProvider>();
+    }
+    auto dash = DashboardLoader::parseFromFile(config_file, base_path, yaml, *provider);
+    for (const auto& conn_name : dash.connections) {
+        if (connections.find(conn_name) == connections.end()) {
+            throw std::runtime_error("Dashboard '" + dash.id + "' references unknown connection '" +
+                                     conn_name + "'");
+        }
+    }
+    if (planner) {
+        planner(dash);
+    }
+    if (!dashboards_global_config.ui_assets_dir.empty() && dash.planned) {
+        auto asset_provider = FileProviderFactory::CreateProvider(dashboards_global_config.ui_assets_dir);
+        const auto manifest =
+            DashboardAppHandler::loadManifest(dashboards_global_config.ui_assets_dir, *asset_provider);
+        if (!dashboards_global_config.extension_version.empty()) {
+            DashboardAppHandler::verifyAssetVersionMatch(
+                manifest.version, dashboards_global_config.extension_version, "anofox_visualization");
+        } else if (!dash.plan.version.empty()) {
+            DashboardAppHandler::verifyAssetVersionMatch(
+                manifest.version, dash.plan.version, "dashboard '" + dash.id + "' plan");
+        }
+    }
+    return dash;
+}
+
+std::vector<std::string> ConfigManager::planLoadedDashboards(bool collect_errors) {
+    std::function<void(DashboardConfig&)> planner;
+    std::shared_ptr<const std::vector<DashboardConfig>> base_snapshot;
+    std::shared_ptr<std::vector<DashboardConfig>> next;
+    {
+        std::lock_guard<MovableMutex> guard(endpoints_mutex);
+        planner = dashboard_planner_;
+        base_snapshot = dashboards_snapshot;
+        next = std::make_shared<std::vector<DashboardConfig>>(*base_snapshot);
+    }
+    if (!planner || next->empty()) {
+        return {};
+    }
+    std::vector<std::string> errors;
+    for (auto& dash : *next) {
+        try {
+            planner(dash);
+        } catch (const std::exception& e) {
+            if (!collect_errors) {
+                throw;
+            }
+            errors.emplace_back(e.what());
+        }
+    }
+    std::vector<std::function<void()>> listeners;
+    {
+        std::lock_guard<MovableMutex> guard(endpoints_mutex);
+        if (dashboards_snapshot != base_snapshot) {
+            throw std::runtime_error("Concurrent dashboard modification during planning");
+        }
+        dashboards_snapshot = std::shared_ptr<const std::vector<DashboardConfig>>(std::move(next));
+        listeners = endpoints_changed_listeners;
+    }
+    notifyEndpointsChanged(listeners);
+    return errors;
+}
+
+void ConfigManager::parseDashboardsConfig() {
+    dashboards_global_config = DashboardsGlobalConfig{};
+    auto dash_node = config["dashboards"];
+    std::string raw_dir;
+    bool explicit_dir = false;
+    if (dash_node) {
+        if (!dash_node.IsMap()) {
+            throw ConfigurationError("'dashboards' must be a mapping", "dashboards");
+        }
+        for (const auto& entry : dash_node) {
+            const std::string k = entry.first.IsScalar() ? entry.first.Scalar() : "<non-scalar>";
+            if (k != "ui-assets-dir" && k != "public-origin") {
+                throw ConfigurationError("Unknown key 'dashboards." + k + "'", "dashboards." + k);
+            }
+        }
+        if (dash_node["ui-assets-dir"]) {
+            if (!dash_node["ui-assets-dir"].IsScalar()) {
+                throw ConfigurationError("dashboards.ui-assets-dir must be a string path", "dashboards.ui-assets-dir");
+            }
+            raw_dir = dash_node["ui-assets-dir"].as<std::string>();
+            if (raw_dir.empty()) {
+                throw ConfigurationError("dashboards.ui-assets-dir must not be empty", "dashboards.ui-assets-dir");
+            }
+            for (const auto& part : std::filesystem::path(raw_dir)) {
+                if (part == "..") {
+                    throw ConfigurationError("dashboards.ui-assets-dir must not contain '..'", "dashboards.ui-assets-dir");
+                }
+            }
+            explicit_dir = true;
+        }
+        if (dash_node["public-origin"]) {
+            if (!dash_node["public-origin"].IsScalar()) {
+                throw ConfigurationError("dashboards.public-origin must be a string origin", "dashboards.public-origin");
+            }
+            try {
+                dashboards_global_config.public_origin =
+                    DashboardAppHandler::normalizePublicOrigin(dash_node["public-origin"].as<std::string>());
+            } catch (const std::exception& e) {
+                throw ConfigurationError(e.what(), "dashboards.public-origin");
+            }
+        }
+    }
+
+    auto resolve_dir = [&](const std::string& raw) -> std::string {
+        if (PathSchemeUtils::IsRemotePath(raw)) {
+            std::string trimmed = raw;
+            while (trimmed.size() > 1 && trimmed.back() == '/') {
+                trimmed.pop_back();
+            }
+            return trimmed;
+        }
+        if (raw.rfind("embed://", 0) == 0) {
+            return raw;
+        }
+        std::filesystem::path rel(raw);
+        if (FileProviderFactory::GetBundleContents() != nullptr) {
+            std::string key = normalizeBundleKey(
+                rel.is_absolute() ? rel.lexically_normal().generic_string()
+                                  : (base_path / rel).lexically_normal().generic_string());
+            auto provider = FileProviderFactory::CreateProvider(key);
+            const std::string manifest_candidate = key.empty() ? "manifest.json" : (key + "/manifest.json");
+            if (!provider->FileExists(manifest_candidate) && provider->FileExists("ui-assets/manifest.json")) {
+                return "ui-assets";
+            }
+            return key;
+        }
+        if (rel.is_absolute()) {
+            return rel.lexically_normal().string();
+        }
+        if (PathSchemeUtils::IsRemotePath(base_path.string())) {
+            return PathSchemeUtils::JoinUrl(base_path.string(), raw);
+        }
+        return std::filesystem::absolute((base_path / rel).lexically_normal()).lexically_normal().string();
+    };
+
+    if (explicit_dir) {
+        dashboards_global_config.ui_assets_dir = resolve_dir(raw_dir);
+        dashboards_global_config.ui_assets_dir_explicit = true;
+        auto provider = FileProviderFactory::CreateProvider(dashboards_global_config.ui_assets_dir);
+        const auto manifest = DashboardAppHandler::loadManifest(dashboards_global_config.ui_assets_dir, *provider);
+        dashboards_global_config.ui_assets_version = manifest.version;
+        if (!manifest.entry.empty()) {
+            dashboards_global_config.ui_assets_entry = manifest.entry;
+        }
+        CROW_LOG_INFO << "Configured dashboard UI assets dir '" << dashboards_global_config.ui_assets_dir
+                      << "' (version " << dashboards_global_config.ui_assets_version << ")";
+    } else {
+        const std::string auto_dir = resolve_dir("ui-assets");
+        auto provider = FileProviderFactory::CreateProvider(auto_dir);
+        const std::string clean_probe = normalizeBundleKey(auto_dir);
+        const std::string manifest_probe = clean_probe.empty() ? "manifest.json" : (clean_probe + "/manifest.json");
+        if (provider->FileExists(manifest_probe)) {
+            const auto manifest = DashboardAppHandler::loadManifest(auto_dir, *provider);
+            dashboards_global_config.ui_assets_dir = auto_dir;
+            dashboards_global_config.ui_assets_version = manifest.version;
+            if (!manifest.entry.empty()) {
+                dashboards_global_config.ui_assets_entry = manifest.entry;
+            }
+            CROW_LOG_INFO << "Auto-detected dashboard UI assets dir '" << dashboards_global_config.ui_assets_dir
+                          << "' (version " << dashboards_global_config.ui_assets_version << ")";
+        }
+    }
+
+    DashboardAppHandler::setOriginPolicy(http_config.trusted_proxy_rules, dashboards_global_config.public_origin);
+    DashboardAppHandler::setDefaultAssetsEntry(dashboards_global_config.ui_assets_entry);
+}
+
+void ConfigManager::validateDashboardAssets(DatabaseManager& db_manager) {
+    if (dashboards_global_config.ui_assets_dir.empty()) {
+        return;
+    }
+    auto provider = FileProviderFactory::CreateProvider(dashboards_global_config.ui_assets_dir);
+    const auto manifest = DashboardAppHandler::loadManifest(dashboards_global_config.ui_assets_dir, *provider);
+    dashboards_global_config.ui_assets_version = manifest.version;
+    if (!manifest.entry.empty()) {
+        dashboards_global_config.ui_assets_entry = manifest.entry;
+    }
+    DashboardAppHandler::setDefaultAssetsEntry(dashboards_global_config.ui_assets_entry);
+
+    const std::string ext_version = DashboardAppHandler::queryExtensionVersion(db_manager);
+    dashboards_global_config.extension_version = ext_version;
+    if (!ext_version.empty()) {
+        DashboardAppHandler::verifyAssetVersionMatch(
+            manifest.version, ext_version, "anofox_visualization");
+        return;
+    }
+
+    auto dashboards = liveDashboardsSnapshot();
+    if (!dashboards) {
+        return;
+    }
+    for (const auto& dash : *dashboards) {
+        if (dash.planned && !dash.plan.version.empty()) {
+            DashboardAppHandler::verifyAssetVersionMatch(
+                manifest.version, dash.plan.version, "dashboard '" + dash.id + "' plan");
+        }
+    }
+}
+
+std::vector<std::string> ConfigManager::dashboardFilesToScan() const {
+    if (PathSchemeUtils::IsRemotePath(base_path.string())) {
+        return {};
+    }
+    if (FileProviderFactory::GetBundleContents() != nullptr) {
+        return endpointFilesUnder("dashboards");
+    }
+    const std::filesystem::path dash_dir = base_path / "dashboards";
+    std::error_code ec;
+    if (!std::filesystem::exists(dash_dir, ec) || !std::filesystem::is_directory(dash_dir, ec)) {
+        return {};
+    }
+    return endpointFilesUnder(dash_dir);
 }
 
 namespace {
@@ -3120,6 +3629,9 @@ crow::json::wvalue ConfigManager::serializeEndpointConfig(const EndpointConfig& 
         crow::json::wvalue awsJson;
         awsJson[(style == EndpointJsonStyle::HyphenCase) ? "secret-name" : "secretName"] = config.auth.from_aws_secretmanager->secret_name;
         awsJson[(style == EndpointJsonStyle::HyphenCase) ? "region" : "region"] = config.auth.from_aws_secretmanager->region;
+        if (config.auth.from_aws_secretmanager->refresh) {
+            awsJson["refresh"] = *config.auth.from_aws_secretmanager->refresh;
+        }
         authJson[(style == EndpointJsonStyle::HyphenCase) ? "from-aws-secretmanager" : "fromAwsSecretmanager"] = std::move(awsJson);
     }
     json["auth"] = std::move(authJson);
@@ -3473,13 +3985,57 @@ EndpointConfig ConfigManager::deserializeEndpointConfig(const crow::json::rvalue
                 config.auth.roles.push_back(role.s());
             }
         }
+        auto awsKey = firstExistingKey(authJson, {"from-aws-secretmanager", "fromAwsSecretmanager"});
+        if (!awsKey.empty()) {
+            const auto& awsJson = authJson[awsKey];
+            AuthFromSecretManagerConfig aws_cfg;
+            if (auto snKey = firstExistingKey(awsJson, {"secret-name", "secretName"}); !snKey.empty()) {
+                aws_cfg.secret_name = awsJson[snKey].s();
+            }
+            if (aws_cfg.secret_name.empty()) {
+                throw std::invalid_argument("auth.from-aws-secretmanager.secret-name is required");
+            }
+            if (awsJson.has("region")) {
+                aws_cfg.region = awsJson["region"].s();
+            }
+            if (awsJson.has("refresh")) {
+                const std::string refresh_str = awsJson["refresh"].s();
+                if (!TimeInterval::parseInterval(refresh_str)) {
+                    throw std::invalid_argument(
+                        "auth.from-aws-secretmanager.refresh: invalid duration '" + refresh_str + "'");
+                }
+                aws_cfg.refresh = refresh_str;
+            }
+            static const std::regex env_ref_only(
+                R"(^[ \t]*\{\{[ \t]*env\.[A-Za-z_][A-Za-z0-9_]*[ \t]*\}\}[ \t]*$)");
+            for (const auto& cred_keys : {
+                     std::pair<const char*, const char*>{"secret-id", "secretId"},
+                     std::pair<const char*, const char*>{"secret-key", "secretKey"},
+                 }) {
+                if (auto k = firstExistingKey(awsJson, {cred_keys.first, cred_keys.second}); !k.empty()) {
+                    const std::string val = awsJson[k].s();
+                    if (!val.empty() && !std::regex_match(val, env_ref_only)) {
+                        throw std::invalid_argument(
+                            "Refusing plaintext credentials in auth.from-aws-secretmanager over the API; "
+                            "use IAM roles or '{{env.VAR_NAME}}' references.");
+                    }
+                    if (cred_keys.first == std::string("secret-id")) {
+                        aws_cfg.secret_id = val;
+                    } else {
+                        aws_cfg.secret_key = val;
+                    }
+                }
+            }
+            config.auth.from_aws_secretmanager = std::move(aws_cfg);
+        }
         // Same rule as YAML (inheritGlobalCredentials): a block without a type
         // takes the top-level credentials. A GET-then-PUT of such an endpoint
         // sends the inherited type back; that keeps inheriting too.
         const bool resends_inherited_type = base && base->auth.credentials_inherited &&
                                             config.auth.type == base->auth.type;
         config.auth.credentials_inherited = false;
-        if (config.auth.enabled && (config.auth.type.empty() || resends_inherited_type)) {
+        const bool has_own_aws = config.auth.from_aws_secretmanager.has_value();
+        if (config.auth.enabled && !has_own_aws && (config.auth.type.empty() || resends_inherited_type)) {
             inheritGlobalCredentials(config.auth, /*declares_credentials=*/false,
                                      authJson.has("roles") || resends_inherited_type,
                                      "Endpoint " + config.method + " " + config.urlPath);
@@ -3593,6 +4149,8 @@ struct AuthSignature {
     std::vector<UserSig> users;       // sorted; compared by UsersEquivalent
     std::string jwt_secret_digest;
     std::string jwt_issuer;
+    std::vector<std::string> allowed_audiences;  // sorted
+    bool require_exp = false;
     std::string oidc;                 // issuer/audience/client fields, joined
     std::string aws_secret;           // from-aws-secretmanager source, joined
 
@@ -3619,6 +4177,8 @@ struct AuthSignature {
         check(UsersEquivalent(users, other.users), "users");
         check(jwt_secret_digest == other.jwt_secret_digest, "jwt-secret");
         check(jwt_issuer == other.jwt_issuer, "jwt-issuer");
+        check(allowed_audiences == other.allowed_audiences, "allowed-audiences");
+        check(require_exp == other.require_exp, "require-exp");
         check(oidc == other.oidc, "oidc");
         check(aws_secret == other.aws_secret, "from-aws-secretmanager");
         return out;
@@ -3664,6 +4224,8 @@ AuthSignature authSignature(const EndpointConfig& ep) {
     std::sort(sig.users.begin(), sig.users.end());
     sig.jwt_secret_digest = digestOf(auth.jwt_secret);
     sig.jwt_issuer = auth.jwt_issuer;
+    sig.allowed_audiences = sortedUnique(auth.allowed_audiences);
+    sig.require_exp = auth.require_exp;
     if (auth.oidc) {
         // The provider as requests will see it: the preset applied, as
         // AuthMiddleware does per request, so `provider-type: keycloak` with a
@@ -4196,6 +4758,27 @@ std::string ConfigManager::serializeEndpointConfigToYaml(const EndpointConfig& c
             if (!config.auth.roles.empty()) {
                 out << YAML::Key << "roles" << YAML::Value << YAML::Flow << config.auth.roles;
             }
+            if (!config.auth.credentials_inherited && config.auth.from_aws_secretmanager) {
+                const auto& aws = *config.auth.from_aws_secretmanager;
+                out << YAML::Key << "from-aws-secretmanager" << YAML::Value << YAML::BeginMap;
+                out << YAML::Key << "secret-name" << YAML::Value << aws.secret_name;
+                if (!aws.region.empty()) {
+                    out << YAML::Key << "region" << YAML::Value << aws.region;
+                }
+                if (aws.refresh) {
+                    out << YAML::Key << "refresh" << YAML::Value << *aws.refresh;
+                }
+                // Never write resolved plaintext credentials to disk; only {{env.*}} refs pass.
+                static const std::regex env_ref_only(
+                    R"(^[ \t]*\{\{[ \t]*env\.[A-Za-z_][A-Za-z0-9_]*[ \t]*\}\}[ \t]*$)");
+                if (!aws.secret_id.empty() && std::regex_match(aws.secret_id, env_ref_only)) {
+                    out << YAML::Key << "secret-id" << YAML::Value << aws.secret_id;
+                }
+                if (!aws.secret_key.empty() && std::regex_match(aws.secret_key, env_ref_only)) {
+                    out << YAML::Key << "secret-key" << YAML::Value << aws.secret_key;
+                }
+                out << YAML::EndMap;
+            }
         }
         out << YAML::EndMap;
     }
@@ -4304,6 +4887,72 @@ EndpointConfig ConfigManager::deserializeEndpointConfigFromYaml(const std::strin
     }
     
     return config;
+}
+
+std::vector<std::string> ConfigManager::collectHtmlEscapingWarnings(const EndpointConfig& config,
+                                                                        const std::string& source) const {
+    std::vector<std::string> problems;
+    const std::filesystem::path as_is(source);
+    std::vector<std::filesystem::path> candidates{as_is};
+    if (!as_is.is_absolute() && !PathSchemeUtils::IsRemotePath(source)) {
+        candidates.push_back(std::filesystem::path(template_config.path) / as_is);
+    }
+    std::optional<std::string> text;
+    std::string label = source;
+    for (const auto& candidate : candidates) {
+        if ((text = ReadTemplateText(candidate.string()))) {
+            label = candidate.string();
+            break;
+        }
+    }
+    if (!text || CheckMustacheSyntax(*text)) {
+        return problems;
+    }
+    // Unquoted value-site `{{ params.x }}` tags are rewritten to prepared `?`
+    // placeholders and bound directly by DuckDB — Mustache never HTML-escapes them.
+    // Only warn on `{{ conn.* }}` or string-typed `{{ params.* }}` tags that stay
+    // in the rewritten template (e.g. inside quotes `'{{ params.x }}'`, sections, etc.).
+    const PreparedTemplateRewriter rewriter;
+    const SqlParameterClassifier classifier;
+    const auto rewritten = rewriter.rewrite(*text, config.request_fields, classifier);
+    auto isStringTypedField = [](const RequestFieldConfig& field) {
+        if (field.validators.empty()) {
+            return true;
+        }
+        for (const auto& v : field.validators) {
+            if (v.type == "string" || v.type == "email" || v.type == "uuid") {
+                return true;
+            }
+        }
+        return false;
+    };
+    std::set<std::string> reported;
+    for (const auto& variable : CollectMustacheVariables(rewritten.rewritten_template)) {
+        if (!variable.html_escaped) {
+            continue;
+        }
+        bool warn = false;
+        if (variable.name.rfind("conn.", 0) == 0) {
+            warn = true;
+        } else if (variable.name.rfind("params.", 0) == 0) {
+            const std::string rest = variable.name.substr(7);
+            const std::string first = rest.substr(0, rest.find('.'));
+            for (const auto& field : config.request_fields) {
+                if (field.fieldName == first && isStringTypedField(field)) {
+                    warn = true;
+                    break;
+                }
+            }
+        }
+        if (warn && reported.insert(variable.name).second) {
+            problems.push_back(
+                "Template " + label + ":" + std::to_string(variable.line) + ":" +
+                std::to_string(variable.column) + ": '{{" + variable.name +
+                "}}' HTML-escapes characters like quotes and '&'; use triple braces '{{{" +
+                variable.name + "}}}' instead unless HTML escaping is intended");
+        }
+    }
+    return problems;
 }
 
 // Validation
@@ -4511,6 +5160,9 @@ ConfigManager::ValidationResult ConfigManager::validateEndpointConfig(const Endp
                 for (auto& problem : undeclaredParamWarnings(config.templateSource)) {
                     result.warnings.push_back(std::move(problem));
                 }
+                for (auto& problem : collectHtmlEscapingWarnings(config, config.templateSource)) {
+                    result.warnings.push_back(std::move(problem));
+                }
             }
         }
     }
@@ -4531,6 +5183,14 @@ ConfigManager::ValidationResult ConfigManager::validateEndpointConfig(const Endp
     }
 
     // Validate cache template if specified
+    if (config.operation.type == OperationConfig::Write && config.cache.enabled &&
+        (!config.cache.template_file || config.cache.template_file->empty())) {
+        const std::string endpoint_name = !config.urlPath.empty() ? config.urlPath : config.getIdentifier();
+        result.valid = false;
+        result.errors.emplace_back(
+            "Write endpoint '" + endpoint_name + "' has cache.enabled: true without cache.template-file; "
+            "specify cache.template-file so cache refreshes do not run the write template");
+    }
     if (config.cache.enabled && config.cache.template_file) {
         std::string reported;
         if (!templateFileExists(config.cache.template_file.value(), reported)) {
@@ -4725,6 +5385,30 @@ ConfigManager::FileReloadResult ConfigManager::reloadEndpointFile(const std::fil
             eps.erase(it, eps.end());
         });
         if (removed.empty()) {
+            bool removed_dashboard = false;
+            std::vector<std::function<void()>> listeners;
+            {
+                std::lock_guard<MovableMutex> guard(endpoints_mutex);
+                auto next = std::make_shared<std::vector<DashboardConfig>>();
+                for (const auto& d : *dashboards_snapshot) {
+                    if (!d.config_file_path.empty() && canonicalOrSelf(d.config_file_path) == wanted) {
+                        removed_dashboard = true;
+                        result.removed.push_back("dashboard:" + d.id);
+                    } else {
+                        next->push_back(d);
+                    }
+                }
+                if (removed_dashboard) {
+                    dashboards_snapshot = std::shared_ptr<const std::vector<DashboardConfig>>(std::move(next));
+                    listeners = endpoints_changed_listeners;
+                }
+            }
+            if (removed_dashboard) {
+                notifyEndpointsChanged(listeners);
+                result.ok = true;
+                result.status = 200;
+                return result;
+            }
             result.status = 404;
             result.error = "YAML file not found: " + file.string();
             return result;
@@ -4743,6 +5427,85 @@ ConfigManager::FileReloadResult ConfigManager::reloadEndpointFile(const std::fil
         result.status = 200;
         CROW_LOG_INFO << "Endpoint file " << file << " was deleted; unloaded " << removed.size() << " endpoint(s)";
         return result;
+    }
+
+    // Handle `dashboard:` YAML files before validateEndpointConfigFile rejects them as non-endpoints.
+    {
+        auto yaml = endpointYamlParser();
+        auto raw_parse = yaml.parseFile(file.string());
+        if (raw_parse.success && DashboardLoader::isDashboardYaml(raw_parse.node)) {
+            try {
+                std::function<void(DashboardConfig&)> planner;
+                {
+                    std::lock_guard<MovableMutex> guard(endpoints_mutex);
+                    planner = dashboard_planner_;
+                }
+                auto fresh = loadDashboardCandidate(file.string(), yaml, planner);
+                bool loaded_new = true;
+                std::vector<std::function<void()>> listeners;
+                {
+                    std::lock_guard<MovableMutex> guard(endpoints_mutex);
+                    for (const auto& existing : *dashboards_snapshot) {
+                        const bool same_file = !existing.config_file_path.empty() &&
+                                               canonicalOrSelf(existing.config_file_path) == wanted;
+                        if (existing.id == fresh.id && !same_file) {
+                            result.status = 409;
+                            result.error = "Duplicate dashboard id '" + fresh.id + "' (already defined in '" +
+                                           existing.config_file_path + "')";
+                            return result;
+                        }
+                    }
+                    auto next = std::make_shared<std::vector<DashboardConfig>>();
+                    for (const auto& existing : *dashboards_snapshot) {
+                        const bool same_file = !existing.config_file_path.empty() &&
+                                               canonicalOrSelf(existing.config_file_path) == wanted;
+                        if (same_file) {
+                            if (loaded_new) {
+                                next->push_back(fresh);
+                                loaded_new = false;
+                            }
+                        } else {
+                            next->push_back(existing);
+                        }
+                    }
+                    if (loaded_new) {
+                        next->push_back(fresh);
+                    }
+                    dashboards_snapshot = std::shared_ptr<const std::vector<DashboardConfig>>(std::move(next));
+                    listeners = endpoints_changed_listeners;
+                }
+                // Cross-type cleanup: if this file previously held REST/MCP endpoint(s), unload them.
+                std::vector<EndpointConfig> stale_eps;
+                mutateEndpointsVoid([&](std::vector<EndpointConfig>& eps) {
+                    auto it = std::stable_partition(eps.begin(), eps.end(), [&](const EndpointConfig& ep) {
+                        return ep.config_file_path.empty() || canonicalOrSelf(ep.config_file_path) != wanted;
+                    });
+                    stale_eps.assign(it, eps.end());
+                    eps.erase(it, eps.end());
+                });
+                for (const auto& ep : stale_eps) {
+                    if (endpoint_repository) {
+                        if (ep.isRESTEndpoint()) {
+                            endpoint_repository->removeRestEndpoint(ep.urlPath, ep.method);
+                        } else if (!ep.getName().empty()) {
+                            endpoint_repository->removeMCPEndpoint(ep.getName());
+                        }
+                    }
+                    result.removed.push_back(EndpointKey(ep));
+                }
+                notifyEndpointsChanged(listeners);
+                result.ok = true;
+                result.loaded_new = loaded_new && stale_eps.empty();
+                result.status = result.loaded_new ? 201 : 200;
+                result.endpoints.push_back("dashboard:" + fresh.id);
+                return result;
+            } catch (const std::exception& e) {
+                result.status = 400;
+                result.error = file.string() + ": " + e.what();
+                CROW_LOG_ERROR << "Failed to reload dashboard: " << e.what();
+                return result;
+            }
+        }
     }
 
     // Validate the file first
@@ -4823,8 +5586,31 @@ ConfigManager::FileReloadResult ConfigManager::reloadEndpointFile(const std::fil
             endpoint_repository->addEndpoint(fresh);
         }
 
+        // Cross-type cleanup: if this file previously held a dashboard, unload it.
+        bool removed_stale_dashboard = false;
+        std::vector<std::function<void()>> dash_listeners;
+        {
+            std::lock_guard<MovableMutex> guard(endpoints_mutex);
+            auto next_dash = std::make_shared<std::vector<DashboardConfig>>();
+            for (const auto& d : *dashboards_snapshot) {
+                if (!d.config_file_path.empty() && canonicalOrSelf(d.config_file_path) == wanted) {
+                    removed_stale_dashboard = true;
+                    result.removed.push_back("dashboard:" + d.id);
+                } else {
+                    next_dash->push_back(d);
+                }
+            }
+            if (removed_stale_dashboard) {
+                dashboards_snapshot = std::shared_ptr<const std::vector<DashboardConfig>>(std::move(next_dash));
+                dash_listeners = endpoints_changed_listeners;
+            }
+        }
+        if (removed_stale_dashboard) {
+            notifyEndpointsChanged(dash_listeners);
+        }
+
         result.ok = true;
-        result.loaded_new = replaced.empty();
+        result.loaded_new = replaced.empty() && !removed_stale_dashboard;
         result.status = result.loaded_new ? 201 : 200;
         result.endpoints.push_back(EndpointKey(fresh));
         for (const auto& w : validation.warnings) {
@@ -4964,6 +5750,7 @@ EndpointsReloadResult ConfigManager::reloadEndpoints(const EndpointAdmissionChec
     // it publishes while the new set is built, the swap below is refused
     // rather than silently overwriting that write.
     const auto base = liveEndpointsSnapshot();
+    const auto base_dashboards = liveDashboardsSnapshot();
     EndpointsReloadResult result;
     const std::filesystem::path template_path = getTemplateConfig().path;
     const auto addProblem = [&](const std::string& file, const std::string& message) {
@@ -4997,8 +5784,43 @@ EndpointsReloadResult ConfigManager::reloadEndpoints(const EndpointAdmissionChec
     // `next` is what will be served; `seen` also holds endpoints refused for
     // another reason, so a duplicate name is reported even then.
     auto next = std::make_shared<std::vector<EndpointConfig>>();
+    auto next_dashboards = std::make_shared<std::vector<DashboardConfig>>();
     std::vector<EndpointConfig> seen;
-    for (const auto& file : files) {
+
+    std::vector<std::string> all_files = files;
+    for (const auto& df : dashboardFilesToScan()) {
+        if (std::find(all_files.begin(), all_files.end(), df) == all_files.end()) {
+            all_files.push_back(df);
+        }
+    }
+    std::function<void(DashboardConfig&)> planner;
+    {
+        std::lock_guard<MovableMutex> guard(endpoints_mutex);
+        planner = dashboard_planner_;
+    }
+
+    for (const auto& file : all_files) {
+        try {
+            auto yaml = endpointYamlParser();
+            auto raw_parse = yaml.parseFile(file);
+            if (raw_parse.success && DashboardLoader::isDashboardYaml(raw_parse.node)) {
+                auto dash = loadDashboardCandidate(file, yaml, planner);
+                for (const auto& existing : *next_dashboards) {
+                    if (existing.id == dash.id) {
+                        addProblem(file, "Duplicate dashboard id '" + dash.id + "'");
+                    }
+                }
+                next_dashboards->push_back(std::move(dash));
+                continue;
+            }
+        } catch (const std::exception& e) {
+            addProblem(file, e.what());
+            continue;
+        }
+        if (std::find(files.begin(), files.end(), file) == files.end()) {
+            continue;  // dashboard-only file outside template_path
+        }
+
         EndpointConfig endpoint;
         try {
             auto yaml = endpointYamlParser();
@@ -5079,13 +5901,14 @@ EndpointsReloadResult ConfigManager::reloadEndpoints(const EndpointAdmissionChec
     std::vector<std::function<void()>> listeners;
     {
         std::lock_guard<MovableMutex> guard(endpoints_mutex);
-        if (endpoints_snapshot != base) {
-            addProblem("", "the endpoint table changed while it was reloaded (an endpoint was created, updated, "
+        if (endpoints_snapshot != base || dashboards_snapshot != base_dashboards) {
+            addProblem("", "the endpoint or dashboard table changed while it was reloaded (a file was created, updated, "
                        "deleted or reloaded meanwhile); nothing changed. Reloading again serves the files under "
                        "template.path, so a retry replaces that change unless it was written to a file there");
         } else {
             previous = endpoints_snapshot;
             endpoints_snapshot = published;
+            dashboards_snapshot = std::shared_ptr<const std::vector<DashboardConfig>>(std::move(next_dashboards));
             listeners = endpoints_changed_listeners;
         }
     }

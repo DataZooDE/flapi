@@ -31,15 +31,14 @@ template:
   - AWS_ENDPOINT_URL
 
 # Storage configuration
+# S3 credentials are read from environment variables by DuckDB's httpfs bootstrap:
+# AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION (plus optional
+# AWS_SESSION_TOKEN and AWS_ENDPOINT_URL).
 storage:
   cache:
     enabled: true
     ttl: 300           # 5 minutes
-    max_size: 50MB
-  credentials:
-    s3:
-      type: environment
-      # region: us-east-1  # Optional override
+    max_size_mb: 50
 
 # Data connections
 connections:

@@ -8,10 +8,13 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include <vector>
+
+#include "request_context.hpp"
 
 namespace flapi {
 
@@ -115,10 +118,12 @@ private:
         // queued or already terminal.
         std::function<void()> interrupt;
         OnCancel on_cancel;
+        std::optional<RequestContext> request_context;
     };
 
     void workerLoop();
     void sweepExpiredLocked();
+    static bool isTaskExpiredLocked(const Task& t, std::chrono::steady_clock::time_point now);
 
     // Stamps finished_at and records the end-to-end latency. Caller holds mu_.
     void markFinishedLocked(Entry& entry);
@@ -133,6 +138,7 @@ private:
     std::condition_variable cv_;
     std::unordered_map<std::string, std::shared_ptr<Entry>> tasks_;
     std::deque<std::shared_ptr<Entry>> queue_;
+    size_t pending_submits_ = 0;
     std::vector<std::thread> workers_;
     bool stopping_ = false;
 };

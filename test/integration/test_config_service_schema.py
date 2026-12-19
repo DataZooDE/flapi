@@ -260,3 +260,97 @@ class TestSchemaRefresh:
         
         assert response.status_code == 401, f"Expected 401, got {response.status_code}"
 
+
+def test_schema_seeded_duckdb_table_columns_exact(tmp_path):
+    """E2E: GET /api/v1/_config/schema returns exact unquoted column metadata for a seeded table (#264)."""
+    import os
+    import subprocess
+    from otel_helpers import flapi_binary, free_port
+
+    sqls_dir = tmp_path / "sqls"
+    sqls_dir.mkdir()
+    db_file = tmp_path / "seeded.duckdb"
+    token = "schema-seeded-token"
+
+    config_file = tmp_path / "flapi.yaml"
+    config_file.write_text(
+        "project-name: schema-seeded-test\n"
+        "project-description: Schema introspection E2E test\n"
+        "template:\n"
+        "  path: ./sqls\n"
+        "connections:\n"
+        "  seeded:\n"
+        "    init: |\n"
+        f"      ATTACH IF NOT EXISTS '{db_file}' AS seeded;\n"
+        "      CREATE TABLE IF NOT EXISTS seeded.items (\n"
+        "        id INTEGER NOT NULL,\n"
+        "        title VARCHAR,\n"
+        "        price DOUBLE NOT NULL,\n"
+        "        active BOOLEAN\n"
+        "      );\n"
+        "    properties:\n"
+        "      name: seeded\n"
+    )
+    (sqls_dir / "health_items.yaml").write_text(
+        "url-path: /items\n"
+        "method: GET\n"
+        "template-source: health_items.sql\n"
+        "connection: [seeded]\n"
+    )
+    (sqls_dir / "health_items.sql").write_text("SELECT id, title, price, active FROM seeded.items")
+
+    port = free_port()
+    log_path = tmp_path / "server.log"
+    with open(log_path, "w") as log_f:
+        proc = subprocess.Popen(
+            [
+                flapi_binary(),
+                "-c", str(config_file),
+                "-p", str(port),
+                "--config-service",
+                "--config-service-token", token,
+                "--log-level", "warning",
+            ],
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+            cwd=str(tmp_path),
+            env={**os.environ, "DATAZOO_DISABLE_TELEMETRY": "1"},
+        )
+    base = f"http://127.0.0.1:{port}"
+    try:
+        for _ in range(150):
+            if proc.poll() is not None:
+                pytest.fail(f"Server exited early: {log_path.read_text()}")
+            try:
+                if requests.get(f"{base}/health", timeout=2).status_code == 200:
+                    break
+            except requests.RequestException:
+                pass
+            time.sleep(0.2)
+        else:
+            pytest.fail(f"Server did not become healthy: {log_path.read_text()}")
+
+        r = requests.get(
+            f"{base}/api/v1/_config/schema",
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=10,
+        )
+        assert r.status_code == 200, r.text
+        schema = r.json()
+        assert "seeded" in schema, f"Missing 'seeded' schema in {list(schema.keys())}"
+        items = schema["seeded"]["tables"]["items"]
+        cols = items["columns"]
+        assert set(cols.keys()) == {"id", "title", "price", "active"}
+        assert cols["id"]["type"] == "INTEGER"
+        assert cols["id"]["nullable"] is False
+        assert cols["title"]["type"] == "VARCHAR"
+        assert cols["title"]["nullable"] is True
+        assert cols["price"]["type"] == "DOUBLE"
+        assert cols["price"]["nullable"] is False
+        assert cols["active"]["type"] == "BOOLEAN"
+        assert cols["active"]["nullable"] is True
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=30)
+

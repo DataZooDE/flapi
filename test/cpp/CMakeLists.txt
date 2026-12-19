@@ -24,6 +24,9 @@ add_executable(flapi_tests
     mcp_path_config_test.cpp
     config_manager_path_resolution_test.cpp
     config_service_test.cpp
+    dashboard_loader_test.cpp
+    dashboard_app_test.cpp
+    dashboard_fallback_test.cpp
     config_service_filesystem_test.cpp
     cors_policy_test.cpp
     crow_static_dir_test.cpp

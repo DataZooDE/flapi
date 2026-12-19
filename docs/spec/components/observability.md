@@ -31,10 +31,10 @@ an OpenTelemetry header**, and `opentelemetry-cpp` links `PRIVATE` to
 graph TB
     subgraph "Middleware Layer"
         RCM[RequestContextMiddleware]
-        CORS[crow::CORSHandler]
         FCORS[FlapiCorsMiddleware]
-        RL[RateLimitMiddleware]
+        CORS[crow::CORSHandler]
         AM[AuthMiddleware]
+        RL[RateLimitMiddleware]
     end
 
     subgraph "Request Identity"
@@ -65,7 +65,7 @@ graph TB
     RCS --> LH
     RCS --> AL
 
-    RCM --> CORS --> FCORS --> RL --> AM
+    RCM --> FCORS --> CORS --> AM --> RL
 ```
 
 ## RequestContext
@@ -80,7 +80,13 @@ std::array<char, 20> request_id{};  // "req-" + 16 hex, ALWAYS server-minted
 std::chrono::steady_clock::time_point t0;
 std::string_view raw_path;          // NEVER exported
 std::string_view route_template;    // "<unmatched>" until resolved
+std::string client_ip;              // resolved using http.trusted-proxies (right-most untrusted X-Forwarded-For)
+std::string auth_kind;              // basic | bearer | oidc | none
+std::string principal;              // verified authenticated username/subject
+bool audit_suppressed = false;      // set by MCP tool handler (never suppresses 401/403/429)
 ```
+
+**Trusted proxy IP resolution (`http.trusted-proxies`):** `RequestContextMiddleware` computes `client_ip` once from the TCP peer IP and, only when the peer matches a configured CIDR/IP in `http.trusted-proxies`, walks `X-Forwarded-For` right-to-left to select the right-most untrusted hop. Rate limiting, REST/MCP audit logs, and dashboard origin validation all share this trusted-proxy policy.
 
 Two deliberate choices:
 
@@ -292,7 +298,19 @@ trace exists — onto every line, in both text and JSON format. No call site
 changed.
 
 Lines are emitted whole, not field by field, so concurrent pooled workers cannot
-interleave a partial line.
+interleave a partial line. To prevent log injection, `FlapiLogHandler` (and `quoteLogText`
+in `src/redaction.cpp`) escapes C0/ANSI control characters, `DEL` (`0x7F`), Unicode line
+separators (`U+0085`, `U+2028`, `U+2029`), and delimiter-preceded correlation keys before
+writing log output.
+
+## Embedded host MCP audit hooks
+
+When embedded via `flapi::Embedder`, two callbacks on `Embedder::Options` surface MCP
+events directly to the host application:
+- `mcp_call_finished` — receives `McpCallOutcome` (method, resolved endpoint/tool,
+  `McpPrincipal`, timing, returned row count, and status) after each MCP call.
+- `mcp_auth_failed` — invoked on Layer-1 MCP authentication refusals (`401`), enabling
+  the host to audit failed attempts alongside its own security telemetry.
 
 `FlapiLogHandler::RequestIdOverride` attributes the lines logged on a thread to an
 explicit request id (or `-`) instead of the ambient request. The id is still

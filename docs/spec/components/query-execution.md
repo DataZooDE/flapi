@@ -77,11 +77,17 @@ literals (`DATE '...'`), names after `FROM`/`JOIN`/..., and `AT (VERSION|TIMESTA
 
 **Double Braces (bound or HTML-escaped):**
 ```sql
--- Outside a section, on a field with a typed validator: replaced by `?` and bound
+-- Outside a section, on a field with a typed validator at a plain value site: replaced by `?` and bound
 WHERE id = {{ params.id }}
--- Inside a {{#...}} section, or without a typed validator: HTML-escaped text
+-- Inside a {{#...}} section, SQL string literal, comment, time-travel clause, or without a typed validator:
+-- stays unrewritten and renders as HTML-escaped text (#277 site-safety parity with unquoted `{{{ }}}`)
 -- Input: O'Brien → Output: O&#39;Brien
 ```
+`PreparedTemplateRewriter` applies the same site-safety checks to double-brace `{{ params.x }}` as to
+unquoted `{{{ params.x }}}` (`#277`): neither binds inside sections, SQL string literals (`'{{ params.x }}'`),
+comments, `AT (VERSION|TIMESTAMP => ...)` time-travel clauses, or non-value identifier/keyword slots
+(`FROM`, `JOIN`, `ORDER BY`, etc.). Unquoted `enum` triple-brace tags stay raw for identifier slots, while
+unquoted `enum` double-brace tags at value sites bind as `VARCHAR`.
 
 **Conditional Sections:**
 ```sql
@@ -266,6 +272,8 @@ connections:
       database: mydb
 ```
 
+**SQLite startup check (fail-fast):** When a connection `init` attaches a SQLite database (`ATTACH ... (TYPE sqlite)`), `DatabaseManager` validates local file paths and `file:` URIs (non-memory paths) at startup so missing or unreadable SQLite files fail fast rather than creating an empty file or failing on the first query.
+
 ### Thread Safety
 
 All DuckDB operations are protected by a mutex:
@@ -296,11 +304,14 @@ Extensions are loaded on-demand or explicitly:
 
 ```yaml
 duckdb:
-  default_extensions:
+  allow-unsigned-extensions: true   # default true; warns when true under external-access: restricted
+  default-extensions:
     - json
     - httpfs
     - postgres
 ```
+
+`duckdb.allow-unsigned-extensions` (default `true`) is passed to DuckDB as `allow_unsigned_extensions` at engine open so custom/community or HTTP(S)-repository extensions can load; setting `false` disallows unsigned extensions.
 
 ## Query Execution Flow
 
@@ -343,12 +354,14 @@ QueryResult executeQuery(const std::string& query,
 ```
 
 Pagination params:
-- `_limit` - Maximum rows to return
-- `_offset` - Rows to skip
+- `limit` - Maximum rows to return (default `100`)
+- `offset` - Rows to skip (default `0`)
 
-`total_count` comes from the page when it can (no window, or a short page); otherwise a
-`COUNT(*)` over the query runs - except on a DuckLake-cached endpoint whose query reads
-only DuckLake tables, where the count is reused until the catalog's next snapshot
+`total_count` comes from the page when it can (no window, or a short page); for remote-URI
+GET queries (`s3://`, `gs://`, `az://`, `http(s)://`), `RunPaginated` uses a single-pass
+`COUNT(*) OVER()` window query (`#279`) so remote storage is scanned once rather than twice.
+Otherwise a `COUNT(*)` over the query runs — except on a DuckLake-cached endpoint whose query
+reads only DuckLake tables, where the count is reused until the catalog's next snapshot
 (`CountCache`, see [caching.md](./caching.md#total_count-of-a-cached-endpoint-242)).
 
 ## Row Caps (MCP `max-rows`)
@@ -378,7 +391,7 @@ operation:
 
 `POST`, `PUT`, `PATCH` and `DELETE` all take this path (`RequestHandler` → `executeWrite`): parameters
 are extracted and validated, the template is rendered, the statements run, and the response is
-`{"rows_affected": n}` or the `RETURNING` rows. `DELETE` used to bypass it (cache invalidation or `405`).
+`{"rows_affected": n}` (status `201` for `POST`, `200` for `PUT`/`PATCH`/`DELETE`), with `data` carrying rows from `INSERT`/`UPDATE`/`DELETE`/`MERGE ... RETURNING` clauses or a single/trailing `SELECT` (`returns-data: true`). `DELETE` used to bypass it (cache invalidation or `405`).
 
 After a successful write to an endpoint with a cache, `cache.invalidate-on-write` refreshes the cache
 synchronously before the response; `cache.refresh-on-write` schedules an asynchronous refresh after the

@@ -1,6 +1,6 @@
 {
   "name": "@flapi/shared",
-  "version": "26.6.13",
+  "version": "26.11.26",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",

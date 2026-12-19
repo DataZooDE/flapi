@@ -74,6 +74,28 @@ All notable changes to flAPI are documented here. Versions follow `vYY.MM.DD` (t
   interrupts its query, and its answer becomes the task's `statusMessage` in the tasks/cancel answer
   and in tasks/get (why the work cannot stop at once, say). A factory that throws refuses the call
   with -32603 and starts no task. Unset: tasks run as before.
+- **Dashboards as MCP Apps (`#307`–`#313`).** Discovers `dashboard:` YAML configs under
+  `template.path` and sibling `dashboards/` directories, plans and lints SQL scripts via DuckDB's
+  versioned `anofox_lint_dashboard` / `anofox_plan_dashboard` contract (stopping startup and
+  `--validate-config` on lint errors), exposes `flapi://dashboards/<id>` describing resources with
+  `view_schema` and `model_context_schema`, serves `dashboard_panel`, `open_dashboard`, stateless
+  `set_dashboard_view`, and `render_dashboard_view` (sanitized server-rendered SVG fallback via
+  `anofox_render_dashboard_svg` plus plain HTML tables when Wasm is blocked), negotiates
+  `ui://flapi/dashboards/<id>` (`text/html;profile=mcp-app`) for MCP Apps clients, serves versioned
+  UI assets under `/ui-assets/<version>/...` (including `flapi pack` bundles) with manifest version
+  matching, and adds the automated host conformance suite and `docs/guides/mcp-apps.md`.
+- **MCP SSE notification stream and `listChanged` push (`#232`).** `GET /mcp` and
+  `GET /mcp/jsonrpc` with `Accept: text/event-stream` stream `notifications/tools/list_changed`,
+  `notifications/resources/list_changed`, and `notifications/prompts/list_changed` when endpoints or
+  dashboards change and drain cleanly on SIGTERM.
+- **Embedder MCP audit hooks (`#304`).** Added `Embedder::Options::mcp_call_finished` (reporting
+  `McpCallOutcome`, principal, timing, row count, and status) and `mcp_auth_failed` (reporting
+  Layer-1 authentication refusals) for embedded host observability.
+- **AWS Secrets Manager rotation and runtime reload (`#257`).** Added periodic `refresh:` secret
+  rotation, `POST /api/v1/_config/auth/secrets/refresh`, and config-service reload support for updated
+  credentials.
+- **Trusted reverse-proxy IP resolution (`#279`).** Added `http.trusted-proxies` CIDR/IP matching
+  with right-most untrusted `X-Forwarded-For` extraction for rate limiting and audit `client_ip`.
 
 ### Changes
 
@@ -112,6 +134,17 @@ All notable changes to flAPI are documented here. Versions follow `vYY.MM.DD` (t
   once `max-rows` was set.
 - The RFC 9728 `/.well-known/oauth-protected-resource` document names `mcp.path` (default
   `/mcp`) as the `resource`, not `/mcp/jsonrpc`, unless `mcp.auth.canonical-resource-uri` is set.
+- **Remote paginated GET queries run in a single pass (`#279`).** `RunPaginated` uses
+  `COUNT(*) OVER()` for remote-URI queries to avoid duplicate remote scans for total row counts.
+- **Templates, extensions, and startup validation checks (`#277`, `#278`).** Hardened SQL template
+  rewriting, missing-template / validation warnings, extension URL handling, and SQLite startup
+  checks.
+- **`flapii` CLI and config-service schema refinements (`#280`).** Added `?connection=`, `?table=`,
+  and `?database=` filtering on `GET /api/v1/_config/schema`, empty-schema `{}` responses, JSON
+  bodies from `POST /schema/refresh`, preserved raw YAML comments and block formatting on
+  create/update, `--allow-missing-template` rollback protection, `--no-examples` and validation exit
+  codes in `project init`, `cli:` top-level block acceptance in `flapi.yaml`, and `--auth-token`
+  CLI precedence over `FLAPI_CONFIG_SERVICE_TOKEN`.
 
 ### Security
 
@@ -154,6 +187,26 @@ All notable changes to flAPI are documented here. Versions follow `vYY.MM.DD` (t
   and two keys that both fit are refused rather than guessed.
 - The signature segment must be canonical base64url (no padding, URL alphabet, unused bits zero),
   so one signature has one token spelling.
+- **Bearer/OIDC auth parity and verified-principal rate limiting (`#281`).** Aligned Bearer JWT and
+  OIDC validation, added JWKS unknown-`kid` refresh cooldown, and applied verified-principal
+  rate-limit keys alongside a pre-auth IP backstop.
+- **DuckDB external-access floor and URL userinfo hardening (`#262`, `#266`).** Added
+  `FLAPI_EXTERNAL_ACCESS_FLOOR` / `--external-access-floor` process floor enforcement and refused
+  RFC 3986 userinfo (`user:pass@host`) in config/remote paths under restricted external access.
+- **Log injection and restricted SQL bypass hardening (`#259`).** Quoted interpolated error values
+  in server logs, escaped C0/ANSI control characters, `DEL`, Unicode line separators (`U+0085`,
+  `U+2028`, `U+2029`), and delimiter-preceded correlation keys in `FlapiLogHandler`/`quoteLogText`,
+  and expanded `write_log()` AST blocking across `COPY` options, `CREATE TABLE`/`INDEX`/`SCHEMA`/
+  `TYPE`, `MACRO` defaults, and `ALTER` statements alongside `SET VARIABLE`/`EXECUTE` checks when
+  external access is restricted.
+- **Auth, OIDC, AWS Secrets Manager, and Dashboard hardening.** Shared REST/MCP Basic, Bearer, and
+  OIDC verification so MCP Basic also performs constant-time dummy PBKDF2 work on unknown users;
+  enforced OIDC `nbf` and future-`iat` checks (with clock-skew tolerance), rejected empty `sub`, and
+  fell back to `sub` when `username-claim` is empty; tightened `AwsHelper` loopback/endpoint
+  validation (authority boundaries and leading whitespace) and evicted removed/modified Secrets
+  Manager entries on refresh; hardened dashboard SVG sanitization, `postMessage` bridge, origin/CSP
+  headers, CAS reload swaps, and deny-by-default dashboard RBAC filtering in `tools/list` and
+  `resources/list`.
 - The JWKS load logs each skipped key and why at WARNING and the loaded keys at INFO; a refusal for
   a missing key says it may have been skipped at load.
 - The first OIDC requests no longer race on the discovery document (#289).
@@ -197,6 +250,26 @@ All notable changes to flAPI are documented here. Versions follow `vYY.MM.DD` (t
   document again, and wrote to the map at once (undefined behaviour, a possible crash). The #289 fix
   locked discovery inside one handler but not this map. Both paths now share one locked registry;
   discovery still runs outside that lock, in the handler.
+- **MCP protocol, response shaping, and observability fixes (`#275`, `#279`, `#282`).** Fixed MCP
+  response shaping edge cases, async task context propagation, WWW-Authenticate challenges, dry-run
+  previews, `completion/complete` total counts (`#282`), security auditor warnings, `flapi.url.has_query`
+  tracking, startup log-level sync in `GET /api/v1/_config/log-level`, REST `row_count` /
+  `db.response.returned_rows` accounting, and `--validate-config` / `flapi pack` skipping audit file
+  creation (`#279`).
+- **Quick wins and core fixes (`#263`, `#264`, `#270`, `#271`, `#276`).** Cleaned up temporary
+  directories in `test_pack_validates.py` (`#263`), fixed `DatabaseManager::getTableColumns`
+  positional parameter binding and unquoted extraction (`#264`), corrected the BSL Change Date clause
+  in `LICENSE` to four years (`#270`), honoured `operation.type: Read` and single-statement
+  `returns-data: true` queries on `POST`/write routes (`#271`), and rejected write endpoints with
+  `cache.enabled: true` missing `cache.template-file` (`#276`).
+- **Core SQL, config-service, MCP SSE, and CLI bug fixes.** Added `MERGE ... RETURNING` support;
+  treated `auth: null` as absent/inherited on load and cleared endpoint auth cleanly on config-service
+  updates; restricted POST-read pagination `next` links to URL-encoded query parameters and returned
+  `400` on malformed JSON bodies; preserved `.sql` templates referenced by unloaded YAMLs on
+  `DELETE`; added SQLite `file:` URI startup validation; implemented RFC 9110 `Accept` media-range
+  and `q`-value parsing on MCP SSE `GET` (rejecting `q=0` and `*/*` with `405`); ignored `#` inside
+  YAML block scalars during `${VAR}` warning scans; and printed `"No tables found"` in
+  `flapii schema tables` when the server returns an empty array.
 
 ### Upgrade notes
 

@@ -247,3 +247,61 @@ class TestShortCredentialWarning:
         result = _run_validate(flapi_binary, config)
         output = result.stdout + result.stderr
         assert "CREDENTIAL_TOO_SHORT_TO_REDACT" not in output, output
+
+
+class TestMcpSecurityAuditorGaps:
+    """E2E checks for MCP empty allowed-roles and REST-auth/MCP mismatch warnings (#275)."""
+
+    def test_empty_allowed_roles_with_mcp_auth_warns(self, flapi_binary, temp_config_dir):
+        config_path = _write_main_config(temp_config_dir, extra={
+            "mcp": {
+                "enabled": True,
+                "auth": {
+                    "enabled": True,
+                    "type": "bearer",
+                    "jwt-secret": "test-secret-key-1234",
+                    "jwt-issuer": "test-issuer",
+                },
+            }
+        })
+        _write_endpoint(temp_config_dir, "locked_out", """
+template-source: locked_out.sql
+connection: [test]
+mcp-tool:
+  name: locked_out_tool
+  description: Tool with empty allowed-roles
+  allowed-roles: []
+""")
+        result = _run_validate(flapi_binary, config_path)
+        assert result.returncode == 0
+        combined = result.stderr + result.stdout
+        assert "MCP_TOOL_NO_ALLOWED_ROLES" in combined, combined
+        assert "locked_out_tool" in combined, combined
+
+    def test_rest_auth_roles_with_mcp_auth_off_emits_per_endpoint_warning(self, flapi_binary, temp_config_dir):
+        config_path = _write_main_config(temp_config_dir, extra={
+            "mcp": {"enabled": True, "auth": {"enabled": False}}
+        })
+        _write_endpoint(temp_config_dir, "admin_ep", f"""
+url-path: /admin-secret
+method: GET
+template-source: admin_ep.sql
+connection: [test]
+auth:
+  enabled: true
+  type: basic
+  roles: [admin]
+  users:
+    - username: alice
+      password: {BCRYPT_HUNTER2}
+      roles: [admin]
+mcp-tool:
+  name: admin_secret_tool
+  description: Exposes REST role-protected endpoint over unauthenticated MCP
+""")
+        result = _run_validate(flapi_binary, config_path)
+        assert result.returncode == 0
+        combined = result.stderr + result.stdout
+        assert "MCP_BYPASSES_REST_AUTH_ROLES" in combined, combined
+        assert "admin_secret_tool" in combined, combined
+        assert "/admin-secret" in combined, combined

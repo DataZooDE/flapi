@@ -442,6 +442,50 @@ ProjectConfigHandler::ProjectConfigHandler(std::shared_ptr<ConfigManager> config
 // ConfigService Implementation (Facade)
 // ============================================================================
 
+namespace {
+
+std::string crowLogLevelToString(crow::LogLevel level) {
+    switch (level) {
+        case crow::LogLevel::Debug:
+            return "debug";
+        case crow::LogLevel::Info:
+            return "info";
+        case crow::LogLevel::Warning:
+            return "warning";
+        case crow::LogLevel::Error:
+        case crow::LogLevel::Critical:
+            return "error";
+        default:
+            return "info";
+    }
+}
+
+bool parseBoolQueryFlag(const crow::query_string& url_params, const char* key) {
+    const char* raw = url_params.get(key);
+    if (raw == nullptr) {
+        return false;
+    }
+    std::string val(raw);
+    std::transform(val.begin(), val.end(), val.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (val == "0" || val == "false" || val == "no" || val == "off") {
+        return false;
+    }
+    return true;
+}
+
+// A config-service error as JSON, so the CLI can print the reason rather than
+// the bare status text.
+crow::response jsonError(int status, const std::string& message) {
+    crow::json::wvalue body;
+    body["error"] = message;
+    crow::response res(status, body);
+    res.set_header("Content-Type", "application/json");
+    return res;
+}
+
+}  // namespace
+
 ConfigService::ConfigService(std::shared_ptr<ConfigManager> config_manager,
                              std::shared_ptr<DatabaseManager> db_manager,
                              bool enabled,
@@ -457,7 +501,18 @@ ConfigService::ConfigService(std::shared_ptr<ConfigManager> config_manager,
       project_handler_(std::make_unique<ProjectConfigHandler>(config_manager)),
       doc_generator_(nullptr),
       enabled_(enabled),
-      auth_token_(auth_token) {
+      auth_token_(auth_token),
+      last_crow_log_level_(crow::logger::get_current_log_level()) {
+    if (config_manager) {
+        std::string initial_level = config_manager->getLogLevel();
+        if (initial_level == "warn") {
+            initial_level = "warning";
+        }
+        if (initial_level == "debug" || initial_level == "info" ||
+            initial_level == "warning" || initial_level == "error") {
+            current_log_level_ = std::move(initial_level);
+        }
+    }
     // A short token is accepted - REST and the flapi_* MCP tools must agree on
     // what authenticates, and refusing it on one transport only (as the MCP
     // tools did below 8 characters) just broke that tool set. Say it is weak
@@ -467,6 +522,16 @@ ConfigService::ConfigService(std::shared_ptr<ConfigManager> config_manager,
                          << " characters long; use at least " << kMinRecommendedTokenLength
                          << " (omit --config-service-token to have a strong one generated)";
     }
+}
+
+std::string ConfigService::currentLogLevel() const {
+    std::lock_guard<std::mutex> lock(log_level_mutex_);
+    const crow::LogLevel live = crow::logger::get_current_log_level();
+    if (live != last_crow_log_level_) {
+        last_crow_log_level_ = live;
+        current_log_level_ = crowLogLevelToString(live);
+    }
+    return current_log_level_;
 }
 
 namespace {
@@ -1152,15 +1217,18 @@ CROW_ROUTE(app, "/api/v1/_config/cache/audit")
             }
             
             if (req.method == crow::HTTPMethod::Get) {
-                // Get current log level
+                // Get current log level (reflecting external changes like MCP logging/setLevel)
                 crow::json::wvalue response;
-                response["level"] = current_log_level_;
+                response["level"] = currentLogLevel();
                 return crow::response(200, response);
             } else {
                 // Set new log level
                 auto json = crow::json::load(req.body);
                 if (!json || !json.has("level")) {
-                    return crow::response(400, "Missing 'level' field");
+                    return jsonError(400, "Missing 'level' field");
+                }
+                if (json["level"].t() != crow::json::type::String) {
+                    return jsonError(400, "Field 'level' must be a string");
                 }
                 
                 std::string level_str = json["level"].s();
@@ -1172,27 +1240,33 @@ CROW_ROUTE(app, "/api/v1/_config/cache/audit")
                     level_str = "warning";
                 }
 
-                // Validate and set log level
+                crow::LogLevel crow_level = crow::LogLevel::Info;
                 if (level_str == "debug") {
-                    crow::logger::setLogLevel(crow::LogLevel::Debug);
-                    current_log_level_ = "debug";
+                    crow_level = crow::LogLevel::Debug;
                 } else if (level_str == "info") {
-                    crow::logger::setLogLevel(crow::LogLevel::Info);
-                    current_log_level_ = "info";
+                    crow_level = crow::LogLevel::Info;
                 } else if (level_str == "warning") {
-                    crow::logger::setLogLevel(crow::LogLevel::Warning);
-                    current_log_level_ = "warning";
+                    crow_level = crow::LogLevel::Warning;
                 } else if (level_str == "error") {
-                    crow::logger::setLogLevel(crow::LogLevel::Error);
-                    current_log_level_ = "error";
+                    crow_level = crow::LogLevel::Error;
                 } else {
-                    return crow::response(400, "Invalid log level. Use: debug, info, warning (or warn), error");
+                    return jsonError(400, "Invalid log level. Use: debug, info, warning (or warn), error");
+                }
+
+                {
+                    std::lock_guard<std::mutex> lock(log_level_mutex_);
+                    crow::logger::setLogLevel(crow_level);
+                    current_log_level_ = level_str;
+                    last_crow_log_level_ = crow_level;
+                    if (config_manager) {
+                        config_manager->setLogLevel(level_str);
+                    }
                 }
                 
-                CROW_LOG_INFO << "Log level changed to: " << current_log_level_;
+                CROW_LOG_INFO << "Log level changed to: " << level_str;
                 
                 crow::json::wvalue response;
-                response["level"] = current_log_level_;
+                response["level"] = level_str;
                 response["message"] = "Log level updated successfully";
                 return crow::response(200, response);
             }
@@ -1379,6 +1453,24 @@ CROW_ROUTE(app, "/api/v1/_config/cache/audit")
                 CROW_LOG_ERROR << "Error generating OpenAPI documentation: " << e.what();
                 return crow::response(500, std::string("Error generating documentation: ") + e.what());
             }
+        });
+
+    // Manual AWS Secrets Manager auth refresh endpoint (#257)
+    CROW_ROUTE(app, "/api/v1/_config/auth/secrets/refresh")
+        .methods("POST"_method)
+        ([this](const crow::request& req) {
+            if (!validateToken(req)) {
+                return unauthorizedResponse();
+            }
+            if (DatabaseHealth::IsFatal()) {
+                return databaseFatalResponse();
+            }
+            if (!auth_secrets_refresh_cb_) {
+                crow::json::wvalue err;
+                err["error"] = "Auth secrets refresh is not available";
+                return crow::response(503, err);
+            }
+            return crow::response(200, auth_secrets_refresh_cb_());
         });
 }
 
@@ -1668,9 +1760,25 @@ EndpointConfig identityOf(const YAML::Node& doc) {
     return id;
 }
 
+void ForceBlockStyle(YAML::Node node) {
+    if (node.IsMap()) {
+        node.SetStyle(YAML::EmitterStyle::Block);
+        for (auto it = node.begin(); it != node.end(); ++it) {
+            ForceBlockStyle(it->second);
+        }
+    } else if (node.IsSequence()) {
+        node.SetStyle(YAML::EmitterStyle::Block);
+        for (std::size_t i = 0; i < node.size(); ++i) {
+            ForceBlockStyle(node[i]);
+        }
+    }
+}
+
 std::string emit(const YAML::Node& doc) {
+    YAML::Node block = YAML::Clone(doc);
+    ForceBlockStyle(block);
     YAML::Emitter out;
-    out << doc;
+    out << block;
     return std::string(out.c_str()) + "\n";
 }
 
@@ -1705,7 +1813,11 @@ YAML::Node deepMerge(const YAML::Node& base, const YAML::Node& patch) {
     YAML::Node out = YAML::Clone(base);
     for (const auto& kv : patch) {
         const std::string key = kv.first.as<std::string>();
-        if (out[key] && out[key].IsMap() && kv.second.IsMap()) {
+        if (key == "auth" && kv.second.IsNull()) {
+            // Clearing `auth:` via null resets the endpoint to inherit global
+            // auth rather than writing a YAML Null node that strips auth.
+            out.remove(key);
+        } else if (out[key] && out[key].IsMap() && kv.second.IsMap()) {
             out[key] = deepMerge(out[key], kv.second);
         } else {
             out[key] = YAML::Clone(kv.second);
@@ -1734,6 +1846,12 @@ bool parseAndValidate(ConfigManager& cm, const std::filesystem::path& file, Outc
         outcome.status = 400;
         outcome.error = "Invalid endpoint: " + joined;
         return false;
+    }
+    outcome.warnings.clear();
+    for (const auto& w : validation.warnings) {
+        if (ConfigManager::IsMissingTemplateWarning(w)) {
+            outcome.warnings.push_back(w);
+        }
     }
     outcome.config = parsed.config;
     return true;
@@ -1869,7 +1987,7 @@ bool IsCanonicalDocument(const YAML::Node& doc) {
            (doc["url-path"] || doc["mcp-tool"] || doc["mcp-resource"] || doc["mcp-prompt"]);
 }
 
-Outcome CreateFromDocument(ConfigManager& cm, const YAML::Node& doc) {
+Outcome CreateFromDocument(ConfigManager& cm, const YAML::Node& doc, const std::string& raw_yaml_text) {
     Outcome outcome;
     if (!IsCanonicalDocument(doc)) {
         outcome.status = 400;
@@ -1890,6 +2008,9 @@ Outcome CreateFromDocument(ConfigManager& cm, const YAML::Node& doc) {
     // url-path the router cannot match, or a method it does not route, is the
     // caller's error - and the file is written with the canonical method.
     YAML::Node canonical = YAML::Clone(doc);
+    if (canonical["auth"] && canonical["auth"].IsNull()) {
+        canonical.remove("auth");
+    }
     if (const std::string url_path = scalarOrEmpty(doc, "url-path"); doc["url-path"]) {
         if (const auto problem = RouteTranslator::urlPathProblem(url_path); !problem.empty()) {
             outcome.status = 400;
@@ -1955,7 +2076,26 @@ Outcome CreateFromDocument(ConfigManager& cm, const YAML::Node& doc) {
         return outcome;
     }
 
-    if (!writeFile(file, emit(canonical), outcome.error)) {
+    std::string text_to_write;
+    const auto first_non_ws = raw_yaml_text.find_first_not_of(" \t\r\n");
+    if (first_non_ws != std::string::npos && raw_yaml_text[first_non_ws] != '{') {
+        if (doc["method"] && canonical["method"] &&
+            scalarOrEmpty(doc, "method") != scalarOrEmpty(canonical, "method")) {
+            if (auto patched = PatchYamlPreservingComments(raw_yaml_text, doc, canonical)) {
+                text_to_write = std::move(*patched);
+            }
+        }
+        if (text_to_write.empty()) {
+            text_to_write = raw_yaml_text;
+            if (text_to_write.back() != '\n') {
+                text_to_write.push_back('\n');
+            }
+        }
+    } else {
+        text_to_write = emit(canonical);
+    }
+
+    if (!writeFile(file, text_to_write, outcome.error)) {
         outcome.status = 500;
         return outcome;
     }
@@ -2111,7 +2251,8 @@ Outcome UpdateFromPatch(ConfigManager& cm, const EndpointConfig& existing, const
     return outcome;
 }
 
-std::string RemoveEndpointFile(const ConfigManager& cm, const std::string& deleted_file) {
+std::string RemoveEndpointFile(const ConfigManager& cm, const std::string& deleted_file,
+                               const std::string& deleted_template_source) {
     if (deleted_file.empty() || FileProviderFactory::GetBundleContents() != nullptr) {
         return "";
     }
@@ -2125,6 +2266,98 @@ std::string RemoveEndpointFile(const ConfigManager& cm, const std::string& delet
     std::filesystem::remove(file, ec);
     if (ec) {
         return "removed from memory but could not delete " + file.string() + ": " + ec.message();
+    }
+
+    if (!deleted_template_source.empty() && !PathSchemeUtils::IsRemotePath(deleted_template_source)) {
+        std::filesystem::path candidate(deleted_template_source);
+        if (!candidate.is_absolute()) {
+            candidate = file.parent_path() / candidate;
+        }
+        std::error_code tpl_ec;
+        const auto canon_tpl = std::filesystem::weakly_canonical(candidate, tpl_ec);
+        const auto tpl_rel = canon_tpl.lexically_relative(template_dir);
+        if (!tpl_ec && !tpl_rel.empty() && *tpl_rel.begin() != ".." &&
+            std::filesystem::is_regular_file(canon_tpl, tpl_ec)) {
+            bool still_used = false;
+            const auto endpoints = cm.getEndpoints();
+            for (const auto& ep : *endpoints) {
+                for (const std::string& src :
+                     {ep.templateSource, ep.cache.template_file.value_or("")}) {
+                    if (src.empty() || PathSchemeUtils::IsRemotePath(src)) {
+                        continue;
+                    }
+                    std::filesystem::path p(src);
+                    if (!p.is_absolute()) {
+                        const auto base = ep.config_file_path.empty()
+                                              ? template_dir
+                                              : std::filesystem::path(ep.config_file_path).parent_path();
+                        p = base / p;
+                    }
+                    std::error_code ep_ec;
+                    if (std::filesystem::weakly_canonical(p, ep_ec) == canon_tpl) {
+                        still_used = true;
+                        break;
+                    }
+                }
+                if (still_used) {
+                    break;
+                }
+            }
+            if (!still_used) {
+                std::error_code scan_ec;
+                for (std::filesystem::recursive_directory_iterator it(template_dir, scan_ec), end;
+                     !scan_ec && it != end; it.increment(scan_ec)) {
+                    const auto ext = it->path().extension();
+                    if (!it->is_regular_file(scan_ec) || (ext != ".yaml" && ext != ".yml")) {
+                        continue;
+                    }
+                    std::error_code canon_ep_ec;
+                    if (std::filesystem::weakly_canonical(it->path(), canon_ep_ec) == file) {
+                        continue;
+                    }
+                    try {
+                        const YAML::Node doc = YAML::LoadFile(it->path().string());
+                        if (!doc || !doc.IsMap()) {
+                            continue;
+                        }
+                        std::vector<std::string> refs = {scalarOrEmpty(doc, "template-source")};
+                        if (doc["cache"]) {
+                            refs.push_back(scalarOrEmpty(doc["cache"], "template-file"));
+                        }
+                        for (const auto& src : refs) {
+                            if (src.empty() || PathSchemeUtils::IsRemotePath(src)) {
+                                continue;
+                            }
+                            std::filesystem::path p(src);
+                            if (!p.is_absolute()) {
+                                p = it->path().parent_path() / p;
+                            }
+                            std::error_code ep_ec;
+                            if (std::filesystem::weakly_canonical(p, ep_ec) == canon_tpl) {
+                                still_used = true;
+                                break;
+                            }
+                        }
+                    } catch (const std::exception&) {
+                        std::ifstream in(it->path(), std::ios::binary);
+                        std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                        if (raw.find(canon_tpl.filename().string()) != std::string::npos) {
+                            still_used = true;
+                        }
+                    }
+                    if (still_used) {
+                        break;
+                    }
+                }
+            }
+            if (!still_used) {
+                std::filesystem::remove(canon_tpl, tpl_ec);
+                if (tpl_ec) {
+                    return "removed endpoint YAML, but could not delete template " +
+                           canon_tpl.string() + ": " + tpl_ec.message();
+                }
+            }
+        }
     }
     return "";
 }
@@ -2164,16 +2397,6 @@ std::string ReloadFailureReason(const ConfigManager& cm, const EndpointConfig& e
 
 namespace {
 
-// A config-service error as JSON, so the CLI can print the reason rather than
-// the bare status text.
-crow::response jsonError(int status, const std::string& message) {
-    crow::json::wvalue body;
-    body["error"] = message;
-    crow::response res(status, body);
-    res.set_header("Content-Type", "application/json");
-    return res;
-}
-
 crow::response persistedResponse(int status, const endpoint_files::Outcome& outcome) {
     crow::json::wvalue body;
     body["status"] = status == 201 ? "created" : "updated";
@@ -2183,6 +2406,12 @@ crow::response persistedResponse(int status, const endpoint_files::Outcome& outc
         body["url-path"] = outcome.config.urlPath;
     }
     body["file"] = outcome.file;
+    if (!outcome.warnings.empty()) {
+        body["warnings"] = crow::json::wvalue::list();
+        for (size_t i = 0; i < outcome.warnings.size(); ++i) {
+            body["warnings"][i] = outcome.warnings[i];
+        }
+    }
     crow::response res(status, body);
     res.set_header("Content-Type", "application/json");
     return res;
@@ -2204,6 +2433,39 @@ std::optional<YAML::Node> bodyAsDocument(const std::string& body) {
 
 }  // namespace
 
+namespace {
+
+std::string AwsSecretsCredentialPolicyProblem(const YAML::Node& doc) {
+    if (!doc || !doc.IsMap() || !doc["auth"] || !doc["auth"].IsMap()) {
+        return {};
+    }
+    const YAML::Node auth = doc["auth"];
+    for (const char* aws_key : {"from-aws-secretmanager", "fromAwsSecretmanager"}) {
+        const YAML::Node aws = auth[aws_key];
+        if (!aws || !aws.IsMap()) {
+            continue;
+        }
+        static const std::regex env_ref_only(
+            R"(^[ \t]*\{\{[ \t]*env\.[A-Za-z_][A-Za-z0-9_]*[ \t]*\}\}[ \t]*$)");
+        for (const char* cred_key : {"secret-id", "secretId", "secret-key", "secretKey"}) {
+            const YAML::Node cred = aws[cred_key];
+            if (!cred || !cred.IsScalar()) {
+                continue;
+            }
+            const std::string value = cred.as<std::string>("");
+            if (!value.empty() && !std::regex_match(value, env_ref_only)) {
+                return "Refusing plaintext " + std::string(cred_key) +
+                       " in auth.from-aws-secretmanager over the Config Service API; "
+                       "use IAM roles / ambient credentials or pass a verbatim "
+                       "'{{env.VAR_NAME}}' reference instead.";
+            }
+        }
+    }
+    return {};
+}
+
+}  // namespace
+
 crow::response EndpointConfigHandler::createEndpoint(const crow::request& req) {
     if (const auto remote = config_manager_->RemoteTemplateStorageProblem(); !remote.empty()) {
         return jsonError(501, remote);
@@ -2212,6 +2474,9 @@ crow::response EndpointConfigHandler::createEndpoint(const crow::request& req) {
         auto doc = bodyAsDocument(req.body);
         if (!doc) {
             return jsonError(400, "Invalid JSON");
+        }
+        if (const auto cred_problem = AwsSecretsCredentialPolicyProblem(*doc); !cred_problem.empty()) {
+            return jsonError(400, cred_problem);
         }
 
         // A body with the legacy camelCase keys (urlPath, templateSource) is
@@ -2231,7 +2496,8 @@ crow::response EndpointConfigHandler::createEndpoint(const crow::request& req) {
         // Persisted like flapi_create_endpoint: the YAML is written to the
         // templates directory, so the endpoint survives a reload and a restart.
         // This used to change memory only.
-        const auto outcome = endpoint_files::CreateFromDocument(*config_manager_, *doc);
+        const auto outcome = endpoint_files::CreateFromDocument(
+            *config_manager_, *doc, endpoint_files::IsCanonicalDocument(*doc) ? req.body : std::string(""));
         if (!outcome.ok) {
             return jsonError(outcome.status, outcome.error);
         }
@@ -2281,10 +2547,12 @@ crow::response EndpointConfigHandler::updateExisting(const crow::request& req, c
     if (const auto remote = config_manager_->RemoteTemplateStorageProblem(); !remote.empty()) {
         return jsonError(501, remote);
     }
-    auto json = crow::json::load(req.body);
     auto doc = bodyAsDocument(req.body);
-    if (!json || !doc) {
-        return jsonError(400, "Invalid JSON");
+    if (!doc) {
+        return jsonError(400, "Invalid JSON or YAML");
+    }
+    if (const auto cred_problem = AwsSecretsCredentialPolicyProblem(*doc); !cred_problem.empty()) {
+        return jsonError(400, cred_problem);
     }
 
     // A partial body in the YAML (hyphenated) spelling - `{"template-source":
@@ -2313,6 +2581,11 @@ crow::response EndpointConfigHandler::updateExisting(const crow::request& req, c
             return jsonError(outcome.status, outcome.error);
         }
         return persistedResponse(200, outcome);
+    }
+
+    auto json = crow::json::load(req.body);
+    if (!json) {
+        return jsonError(400, "Invalid JSON");
     }
 
     // Legacy camelCase body: only the JSON deserializer reads it, and its
@@ -2382,9 +2655,9 @@ crow::response EndpointConfigHandler::removeExisting(const EndpointConfig& exist
     if (!config_manager_->removeEndpoint(existing)) {
         return jsonError(404, "Endpoint not found");
     }
-    // Deleting persists, like flapi_delete_endpoint: the YAML goes too, so the
-    // endpoint does not come back on the next reload or restart.
-    const auto warning = endpoint_files::RemoveEndpointFile(*config_manager_, file);
+    // Deleting persists, like flapi_delete_endpoint: the YAML goes too (and any
+    // unshared SQL template inside template.path) so the endpoint does not come back.
+    const auto warning = endpoint_files::RemoveEndpointFile(*config_manager_, file, existing.templateSource);
     crow::json::wvalue body;
     body["status"] = "deleted";
     body["endpoint"] = existing.getIdentifier();
@@ -2934,8 +3207,8 @@ crow::response TemplateHandler::expandTemplate(const crow::request& req, const s
 
         // Check query parameters
         auto url_params = req.url_params;
-        bool include_variables = url_params.get("include_variables") != nullptr;
-        bool validate_only = url_params.get("validate_only") != nullptr;
+        bool include_variables = parseBoolQueryFlag(url_params, "include_variables");
+        bool validate_only = parseBoolQueryFlag(url_params, "validate_only");
 
         // Find the endpoint
         auto endpoint = config_manager_->getEndpointForKey(path);
@@ -3100,24 +3373,87 @@ crow::response TemplateHandler::expandTemplate(const crow::request& req, const s
                 
                 // 2. Validate variable references by creating template context
                 if (is_valid) {
+                    if (const auto syntax_err = CheckMustacheSyntax(template_content)) {
+                        crow::json::wvalue error;
+                        error["type"] = "mustache_syntax";
+                        error["message"] = FormatMustacheSyntaxError(*syntax_err, "");
+                        errors[errors.size()] = std::move(error);
+                        is_valid = false;
+                    }
+                }
+                if (is_valid) {
                     try {
                         std::map<std::string, std::string> context_params = params;
+                        addCacheTargetParams(config_manager_, db_manager_, *endpoint, context_params);
                         crow::mustache::context ctx = sql_processor->createTemplateContext(*endpoint, context_params);
-                        
-                        // Check if all variables in template are available in context
-                        // This is a simple check - we could enhance this with proper Mustache parsing
-                        std::regex var_regex(R"(\{\{([^}]+)\}\})");
-                        std::sregex_iterator iter(template_content.begin(), template_content.end(), var_regex);
-                        std::sregex_iterator end;
-                        
-                        for (; iter != end; ++iter) {
-                            std::string var_name = (*iter)[1].str();
-                            // Remove whitespace
-                            var_name.erase(std::remove_if(var_name.begin(), var_name.end(), ::isspace), var_name.end());
-                            
-                            // Check if variable exists in context (simplified check)
-                            std::string context_dump = ctx.dump();
-                            if (context_dump.find("\"" + var_name + "\"") == std::string::npos) {
+                        const auto ctx_json = crow::json::load(ctx.dump());
+
+                        std::set<std::string> known_params{"limit", "offset"};
+                        for (const auto& field : endpoint->request_fields) {
+                            known_params.insert(field.fieldName);
+                        }
+                        std::vector<std::string> path_names;
+                        RouteTranslator::translateRoutePath(endpoint->urlPath, path_names);
+                        known_params.insert(path_names.begin(), path_names.end());
+
+                        static const std::set<std::string> kKnownCacheFields{
+                            "catalog", "schema", "table", "schedule", "snapshotId",
+                            "snapshotTimestamp", "previousSnapshotId", "previousSnapshotTimestamp",
+                            "cursorColumn", "cursorType", "primaryKeys"
+                        };
+                        static const std::set<std::string> kKnownAuthFields{
+                            "username", "roles", "email", "type", "authenticated"
+                        };
+
+                        auto hasContextPath = [&](const std::string& dotted) -> bool {
+                            if (!ctx_json) {
+                                return false;
+                            }
+                            const crow::json::rvalue* cur = &ctx_json;
+                            std::size_t start = 0;
+                            while (start <= dotted.size()) {
+                                const auto dot = dotted.find('.', start);
+                                const std::string seg = dot == std::string::npos
+                                    ? dotted.substr(start)
+                                    : dotted.substr(start, dot - start);
+                                if (cur->t() != crow::json::type::Object || !cur->has(seg)) {
+                                    return false;
+                                }
+                                cur = &((*cur)[seg]);
+                                if (dot == std::string::npos) {
+                                    return true;
+                                }
+                                start = dot + 1;
+                            }
+                            return false;
+                        };
+
+                        std::set<std::string> reported_undefined;
+                        for (const auto& var : CollectMustacheVariables(template_content)) {
+                            const std::string& var_name = var.name;
+                            if (var_name == "." || reported_undefined.count(var_name) != 0) {
+                                continue;
+                            }
+                            bool defined = hasContextPath(var_name);
+                            if (!defined && var_name.rfind("params.", 0) == 0) {
+                                const std::string rest = var_name.substr(7);
+                                const std::string first = rest.substr(0, rest.find('.'));
+                                if (known_params.count(first) != 0 || params.count(first) != 0) {
+                                    defined = true;
+                                }
+                            } else if (!defined && var_name.rfind("cache.", 0) == 0 && endpoint->cache.enabled) {
+                                const std::string field = var_name.substr(6);
+                                if (kKnownCacheFields.count(field) != 0) {
+                                    defined = true;
+                                }
+                            } else if (!defined && var_name.rfind("auth.", 0) == 0) {
+                                const std::string field = var_name.substr(5);
+                                if (kKnownAuthFields.count(field) != 0) {
+                                    defined = true;
+                                }
+                            }
+                            if (!defined) {
+                                reported_undefined.insert(var_name);
                                 crow::json::wvalue warning;
                                 warning["type"] = "undefined_variable";
                                 warning["message"] = "Variable '" + var_name + "' may not be defined in context";
@@ -3582,11 +3918,28 @@ crow::response CacheConfigHandler::updateCacheConfig(const crow::request& req, c
             cache.delete_handling = json["delete-handling"].s();
         }
         if (json.has("template-file")) {
-            const auto problem = config_manager_->TemplatePathProblem(json["template-file"].s());
-            if (!problem.empty()) {
-                return crow::response(400, problem);
+            const auto& tf_val = json["template-file"];
+            if (tf_val.t() == crow::json::type::Null) {
+                cache.template_file.reset();
+            } else if (tf_val.t() != crow::json::type::String) {
+                return crow::response(400, "template-file must be a string");
+            } else {
+                const std::string tf_str = tf_val.s();
+                if (tf_str.empty()) {
+                    cache.template_file.reset();
+                } else {
+                    const auto problem = config_manager_->TemplatePathProblem(tf_str);
+                    if (!problem.empty()) {
+                        return crow::response(400, problem);
+                    }
+                    cache.template_file = tf_str;
+                }
             }
-            cache.template_file = json["template-file"].s();
+        }
+
+        if (updated.operation.type == OperationConfig::Write && cache.enabled &&
+            (!cache.template_file || cache.template_file->empty())) {
+            return crow::response(400, "Write endpoints with caching enabled require cache.template-file");
         }
 
         if (!config_manager_->replaceEndpoint(updated)) {
@@ -4020,10 +4373,61 @@ crow::response SchemaHandler::getSchema(const crow::request& req) {
         
         // Parse query parameters
         auto url_params = req.url_params;
-        bool tables_only = url_params.get("tables") != nullptr;
-        bool connections_only = url_params.get("connections") != nullptr;
+        bool tables_only = parseBoolQueryFlag(url_params, "tables");
+        bool connections_only = parseBoolQueryFlag(url_params, "connections");
         bool completion_format = url_params.get("format") && std::string(url_params.get("format")) == "completion";
         std::string specific_connection = url_params.get("connection") ? url_params.get("connection") : "";
+        std::string specific_table = url_params.get("table") ? url_params.get("table") : "";
+        std::string specific_database = url_params.get("database") ? url_params.get("database") : "";
+
+        auto escapeSql = [](const std::string& val) {
+            std::string escaped;
+            escaped.reserve(val.size());
+            for (const char c : val) {
+                escaped += c;
+                if (c == '\'') {
+                    escaped += '\'';
+                }
+            }
+            return escaped;
+        };
+
+        std::string extra_where;
+        if (!specific_connection.empty()) {
+            std::vector<std::string> db_names{specific_connection};
+            const auto& connections = config_manager_->getConnections();
+            if (auto it = connections.find(specific_connection); it != connections.end()) {
+                static const std::regex attach_alias(
+                    R"(ATTACH\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:(?:'[^']*(?:''[^']*)*')|\S+)\s+AS\s+("?)([A-Za-z_][A-Za-z0-9_]*)\1)",
+                    std::regex::icase);
+                for (std::sregex_iterator m(it->second.init.begin(), it->second.init.end(), attach_alias), end;
+                     m != end; ++m) {
+                    const std::string alias = (*m)[2].str();
+                    if (std::find(db_names.begin(), db_names.end(), alias) == db_names.end()) {
+                        db_names.push_back(alias);
+                    }
+                }
+            }
+            std::string in_list;
+            for (const auto& name : db_names) {
+                in_list += (in_list.empty() ? "" : ", ") + ("LOWER('" + escapeSql(name) + "')");
+            }
+            extra_where += " AND LOWER(t.database_name) IN (" + in_list + ")";
+        }
+        if (!specific_database.empty()) {
+            extra_where += " AND LOWER(t.database_name) = LOWER('" + escapeSql(specific_database) + "')";
+        }
+        if (!specific_table.empty()) {
+            const std::string tbl = escapeSql(specific_table);
+            if (specific_table.find('.') != std::string::npos) {
+                extra_where +=
+                    " AND (LOWER(t.database_name || '.' || t.table_name) = LOWER('" + tbl + "')"
+                    " OR LOWER(t.schema_name || '.' || t.table_name) = LOWER('" + tbl + "')"
+                    " OR LOWER(t.database_name || '.' || t.schema_name || '.' || t.table_name) = LOWER('" + tbl + "'))";
+            } else {
+                extra_where += " AND LOWER(t.table_name) = LOWER('" + tbl + "')";
+            }
+        }
         
         CROW_LOG_DEBUG << "Schema query params - tables_only: " << tables_only 
                       << ", connections_only: " << connections_only 
@@ -4083,21 +4487,12 @@ crow::response SchemaHandler::getSchema(const crow::request& req) {
             // foreign view (northwind's SQLite views quote names as [Order
             // Details]) fails the whole query with a Parser Error.
             std::string tables_query = R"SQL(
-                SELECT database_name, schema_name, table_name, 'table' AS table_type
-                FROM duckdb_tables()
-                WHERE NOT internal AND database_name NOT IN ('system', 'temp')
+                SELECT t.database_name, t.schema_name, t.table_name, 'table' AS table_type
+                FROM duckdb_tables() t
+                WHERE NOT t.internal AND t.database_name NOT IN ('system', 'temp')
             )SQL";
-            if (!specific_connection.empty()) {
-                std::string escaped;
-                for (const char c : specific_connection) {
-                    escaped += c;
-                    if (c == '\'') {
-                        escaped += '\'';
-                    }
-                }
-                tables_query += " AND database_name = '" + escaped + "'";
-            }
-            tables_query += " ORDER BY database_name, schema_name, table_name";
+            tables_query += extra_where;
+            tables_query += " ORDER BY t.database_name, t.schema_name, t.table_name";
 
             try {
                 CROW_LOG_DEBUG << "Executing tables query for schema introspection";
@@ -4134,9 +4529,10 @@ crow::response SchemaHandler::getSchema(const crow::request& req) {
 
         // Use DuckDB system functions instead of information_schema to avoid parser issues
         // Query tables and columns using duckdb_tables() and duckdb_columns()
-        const std::string query = R"SQL(
+        std::string query = R"SQL(
                 SELECT 
                 COALESCE(t.database_name, 'main') as schema_name,
+                    t.schema_name as actual_schema,
                     t.table_name,
                 0 as is_view,
                     c.column_name,
@@ -4147,9 +4543,10 @@ crow::response SchemaHandler::getSchema(const crow::request& req) {
                 ON t.database_name = c.database_name
                 AND t.schema_name = c.schema_name
                     AND t.table_name = c.table_name
-            WHERE COALESCE(t.database_name, 'main') NOT IN ('system', 'temp')
-            ORDER BY t.database_name, t.table_name, c.column_index
+            WHERE NOT t.internal AND COALESCE(t.database_name, 'main') NOT IN ('system', 'temp')
         )SQL";
+        query += extra_where;
+        query += "\n            ORDER BY t.database_name, t.schema_name, t.table_name, c.column_index\n";
 
         QueryResult result;
         try {
@@ -4157,24 +4554,21 @@ crow::response SchemaHandler::getSchema(const crow::request& req) {
             result = db_manager_->executeQuery(query, {}, false);
             CROW_LOG_DEBUG << "Schema query executed successfully, processing " << result.data.size() << " rows";
         } catch (const std::exception& e) {
-            CROW_LOG_ERROR << "========================================";
-            CROW_LOG_ERROR << "SCHEMA INTROSPECTION FAILED";
-            CROW_LOG_ERROR << "========================================";
-            CROW_LOG_ERROR << "Error type: " << typeid(e).name();
-            CROW_LOG_ERROR << "Error message: " << e.what();
-            CROW_LOG_ERROR << "Query attempted:";
-            CROW_LOG_ERROR << query;
-            CROW_LOG_ERROR << "========================================";
-            // Return empty response with error message for debugging
-            response["error"] = std::string("Failed to query schema: ") + e.what();
-            response["message"] = "Schema introspection failed. This may be due to DuckDB information_schema limitations or database connection issues.";
-            response["query"] = query;
-            return crow::response(200, response);
+            CROW_LOG_ERROR << "Schema introspection failed: " << e.what();
+            return jsonError(500, "Failed to query schema");
         }
     
         // Process results into the desired JSON structure
         if (result.data.t() == crow::json::type::Null) {
-            return crow::response(200, response);
+            if (completion_format) {
+                crow::json::wvalue completion_response;
+                completion_response["tables"] = crow::json::wvalue::list();
+                completion_response["columns"] = crow::json::wvalue::list();
+                return crow::response(200, completion_response);
+            }
+            crow::response res(200, "{}");
+            res.set_header("Content-Type", "application/json");
+            return res;
         }
 
         // Build the tree structure from flat results
@@ -4202,7 +4596,12 @@ crow::response SchemaHandler::getSchema(const crow::request& req) {
             };
             
             const std::string schema_name = safe_string(row["schema_name"]);
-            const std::string table_name = safe_string(row["table_name"]);
+            const std::string actual_schema = safe_string(row["actual_schema"]);
+            const std::string raw_table_name = safe_string(row["table_name"]);
+            const std::string table_name =
+                (!actual_schema.empty() && actual_schema != "main")
+                    ? (actual_schema + "." + raw_table_name)
+                    : raw_table_name;
             const std::string column_name = safe_string(row["column_name"]);
             const std::string data_type = safe_string(row["data_type"]);
             const bool is_nullable = safe_bool(row["is_nullable"]);
@@ -4214,7 +4613,7 @@ crow::response SchemaHandler::getSchema(const crow::request& req) {
                 response[schema_name]["tables"] = crow::json::wvalue();
             }
 
-            if (table_name.size() == 0) {
+            if (raw_table_name.size() == 0) {
                 continue;
             }
 
@@ -4222,6 +4621,8 @@ crow::response SchemaHandler::getSchema(const crow::request& req) {
             auto table_names = response[schema_name]["tables"].keys();
             if (std::find(table_names.begin(), table_names.end(), table_name) == table_names.end()) {
                 response[schema_name]["tables"][table_name]["is_view"] = is_view;
+                response[schema_name]["tables"][table_name]["schema"] = actual_schema;
+                response[schema_name]["tables"][table_name]["database"] = schema_name;
                 response[schema_name]["tables"][table_name]["columns"] = crow::json::wvalue();
             }
 
@@ -4319,6 +4720,11 @@ crow::response SchemaHandler::getSchema(const crow::request& req) {
             return crow::response(200, completion_response);
         }
 
+        if (response.keys().empty()) {
+            crow::response res(200, "{}");
+            res.set_header("Content-Type", "application/json");
+            return res;
+        }
         return crow::response(200, response);
     } catch (const std::exception& e) {
         CROW_LOG_ERROR << "========================================";
@@ -4349,12 +4755,64 @@ crow::response SchemaHandler::refreshSchema(const crow::request& req) {
             return crow::response(500, "Internal server error: Database manager not initialized");
         }
 
+        std::string target_connection;
+        if (req.body.find_first_not_of(" \t\r\n") != std::string::npos) {
+            auto body = crow::json::load(req.body);
+            if (!body || body.t() != crow::json::type::Object) {
+                return jsonError(400, "Invalid JSON request body");
+            }
+            if (body.has("connection")) {
+                if (body["connection"].t() != crow::json::type::String) {
+                    return jsonError(400, "Field 'connection' must be a string");
+                }
+                target_connection = body["connection"].s();
+                if (!target_connection.empty() &&
+                    (!config_manager_ || config_manager_->getConnections().count(target_connection) == 0)) {
+                    return jsonError(404, "Unknown connection: " + target_connection);
+                }
+            }
+            if (body.has("force") &&
+                body["force"].t() != crow::json::type::True &&
+                body["force"].t() != crow::json::type::False) {
+                return jsonError(400, "Field 'force' must be a boolean");
+            }
+        }
+
         // Re-initialize database connections from config
         CROW_LOG_INFO << "Re-initializing database connections for schema refresh";
         db_manager_->initializeDBManagerFromConfig(config_manager_);
         CROW_LOG_INFO << "Schema refresh completed successfully";
 
-        return crow::response(200);
+        int64_t tables_discovered = 0;
+        try {
+            auto count_res = db_manager_->executeQuery(
+                "SELECT COUNT(*) AS cnt FROM duckdb_tables() "
+                "WHERE NOT internal AND database_name NOT IN ('system', 'temp')",
+                {}, false);
+            if (count_res.data.t() != crow::json::type::Null && count_res.data.size() > 0) {
+                const auto row = crow::json::load(count_res.data[0].dump());
+                if (row && row.has("cnt")) {
+                    tables_discovered = row["cnt"].i();
+                }
+            }
+        } catch (const std::exception&) {
+            // Best-effort count only
+        }
+
+        const int64_t conn_count = target_connection.empty()
+                                       ? static_cast<int64_t>(config_manager_ ? config_manager_->getConnections().size() : 0)
+                                       : 1;
+        crow::json::wvalue body;
+        body["status"] = "refreshed";
+        body["message"] = "Schema refreshed successfully";
+        body["connections_refreshed"] = conn_count;
+        body["tables_discovered"] = tables_discovered;
+        if (!target_connection.empty()) {
+            body["connection"] = target_connection;
+        }
+        crow::response res(200, body);
+        res.set_header("Content-Type", "application/json");
+        return res;
     } catch (const std::exception& e) {
         CROW_LOG_ERROR << "========================================";
         CROW_LOG_ERROR << "SCHEMA REFRESH FAILED";

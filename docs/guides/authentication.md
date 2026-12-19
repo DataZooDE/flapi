@@ -345,7 +345,7 @@ After authentication the template sees who is calling:
 |---|---|---|
 | `auth.username` | the user name, token `sub`, or OIDC `username-claim` | every authenticated request |
 | `auth.roles` | the roles, **joined with commas**: `sales,building,furniture` | every authenticated request |
-| `auth.email` | the OIDC `email-claim`; over MCP also a bearer token's `email` | OIDC, MCP bearer; empty otherwise |
+| `auth.email` | the OIDC `email-claim` or a Bearer token's `email` claim | OIDC, bearer (REST and MCP); empty for basic |
 | `auth.type` | `basic`, `bearer` or `oidc` | every authenticated request |
 | `auth.authenticated` | `true` | every authenticated request |
 
@@ -668,14 +668,15 @@ curl -s -o /dev/null -w '%{http_code}\n' -u alice:wonderland 'http://localhost:8
 200
 ```
 
-The `429` carries `Retry-After`. The limit runs **before** authentication, so
-the bucket is the `Authorization` header as sent, and requests with wrong
-credentials count too. Anonymous requests share one bucket under `user`;
-`user-or-ip` gives them their address's bucket instead. Every request also
-counts against its IP with a ceiling of ten times `max`, so rotating made-up
-credentials does not escape the limit. `key` defaults to the global
-`rate_limit.key`, else `ip`. The global block is `rate_limit:` (underscore) in
-`flapi.yaml`; [CONFIG_REFERENCE § 2.8](../CONFIG_REFERENCE.md#28-rate-limiting-global).
+The `429` carries `Retry-After`. Authentication runs **before** rate limiting,
+so `user` and `user-or-ip` key on the verified principal (`auth.username` /
+`sub`): rotating valid tokens for the same user share one bucket, and failed
+credentials stop at `401`/`403` without consuming the user's quota. On
+unauthenticated endpoints, raw `Authorization` headers are ignored; `user` maps
+to `anonymous` and `user-or-ip` falls back to the client IP. Every `user` /
+`user-or-ip` request also counts against its IP with a ceiling of ten times
+`max`. `key` defaults to the global `rate_limit.key`, else `ip`. The global
+block is `rate_limit:` (underscore) in `flapi.yaml`; [CONFIG_REFERENCE § 2.8](../CONFIG_REFERENCE.md#28-rate-limiting-global).
 REST limits do not apply to `/mcp/jsonrpc`; tools take `mcp-tool.rate-limit`.
 
 **Audit log.** `audit: {enabled: true}` writes one JSON line per request (off
@@ -768,15 +769,17 @@ A token is accepted when all of this holds:
 | Check | Fails with |
 |---|---|
 | signed with HS256 and `jwt-secret` | `401` |
-| `iss` equals `jwt-issuer` exactly | `401` |
-| `sub` is a string: it becomes `auth.username` | `401` |
-| `roles` is an array of strings, possibly empty: it becomes `auth.roles` | `401` (a missing claim, or a single string) |
-| `exp`, when the token has one, is in the future | `401` |
+| `iss` equals `jwt-issuer` (default `flapi`; set `jwt-issuer: ''` to skip issuer check) | `401` |
+| `sub` is a non-empty string: it becomes `auth.username` | `401` |
+| `email`, when present as a string, becomes `auth.email` | - |
+| `roles`, when present as an array of strings, becomes `auth.roles` (optional) | - |
+| `aud` matches one of `allowed-audiences`, when configured | `401` |
+| `exp`, when present (or required via `require-exp: true`), is in the future | `401` |
 | `nbf` and `iat`, when present, are not in the future | `401` |
 | one of the endpoint's `roles` is in the token | `403` |
 
-`aud` is not checked, and a token without `exp` never expires, so mint tokens
-with one. An empty `jwt-secret` (an unset variable) refuses every token and
+`aud` is checked only when `allowed-audiences` is set, and a missing `exp` is
+rejected when `require-exp: true` is set. An empty `jwt-secret` (an unset variable) refuses every token and
 the auditor reports `AUTH_EMPTY_JWT_SECRET`. A refused token gets
 `WWW-Authenticate: Bearer realm="flAPI", error="invalid_token"`; no token at all
 gets the bare `Bearer realm="flAPI"`.
@@ -815,15 +818,16 @@ A token is accepted when:
   is used, and two that both fit are refused. `none` and HS256/384/512 are
   refused before any key is looked up. The signature must be canonical
   base64url (no `=` padding). The JWKS is kept for `jwks-cache-hours`
-  (default 24); a token whose `kid` has no fitting key refetches it, once per
-  request and with no cooldown;
-- `iss` equals `issuer-url` exactly, trailing slash included;
-- `aud` holds one of `allowed-audiences`. **Without `allowed-audiences`, any
-  token from that issuer is accepted**, including ones minted for other
-  applications;
+  (default 24); a token whose `kid` has no fitting key refetches it at most once
+  per `jwks-cooldown-seconds` (default 30) after an unresolved miss;
+- `iss` matches `issuer-url` (trailing slash normalized, e.g. Auth0's trailing
+  `/`);
+- `aud` holds one of `allowed-audiences`, or matches `client-id` when
+  `allowed-audiences` is empty and `client-id` is set;
 - it has an `exp` no older than `clock-skew-seconds` (default 300). A token
-  without `exp` is refused unless `verify-expiration: false`;
-- it has a `sub`.
+  without `exp` is refused unless `verify-expiration: false`. When `nbf` or
+  `iat` is present, it must not be more than `clock-skew-seconds` in the future;
+- it has a non-empty `sub`.
 
 To see which keys flAPI will use, look at the issuer's JWKS and at the log of
 the first OIDC request. Each key flAPI loads is listed at INFO, each key it
@@ -850,10 +854,10 @@ Claims become template variables like this:
 | `auth.email` | `email-claim` | `email` |
 | `auth.roles` | `role-claim-path` if set, else `roles-claim` | `roles` |
 
-A dot in `role-claim-path` or `roles-claim` means nesting (`realm_access.roles`),
-so a claim name that itself contains a dot cannot be read. `groups-claim` is
-read but grants nothing: only the roles claim counts for `roles:` and
-`allowed-roles`.
+Flat dotted claim names (e.g. `https://app.example.com/roles`) are matched
+literally first; if absent, a dot in `role-claim-path` or `roles-claim`
+traverses nested JSON objects (`realm_access.roles`). `groups-claim` is read but
+grants nothing: only the roles claim counts for `roles:` and `allowed-roles`.
 
 `provider-type` fills in `issuer-url` and claim defaults:
 
@@ -861,15 +865,16 @@ read but grants nothing: only the roles claim counts for `roles:` and
 |---|---|---|
 | `microsoft` (aliases `azure`, `azure-ad`, `entra`) | `https://login.microsoftonline.com/{tenant}/v2.0` | `tenant-id`: the tenant GUID |
 | `keycloak` | `https://{domain}/realms/{realm}` | `domain`: the full host; `realm` |
-| `auth0` | `https://{domain}.auth0.com` | `domain`: the tenant subdomain. Auth0's `iss` ends in `/`, so set `issuer-url: https://<tenant>.auth0.com/` yourself |
+| `auth0` | `https://{domain}.auth0.com/` | `domain`: the tenant subdomain (trailing slashes on `issuer-url` and `iss` are normalized during comparison) |
 | `okta` | `https://{domain}.okta.com/oauth2/default` | `domain`: the tenant subdomain |
 | `google` | `https://accounts.google.com` | none |
 | `generic` | none: set `issuer-url` | none |
 
-A placeholder left unfilled stops startup with an error naming the key. The
-presets replace `username-claim: sub` with their own default even when you
-write it, and Keycloak's always sets `role-claim-path: realm_access.roles`, so
-`roles-claim` has no effect there; set `role-claim-path` to change it.
+A placeholder left unfilled stops startup with an error naming the key.
+Explicit `username-claim: sub` or `roles-claim` overrides in YAML are preserved
+by the presets rather than overwritten; `role-claim-path` overrides
+`roles-claim` when set (or when Keycloak's default `realm_access.roles` applies
+without an explicit `roles-claim`).
 `github` is accepted as a value but cannot validate tokens: GitHub publishes no
 OIDC discovery document. flAPI only validates tokens: `client-secret`,
 `scopes`, `enable-client-credentials` and `enable-refresh-tokens` do not take
@@ -924,13 +929,16 @@ that key.
   (environment, `AWS_PROFILE`, SSO, web identity, container or instance role).
   The deprecated `init:` creates a DuckDB S3 secret named after `secret-name`
   (`prod/flapi/users` becomes `prod_flapi_users`) in a private DuckDB.
-- **When it is read:** once at startup per `secret-name`, however many
-  endpoints share it, for every `basic` block that names it. A failure stops
-  startup.
-- **Rotating users:** write the new list and restart flAPI; there is no
-  periodic refresh. flAPI reads the version labelled `AWSCURRENT`, so the
-  previous list stays available as `AWSPREVIOUS` should you need to roll back.
-  Restart replicas one by one behind a load balancer to avoid downtime.
+- **When it is read:** at startup per `secret-name`, however many endpoints
+  share it, for every `basic` block that names it (a failure stops startup),
+  and synced off the request path when endpoints are created/updated or
+  reloaded.
+- **Rotating users:** set `refresh: 5m` under `from-aws-secretmanager` for
+  automatic rotation (preserving the existing user list on transient AWS
+  errors and invalidating cached PBKDF2 entries as soon as the list changes), or
+  call `POST /api/v1/_config/auth/secrets/refresh` (with the config-service
+  token) to apply an updated secret immediately without a restart. flAPI reads
+  `AWSCURRENT`, so `AWSPREVIOUS` remains available for rollback.
 
   ```bash
   aws secretsmanager update-secret --secret-id prod/flapi/users --region eu-central-1 \
@@ -1020,17 +1028,22 @@ server.
 
 ## Limits you should know
 
-- Bearer checks no `aud`, and a token without `exp` never expires.
+- Bearer checks `aud` only when `allowed-audiences` is set, and accepts tokens
+  without `exp` unless `require-exp: true` is configured. When `exp`, `nbf`, or
+  `iat` are present, Bearer enforces them with `0s` leeway (not configurable,
+  unlike OIDC's `clock-skew-seconds`).
 - OIDC accepts RS256, RS384, RS512, ES256 and ES384 only (no PS256, ES512 or
   EdDSA), and exactly one `iss` per block, so it cannot accept tokens from
   several Entra ID tenants.
 - An OIDC `groups` claim grants nothing.
 - Only `sub`/user name, email and roles reach templates; custom claims such as
   `tid` do not.
-- flAPI does not read `X-Forwarded-For`: behind a load balancer every caller
-  has the balancer's address, so `key: ip` puts everyone in one bucket.
-- Rate-limit buckets are keyed on the raw `Authorization` header per route: a
-  new token is a new bucket. They live in memory, per replica.
+- `X-Forwarded-For` is ignored unless `http.trusted-proxies` is configured:
+  behind an unconfigured load balancer every caller has the balancer's address,
+  so `key: ip` puts everyone in one bucket.
+- Rate-limit buckets for `key: user` and `user-or-ip` are keyed per route on
+  the verified authenticated principal (`auth.username` / `sub`), with a per-IP
+  backstop of `10 × max`; they live in memory, per replica.
 
 ## Common mistakes
 
@@ -1046,14 +1059,15 @@ server.
   block, users included, and every login fails. Name only `roles:` to keep the
   top-level users.
 - **Editing a file and not restarting.** flAPI reads its config at startup.
-- **Bearer without `jwt-issuer`.** The token's `iss` must then be the empty
-  string, so ordinary tokens get `401`. Always set `jwt-issuer`.
-- **A token without a `roles` array.** REST bearer refuses it with `401`; send
-  `"roles": []` when the caller has none.
-- **OIDC without `allowed-audiences`.** Any token from the issuer passes,
-  including tokens for other applications.
-- **An OIDC `issuer-url` that differs from `iss` by a trailing slash.** The
-  comparison is exact.
+- **Bearer `jwt-issuer` defaults to `flapi`.** Both REST and MCP check
+  `iss == 'flapi'` unless overridden (or disabled with `jwt-issuer: ''`).
+  `roles` is optional and `email` populates `auth.email`.
+- **OIDC without `allowed-audiences`.** `aud` is validated against `client-id`
+  when `allowed-audiences` is empty; set `allowed-audiences` to accept
+  additional audiences.
+- **OIDC trailing-slash issuers.** Trailing slashes on `issuer-url` and `iss`
+  are normalized during comparison, and `roles-claim` checks flat dotted keys
+  (e.g. `https://app.example.com/roles`) before dot-path nesting.
 - **A 32-character hex password.** It is taken for an MD5 digest, so the
   password itself no longer logs in. Hash it.
 - **A bcrypt hash.** Every login as that user is refused. Re-hash with PBKDF2.
@@ -1070,8 +1084,9 @@ server.
 
 ## How it works
 
-Every REST request passes the middleware chain: CORS, then rate limiting, then
-authentication, then the handler. The auth middleware looks up the endpoint by
+Every REST request passes the middleware chain: RequestContext, CORS,
+authentication, rate limiting, then the handler (with `ip` and `user`/`user-or-ip`
+backstop limits checked pre-auth before credential verification). The auth middleware looks up the endpoint by
 path and method; if its `auth` is enabled it verifies the `Authorization`
 header against the endpoint's scheme, then checks `roles`. On failure it writes
 the `401` or `403` and ends the request: no SQL runs. On success it stores user

@@ -6,7 +6,6 @@ connection:
   - sap-abap-trial
 
 template-source: functions.sql
-connection: [sap-abap-trial]
 
 {{include:request from functions-common.yaml}}
 

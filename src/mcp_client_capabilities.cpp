@@ -23,10 +23,41 @@ MCPClientCapabilities MCPClientCapabilitiesDetector::detectFromInitialize(const 
 
             // Extract supported protocols
             capabilities.supported_protocols = extractSupportedProtocols(caps_obj);
+
+            // Extract MCP Apps (`io.modelcontextprotocol/ui`) extension
+            auto caps_r = crow::json::load(caps_obj.dump());
+            if (caps_r) {
+                capabilities.supports_mcp_app = hasMcpAppExtension(caps_r);
+            }
         }
     }
 
     return capabilities;
+}
+
+bool MCPClientCapabilitiesDetector::hasMcpAppExtension(const crow::json::rvalue& capabilities) {
+    if (!capabilities || capabilities.t() != crow::json::type::Object) {
+        return false;
+    }
+    if (!capabilities.has("extensions") || capabilities["extensions"].t() != crow::json::type::Object) {
+        return false;
+    }
+    const auto& exts = capabilities["extensions"];
+    if (!exts.has("io.modelcontextprotocol/ui") ||
+        exts["io.modelcontextprotocol/ui"].t() != crow::json::type::Object) {
+        return false;
+    }
+    const auto& ui_ext = exts["io.modelcontextprotocol/ui"];
+    if (!ui_ext.has("mimeTypes") || ui_ext["mimeTypes"].t() != crow::json::type::List) {
+        return false;
+    }
+    for (const auto& mt : ui_ext["mimeTypes"]) {
+        if (mt.t() == crow::json::type::String &&
+            std::string(mt.s()) == "text/html;profile=mcp-app") {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool MCPClientCapabilitiesDetector::supportsSampling(const MCPClientCapabilities& caps) {
@@ -39,6 +70,10 @@ bool MCPClientCapabilitiesDetector::supportsRoots(const MCPClientCapabilities& c
 
 bool MCPClientCapabilitiesDetector::supportsLogging(const MCPClientCapabilities& caps) {
     return caps.supports_logging;
+}
+
+bool MCPClientCapabilitiesDetector::supportsMcpApp(const MCPClientCapabilities& caps) {
+    return caps.supports_mcp_app;
 }
 
 std::vector<std::string> MCPClientCapabilitiesDetector::getSupportedProtocols(const MCPClientCapabilities& caps) {

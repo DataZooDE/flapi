@@ -19,11 +19,12 @@ template-source: customer-mcp-resource-schema.sql
 # Include shared connection
 {{include:connection from customer-common.yaml}}
 
-# Resources typically don't need authentication, rate limiting, or caching
-# But they can be added if the resource contains sensitive information
-# {{include:auth from customer-common.yaml if env.SECURE_RESOURCES}}
-
-# Optional: Light rate limiting to prevent abuse
+# Note: top-level `auth:` and `rate-limit:` blocks are REST-only and do NOT
+# protect MCP resource reads. To restrict MCP resources, enable top-level
+# `mcp.auth` in flapi.yaml and set `mcp-resource.allowed-roles` (and
+# `mcp-tool.rate-limit` for tools). `customer_schema` remains unauthenticated
+# while `mcp.auth.enabled` is false.
+# Optional: REST-only rate limiting if a url-path is also exposed on this file:
 rate-limit:
   enabled: true
   max: 10

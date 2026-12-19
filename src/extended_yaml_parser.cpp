@@ -102,6 +102,7 @@ public:
                 }
             }
             comment_.push_back(comment);
+            block_scalar_.push_back(in_block && handled);
 
             if (eol == std::string::npos) {
                 break;
@@ -117,9 +118,17 @@ public:
         return comment_[line];
     }
 
+    // True when `pos` lies on a line inside a YAML block scalar (`|` / `>`).
+    bool inBlockScalar(size_t pos) const {
+        const auto it = std::upper_bound(starts_.begin(), starts_.end(), pos);
+        const size_t line = static_cast<size_t>(it - starts_.begin()) - 1;
+        return block_scalar_[line];
+    }
+
 private:
     std::vector<size_t> starts_;
     std::vector<bool> comment_;
+    std::vector<bool> block_scalar_;
 };
 
 }  // namespace
@@ -191,6 +200,7 @@ ExtendedYamlParser::ParseResult ExtendedYamlParser::parseFile(const std::filesys
                                                              const std::filesystem::path& base_path) {
     ParseResult result;
     resolved_variables_.clear();
+    warnings_.clear();
 
     try {
         // Determine base path
@@ -225,6 +235,7 @@ ExtendedYamlParser::ParseResult ExtendedYamlParser::parseFile(const std::filesys
 
         result.included_files.insert(result.included_files.end(), included_files.begin(), included_files.end());
         result.resolved_variables = resolved_variables_;
+        result.warnings = warnings_;
         result.success = true;
 
     } catch (const std::exception& e) {
@@ -239,6 +250,7 @@ ExtendedYamlParser::ParseResult ExtendedYamlParser::parseString(const std::strin
                                                                const std::filesystem::path& base_path) {
     ParseResult result;
     resolved_variables_.clear();
+    warnings_.clear();
 
     try {
         CROW_LOG_DEBUG << "parseString called with content length: " << content.length();
@@ -257,6 +269,7 @@ ExtendedYamlParser::ParseResult ExtendedYamlParser::parseString(const std::strin
             result.included_files.insert(result.included_files.end(), included_files.begin(), included_files.end());
         }
         result.resolved_variables = resolved_variables_;
+        result.warnings = warnings_;
         result.success = true;
 
     } catch (const std::exception& e) {
@@ -769,7 +782,59 @@ YAML::Node ExtendedYamlParser::mergeNodes(const YAML::Node& target, const YAML::
     return result;
 }
 
+std::vector<std::string> ExtendedYamlParser::findDollarEnvVarWarnings(const std::string& input) {
+    static const std::regex dollar_env(R"(\$\{([A-Za-z_][A-Za-z0-9_]*)\})");
+    const CommentMask comments(input);
+    std::vector<std::string> out;
+    std::vector<std::string> seen;
+    for (auto it = std::sregex_iterator(input.begin(), input.end(), dollar_env);
+         it != std::sregex_iterator(); ++it) {
+        const size_t pos = static_cast<size_t>(it->position());
+        if (comments.inComment(pos)) {
+            continue;
+        }
+        // Ignore inline `# ... ${VAR}` comments when `#` appears unquoted after whitespace.
+        // Lines inside a YAML block scalar (`|` / `>`) are literal content, not comments.
+        if (!comments.inBlockScalar(pos)) {
+            const size_t line_start = input.rfind('\n', pos) == std::string::npos ? 0 : input.rfind('\n', pos) + 1;
+            bool in_single = false;
+            bool in_double = false;
+            bool in_inline_comment = false;
+            for (size_t i = line_start; i < pos; ++i) {
+                const char c = input[i];
+                if (c == '\'' && !in_double) {
+                    in_single = !in_single;
+                } else if (c == '"' && !in_single) {
+                    in_double = !in_double;
+                } else if (c == '#' && !in_single && !in_double &&
+                           (i == line_start || std::isspace(static_cast<unsigned char>(input[i - 1])) != 0)) {
+                    in_inline_comment = true;
+                    break;
+                }
+            }
+            if (in_inline_comment) {
+                continue;
+            }
+        }
+        const std::string var_name = it->str(1);
+        if (std::find(seen.begin(), seen.end(), var_name) != seen.end()) {
+            continue;
+        }
+        seen.push_back(var_name);
+        out.push_back(
+            "Literal '${" + var_name + "}' is not substituted by flAPI; use '{{env." + var_name +
+            "}}' (and allow '" + var_name + "' in template.environment-whitelist).");
+    }
+    return out;
+}
+
 std::string ExtendedYamlParser::substituteEnvironmentVariables(const std::string& input) const {
+    for (const auto& warning : findDollarEnvVarWarnings(input)) {
+        if (std::find(warnings_.begin(), warnings_.end(), warning) == warnings_.end()) {
+            warnings_.push_back(warning);
+            CROW_LOG_WARNING << warning;
+        }
+    }
     // If environment variables are disabled, return input unchanged
     if (!config_.allow_environment_variables) {
         CROW_LOG_DEBUG << "Environment variable substitution disabled, returning input unchanged";

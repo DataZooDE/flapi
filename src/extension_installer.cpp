@@ -33,6 +33,27 @@ const std::regex& identifier() {
     return re;
 }
 
+bool isHttpRepositoryUrl(const std::string& repo) {
+    static const std::regex http_url(R"(^https?://[^\s'"`;]+$)", std::regex::icase);
+    if (!std::regex_match(repo, http_url)) {
+        return false;
+    }
+    const auto scheme_end = repo.find("://");
+    const std::string after = repo.substr(scheme_end + 3);
+    return !after.empty() && after.front() != '/';
+}
+
+std::string SqlLiteral(const std::string& text) {
+    std::string quoted = "'";
+    for (const char c : text) {
+        quoted += c;
+        if (c == '\'') {
+            quoted += '\'';
+        }
+    }
+    return quoted + "'";
+}
+
 std::string trim(const std::string& s) {
     const auto begin = s.find_first_not_of(" \t\r\n");
     if (begin == std::string::npos) {
@@ -88,7 +109,7 @@ std::optional<ExtensionSpec> ParseExtensionSpec(const std::string& arg) {
     spec.name = arg.substr(0, at);
     if (at != std::string::npos) {
         spec.repository = arg.substr(at + 1);
-        if (!std::regex_match(spec.repository, identifier())) {
+        if (!std::regex_match(spec.repository, identifier()) && !isHttpRepositoryUrl(spec.repository)) {
             return std::nullopt;
         }
     }
@@ -101,15 +122,22 @@ std::optional<ExtensionSpec> ParseExtensionSpec(const std::string& arg) {
 std::string BuildInstallStatement(const ExtensionSpec& spec) {
     std::string sql = "INSTALL \"" + spec.name + "\"";
     if (!spec.repository.empty()) {
-        sql += " FROM " + spec.repository;
+        if (std::regex_match(spec.repository, identifier())) {
+            sql += " FROM " + spec.repository;
+        } else {
+            sql += " FROM " + SqlLiteral(spec.repository);
+        }
     }
     return sql + ";";
 }
 
 std::vector<ExtensionSpec> ExtractInstallSpecs(const std::string& init_sql) {
     // Statement by statement, anchored at the start, so `SELECT 'INSTALL x'` is not one.
-    static const std::regex install(
+    static const std::regex install_ident(
         R"(^(?:FORCE\s+)?INSTALL\s+(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1(?:\s+FROM\s+(['"]?)([A-Za-z_][A-Za-z0-9_]*)\3)?$)",
+        std::regex::icase);
+    static const std::regex install_url(
+        R"(^(?:FORCE\s+)?INSTALL\s+(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1\s+FROM\s+(['"]?)(https?://[^\s'"`;]+)\3$)",
         std::regex::icase);
     std::vector<ExtensionSpec> specs;
     std::size_t start = 0;
@@ -120,7 +148,9 @@ std::vector<ExtensionSpec> ExtractInstallSpecs(const std::string& init_sql) {
         }
         const std::string statement = trim(init_sql.substr(start, end - start));
         std::smatch match;
-        if (std::regex_match(statement, match, install)) {
+        if (std::regex_match(statement, match, install_ident)) {
+            specs.push_back({match[2].str(), match[4].str()});
+        } else if (std::regex_match(statement, match, install_url)) {
             specs.push_back({match[2].str(), match[4].str()});
         }
         start = end + 1;
@@ -181,17 +211,6 @@ std::vector<fs::path> Subdirectories(const fs::path& dir) {
     }
     std::sort(result.begin(), result.end());
     return result;
-}
-
-std::string SqlLiteral(const std::string& text) {
-    std::string quoted = "'";
-    for (const char c : text) {
-        quoted += c;
-        if (c == '\'') {
-            quoted += '\'';
-        }
-    }
-    return quoted + "'";
 }
 
 enum class ShippedCopy { NotShipped, NotNeeded, Copied, Failed };

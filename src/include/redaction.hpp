@@ -45,4 +45,21 @@ std::string redactSqlErrorMessage(std::string_view message, std::string_view sta
 // connection `init:` through the config APIs.
 std::string redactSqlLiterals(std::string_view statement);
 
+// Quote and escape error/diagnostic text for single-line space-delimited logs:
+// wraps in `"..."` and escapes `\`, `"`, `\n`, `\r`, `\t`, control bytes,
+// and Unicode line separators (U+0085, U+2028, U+2029), so embedded error
+// text or URLs cannot break out of quotes or inject unquoted `key=value` log
+// fields (#259).
+std::string quoteLogText(std::string_view text);
+
+// Append `text[index]` to `out`, escaping C0 controls (`\n`, `\r`, `\t`,
+// `\xHH`), DEL (`\x7f`), and Unicode line separators (U+0085, U+2028, U+2029).
+// Advances `index` across multi-byte UTF-8 sequences when escaped. Returns
+// true if an escape sequence was emitted.
+bool appendEscapedLogControl(std::string& out, std::string_view text, std::size_t& index);
+
+// Bound and escape an untrusted header/identifier token (e.g. JWT `alg` or `kid`)
+// for safe single-line logging without truncating valid short identifiers.
+std::string sanitizeLogToken(std::string_view value, std::size_t max_len = 64);
+
 }  // namespace flapi

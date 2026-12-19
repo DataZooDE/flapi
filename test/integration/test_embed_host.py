@@ -1084,3 +1084,221 @@ def test_a_route_that_gains_auth_in_a_reload_is_never_served_unauthenticated(wor
         assert seen["open"] > 0 and seen["401"] > 0, seen
     finally:
         assert host.stop() == 0, host.log()
+
+
+# ---------------------------------------------------------------------------
+# Options::mcp_call_finished & Options::mcp_auth_failed (#304):
+# host audit hooks exercised end-to-end against the real embed_host binary.
+
+def _jwt_with_exp(sub, roles, *, secret=JWT_SECRET, issuer=JWT_ISSUER, exp_offset=600):
+    import base64, hashlib, hmac, json
+    b64 = lambda d: base64.urlsafe_b64encode(d).rstrip(b"=").decode()
+    now = int(time.time())
+    head = b64(json.dumps({"alg": "HS256", "typ": "JWT"}).encode())
+    body = b64(json.dumps({"iss": issuer, "sub": sub, "roles": roles, "iat": now, "exp": now + exp_offset}).encode())
+    sig = b64(hmac.new(secret.encode(), f"{head}.{body}".encode(), hashlib.sha256).digest())
+    return f"{head}.{body}.{sig}"
+
+
+def _get_audit(host):
+    r = requests.get(f"{host.base_url}/host/audit", timeout=10)
+    assert r.status_code == 200, r.text + "\n" + host.log()
+    return r.json()
+
+
+@pytest.mark.asyncio
+async def test_audit_hooks_record_allowed_ok_error_and_skip_host_denied(workdir):
+    (workdir / "sqls" / "orders_resource.yaml").write_text(RESOURCE_ENDPOINT)
+    (workdir / "sqls" / "orders_prompt.yaml").write_text(PROMPT_ENDPOINT)
+    (workdir / "sqls" / "broken.sql").write_text("SELECT * FROM table_that_does_not_exist\n")
+    (workdir / "sqls" / "broken.yaml").write_text(_tool_yaml("broken_tool", template="broken.sql"))
+    (workdir / "sqls" / "denied.yaml").write_text(_tool_yaml("refused_tool"))
+
+    host = EmbedHost(workdir, find_free_port()).start(
+        "flapi.yaml", "--allow-mcp-calls", "--audit-hooks", "--refuse-mcp-tool", "refused_tool"
+    )
+    try:
+        host.wait_until_serving()
+        async with _streamable_http_client(f"{host.base_url}/mcp") as streams:
+            async with ClientSession(streams[0], streams[1]) as session:
+                await session.initialize()
+                await session.list_tools()
+
+                ok_res = await session.call_tool("list_orders", {})
+                assert not _sdk_is_error(ok_res), ok_res
+
+                err_res = await session.call_tool("broken_tool", {})
+                assert _sdk_is_error(err_res), err_res
+
+                with pytest.raises(Exception):
+                    await session.call_tool("refused_tool", {})
+
+        # Also exercise resources/read (ok + error) and prompts/get (ok) over JSON-RPC.
+        status, body = _jsonrpc(host.base_url, "resources/read", {"uri": "flapi://orders_resource"})
+        assert status == 200 and "result" in body, body
+        status, body = _jsonrpc(host.base_url, "resources/read", {"uri": "flapi://no_such_resource"})
+        assert status == 200 and "error" in body, body
+        status, body = _jsonrpc(host.base_url, "prompts/get", {"name": "orders_prompt", "arguments": {}})
+        assert status == 200 and "result" in body, body
+
+        audit = _get_audit(host)
+        calls = audit["calls"]
+        assert audit["auth_failures"] == []
+        # initialize and tools/list skip host; refused_tool was denied by host -> 5 calls recorded.
+        assert [(c["method"], c["name"], c["outcome"]) for c in calls] == [
+            ("tools/call", "list_orders", "ok"),
+            ("tools/call", "broken_tool", "error"),
+            ("resources/read", "flapi://orders_resource", "ok"),
+            ("resources/read", "flapi://no_such_resource", "error"),
+            ("prompts/get", "orders_prompt", "ok"),
+        ], calls
+
+        assert calls[0]["rows"] == 3
+        assert calls[0]["error_text"] == ""
+        assert calls[0]["duration_ms"] >= 0
+        assert calls[0]["endpoint"] == "list_orders@orders.yaml"
+
+        assert calls[1]["rows"] == 0
+        assert calls[1]["error_text"] != ""
+        assert calls[1]["duration_ms"] >= 0
+
+        assert calls[2]["rows"] == 3
+        assert calls[2]["duration_ms"] >= 0
+
+        assert calls[3]["rows"] == 0
+        assert "no_such_resource" in calls[3]["error_text"]
+
+        assert calls[4]["rows"] == 0
+        assert calls[4]["error_text"] == ""
+    finally:
+        assert host.stop() == 0, host.log()
+
+
+def test_audit_hooks_record_401_auth_failures_with_and_without_issuer(workdir):
+    config = (workdir / "flapi.yaml").read_text().replace(
+        "mcp:\n  enabled: true\n",
+        f"mcp:\n  enabled: true\n  auth:\n    enabled: true\n    type: bearer\n"
+        f"    jwt-secret: {JWT_SECRET}\n    jwt-issuer: {JWT_ISSUER}\n")
+    (workdir / "flapi.yaml").write_text(config)
+
+    host = EmbedHost(workdir, find_free_port()).start("flapi.yaml", "--allow-mcp-calls", "--audit-hooks")
+    try:
+        host.wait_until_serving()
+        # 1. Missing token on initialize
+        r = requests.post(
+            f"{host.base_url}/mcp/jsonrpc",
+            json={"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                  "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                             "clientInfo": {"name": "t", "version": "0"}}},
+            timeout=10,
+        )
+        assert r.status_code == 401, r.text
+
+        # 2. Invalid signature JWT (issuer present) on tools/call
+        bad_sig = _jwt_with_exp("alice", ["analyst"], secret="wrong-secret", issuer=JWT_ISSUER)
+        r = requests.post(
+            f"{host.base_url}/mcp/jsonrpc",
+            headers={"Authorization": f"Bearer {bad_sig}"},
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                  "params": {"name": "list_orders", "arguments": {}}},
+            timeout=10,
+        )
+        assert r.status_code == 401, r.text
+
+        # 3. Expired JWT (issuer present)
+        expired = _jwt_with_exp("alice", ["analyst"], exp_offset=-60)
+        r = requests.post(
+            f"{host.base_url}/mcp/jsonrpc",
+            headers={"Authorization": f"Bearer {expired}"},
+            json={"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                  "params": {"name": "list_orders", "arguments": {}}},
+            timeout=10,
+        )
+        assert r.status_code == 401, r.text
+
+        # 4. Unknown issuer JWT
+        rogue = _jwt_with_exp("alice", ["analyst"], issuer="https://rogue.example")
+        r = requests.post(
+            f"{host.base_url}/mcp/jsonrpc",
+            headers={"Authorization": f"Bearer {rogue}"},
+            json={"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                  "params": {"name": "list_orders", "arguments": {}}},
+            timeout=10,
+        )
+        assert r.status_code == 401, r.text
+
+        audit = _get_audit(host)
+        assert audit["calls"] == []
+        assert [(f["reason"], f["issuer"]) for f in audit["auth_failures"]] == [
+            ("missing_token", ""),
+            ("invalid_token", JWT_ISSUER),
+            ("token_expired", JWT_ISSUER),
+            ("unknown_issuer", "https://rogue.example"),
+        ], audit["auth_failures"]
+    finally:
+        assert host.stop() == 0, host.log()
+
+
+def test_audit_hooks_oidc_reports_configured_issuer_when_token_missing(workdir):
+    config = (workdir / "flapi.yaml").read_text().replace(
+        "mcp:\n  enabled: true\n",
+        "mcp:\n  enabled: true\n  auth:\n    enabled: true\n    type: oidc\n"
+        "    oidc:\n      provider-type: generic\n      issuer-url: 'http://127.0.0.1:9/realms/audit'\n"
+        "      client-id: flapi\n")
+    (workdir / "flapi.yaml").write_text(config)
+
+    host = EmbedHost(workdir, find_free_port()).start("flapi.yaml", "--allow-mcp-calls", "--audit-hooks")
+    try:
+        host.wait_until_serving()
+        r = requests.post(
+            f"{host.base_url}/mcp/jsonrpc",
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                  "params": {"name": "list_orders", "arguments": {}}},
+            timeout=10,
+        )
+        assert r.status_code == 401, r.text
+        audit = _get_audit(host)
+        assert [(f["reason"], f["issuer"]) for f in audit["auth_failures"]] == [
+            ("missing_token", "http://127.0.0.1:9/realms/audit"),
+        ], audit["auth_failures"]
+    finally:
+        assert host.stop() == 0, host.log()
+
+
+def test_throwing_audit_hooks_do_not_break_client_responses(workdir):
+    config = (workdir / "flapi.yaml").read_text().replace(
+        "mcp:\n  enabled: true\n",
+        f"mcp:\n  enabled: true\n  auth:\n    enabled: true\n    type: bearer\n"
+        f"    jwt-secret: {JWT_SECRET}\n    jwt-issuer: {JWT_ISSUER}\n")
+    (workdir / "flapi.yaml").write_text(config)
+    orders = (workdir / "sqls" / "orders.yaml").read_text().replace(
+        "  name: list_orders\n",
+        "  name: list_orders\n  allowed-roles: [analyst]\n",
+    )
+    (workdir / "sqls" / "orders.yaml").write_text(orders)
+
+    host = EmbedHost(workdir, find_free_port()).start("flapi.yaml", "--allow-mcp-calls", "--throwing-audit-hooks")
+    try:
+        host.wait_until_serving()
+        r401 = requests.post(
+            f"{host.base_url}/mcp/jsonrpc",
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                  "params": {"name": "list_orders", "arguments": {}}},
+            timeout=10,
+        )
+        assert r401.status_code == 401
+        assert "WWW-Authenticate" in r401.headers
+
+        r200 = requests.post(
+            f"{host.base_url}/mcp/jsonrpc",
+            headers={"Authorization": f"Bearer {_jwt('alice', ['analyst'])}"},
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                  "params": {"name": "list_orders", "arguments": {}}},
+            timeout=10,
+        )
+        assert r200.status_code == 200, r200.text
+        body = r200.json()
+        assert not body["result"].get("isError"), body
+        assert body["result"]["structuredContent"]["rows"] == HOST_ROWS
+    finally:
+        assert host.stop() == 0, host.log()

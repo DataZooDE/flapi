@@ -32,7 +32,7 @@ The database is configured in `examples/flapi.yaml` as `northwind-sqlite` connec
 - Supports pagination
 - Files: `products.sql`, `products-list.yaml`
 
-**GET** `/northwind/products/<product_id>`
+**GET** `/northwind/products/:product_id`
 - Get single product by ID
 - Files: `products.sql`, `products-get.yaml`
 
@@ -40,18 +40,32 @@ The database is configured in `examples/flapi.yaml` as `northwind-sqlite` connec
 - Create new product
 - Required fields: `product_name`, `supplier_id`, `category_id`
 - Optional fields: `quantity_per_unit`, `unit_price`, `units_in_stock`, `units_on_order`, `reorder_level`, `discontinued`
-- Returns created product with `RETURNING` clause
+- Returns the created product via a follow-up `SELECT` statement
 - Files: `products-create.sql`, `products-create.yaml`
 
-**PUT** `/northwind/products/<product_id>`
+**PUT** `/northwind/products/:product_id`
 - Update existing product
 - All fields optional (partial update)
-- Returns updated product with `RETURNING` clause
+- Returns the updated product via a follow-up `SELECT` statement
 - Files: `products-update.sql`, `products-update.yaml`
 
-**DELETE** `/northwind/products/<product_id>`
+**DELETE** `/northwind/products/:product_id`
 - Delete product by ID
 - Files: `products-delete.sql`, `products-delete.yaml`
+
+**POST** `/northwind/products/search` *(Read Operation + Prepared-Statement Binding)*
+- Search products using a JSON request body on the read path (`operation: {type: read}`)
+- Body parameters: `min_price` (double, default `0`), `category_id` (int), `name_contains` (string), `in_stock_only` (boolean, default `false`)
+- Unquoted `{{ params.min_price }}` and `{{ params.in_stock_only }}` outside Mustache sections are bound as DuckDB `?` prepared parameters
+- Supports pagination via `?limit=&offset=`
+- Files: `products-search.sql`, `products-search.yaml`
+
+### Products Catalog MCP Tool
+
+**MCP Tool** `northwind_products_catalog`
+- Showcases modern MCP tool controls: `response.max-rows: 25`, `response.redact-columns: [supplier_id]`, `response.sample: true`, per-tool `rate-limit` (`30` calls / `60s`), and `async-after-ms: 5000`
+- Parameters: `min_price` (double, default `0`), `category_id` (int)
+- Files: `products-catalog-mcp.sql`, `products-catalog-mcp.yaml`
 
 ### Orders with Order Details (Read-Only)
 
@@ -104,6 +118,33 @@ curl -X PUT http://localhost:8080/northwind/products/1 \
 
 # Delete product
 curl -X DELETE http://localhost:8080/northwind/products/1
+
+# Search products via POST read endpoint (JSON body + query pagination)
+curl -X POST "http://localhost:8080/northwind/products/search?limit=5&offset=0" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "min_price": 20.0,
+    "category_id": 1,
+    "in_stock_only": true
+  }'
+```
+
+### Call Products Catalog MCP Tool
+```bash
+curl -X POST http://localhost:8080/mcp \
+  -H "Content-Type: application/json" \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "tools/call",
+    "params": {
+      "name": "northwind_products_catalog",
+      "arguments": {
+        "min_price": 15.0,
+        "category_id": 1
+      }
+    }
+  }'
 ```
 
 ### Get Orders
@@ -124,8 +165,7 @@ Based on the Northwind database structure:
 ## Notes
 
 - All write operations (POST, PUT, DELETE) use transactions by default
-- Products create/update operations return the created/updated record using `RETURNING` clauses
+- Products create/update templates (`products-create.sql`, `products-update.sql`) follow the `INSERT`/`UPDATE` with a second `SELECT` statement to return the created/updated record under `data`
 - Orders query uses `LIST()` aggregation to combine Order Details into a JSON array per order
-- String fields use triple braces `{{{ }}}` in templates for proper SQL escaping
-- Numeric fields use double braces `{{ }}` as they don't need quotes
+- These templates use triple braces `{{{ }}}` (which disables Mustache HTML-entity escaping, **not** SQL escaping) inside conditional sections and single-quoted string literals; SQL injection defense comes from `RequestValidator` (typed fields, regex/range checks) and DuckDB prepared-statement parameter binding (`{{ params.x }}` — or plain value sites — outside sections)
 

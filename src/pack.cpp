@@ -193,6 +193,35 @@ void AddExtensionEntries(const std::filesystem::path& extensions_dir, ArchiveEnt
     }
 }
 
+void AddPrefixedEntries(const std::filesystem::path& src_dir,
+                        const std::string& prefix,
+                        bool allow_secrets,
+                        ArchiveEntries& entries) {
+    if (!std::filesystem::is_directory(src_dir)) {
+        throw PackError("directory does not exist: " + src_dir.string());
+    }
+    for (const auto& dir_entry : std::filesystem::recursive_directory_iterator(src_dir)) {
+        const auto rel = std::filesystem::relative(dir_entry.path(), src_dir).generic_string();
+        if (dir_entry.is_symlink()) {
+            throw PackError("refusing to bundle symlink: " + prefix + rel);
+        }
+        if (!dir_entry.is_regular_file()) {
+            continue;
+        }
+        const std::string key = prefix + rel;
+        if (!allow_secrets && IsSecretExcluded(key)) {
+            throw PackError("refusing to bundle secret-looking file: " + key);
+        }
+        std::ifstream f(dir_entry.path(), std::ios::binary);
+        if (!f) {
+            throw PackError("cannot read file: " + dir_entry.path().string());
+        }
+        entries.emplace(key,
+                        std::vector<std::uint8_t>((std::istreambuf_iterator<char>(f)),
+                                                  std::istreambuf_iterator<char>()));
+    }
+}
+
 void CopyExecutableBits(const std::filesystem::path& src,
                         const std::filesystem::path& dst) {
     std::error_code ec;
@@ -265,6 +294,9 @@ PackResult Pack(const std::filesystem::path& in_dir,
     auto entries = CollectEntries(in_dir, options.allow_secrets, excludes, excluded);
     if (options.extensions_dir) {
         AddExtensionEntries(*options.extensions_dir, entries);
+    }
+    if (options.extra_ui_assets_dir) {
+        AddPrefixedEntries(*options.extra_ui_assets_dir, "ui-assets/", options.allow_secrets, entries);
     }
 
     ArchiveWriteOptions write_opts;
