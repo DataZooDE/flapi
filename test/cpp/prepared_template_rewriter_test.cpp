@@ -509,7 +509,7 @@ TEST_CASE("PreparedTemplateRewriter: double-brace enum, literal, time-travel, an
             classifier);
         REQUIRE(time_travel_ver.rewritten_template == "SELECT * FROM cache.main.t AT (VERSION => ?)");
         REQUIRE(time_travel_ver.bindings.size() == 1);
-        REQUIRE(time_travel_ver.bindings[0].type == SqlParameterType::Int64);
+        REQUIRE(time_travel_ver.bindings[0].type == SqlParameterType::Integer);
 
         auto time_travel_day = rewriter.rewrite(
             "SELECT * FROM cache.main.t AT (TIMESTAMP => {{ params.day }})",
