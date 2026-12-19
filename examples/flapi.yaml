@@ -6,6 +6,11 @@ project-description: An example flAPI project demonstrating various configuratio
 template:
   # The path where SQL templates and API endpoint configurations are stored
   path: './sqls'
+  # Optional: fail startup / --validate-config on unknown endpoint YAML keys
+  # instead of logging a warning. Use `endpoint-extension-keys` for top-level
+  # keys owned by external tooling.
+  # strict-endpoint-keys: true
+  # endpoint-extension-keys: [x-custom-meta]
   # Optional: List of regular expressions for whitelisting environment variables
   environment-whitelist:
     - '^FLAPI_.*'
@@ -82,6 +87,13 @@ cors:
     - '*'   # dev/demo default; replace with a real allow-list for production
     # - https://app.example.com
 
+# Reverse-proxy trust list (off by default: X-Forwarded-For / X-Forwarded-*
+# are ignored unless the direct peer matches an IP or CIDR listed here).
+# http:
+#   trusted-proxies:
+#     - 127.0.0.1/32
+#     - 10.0.0.0/8
+
 # Per-request JSONL audit log (off by default). Sink can be 'stdout' (for
 # container log collectors) or 'file' (with a `path` key); `redact`
 # replaces the listed parameter names with <redacted> in the emitted
@@ -110,6 +122,13 @@ duckdb:
   threads: 8
   max_memory: 8GB
   default_order: DESC
+
+# DuckDB hardening (optional; operators can also enforce a minimum floor via
+# --external-access-floor restricted or FLAPI_EXTERNAL_ACCESS_FLOOR=restricted).
+# duckdb-hardening:
+#   external-access: restricted
+#   allowed-directories:
+#     - ./data
 
 # OpenTelemetry tracing (disabled by default)
 #
@@ -173,11 +192,22 @@ ducklake:
 # connection: [customers-parquet]
 # # ... other common sections work for both REST and MCP
 
+# Interactive MCP Apps & Dashboards (optional; see docs/guides/mcp-apps.md)
+# dashboards:
+#   ui-assets-dir: ./ui-assets
+#   public-origin: https://dash.example.com
+
 # ====================================================================================
 # MCP Server Configuration
 # ====================================================================================
 mcp:
-  enabled: true   # served on the HTTP port above, at /mcp/jsonrpc
+  enabled: true   # served on the HTTP port, at /mcp (and /mcp/jsonrpc alias)
+  # path: /mcp    # default MCP JSON-RPC / SSE path
+
+  # Legacy MCP session bounds (Mcp-Session-Id)
+  # sessions:
+  #   max-count: 1000
+  #   idle-timeout-s: 1800
 
   # Tool-description hygiene scanner. When true, flAPI refuses to start
   # if any mcp-tool.description contains control characters,

@@ -13,10 +13,14 @@ mcp-tool:
 # Include shared request parameters (same as REST endpoint)
 {{include:request from customer-common.yaml}}
 
-# Include shared authentication (AI users can access this tool)
+# Note: top-level `auth:` and `rate-limit:` blocks are REST-only and do NOT
+# protect MCP tool calls. To authenticate or rate-limit MCP tools, enable
+# top-level `mcp.auth` in flapi.yaml and configure `mcp-tool.allowed-roles`
+# and `mcp-tool.rate-limit` inside the `mcp-tool:` block above.
+# (Kept included here only to show shared-section syntax; `customer_lookup`
+# remains unauthenticated when `mcp.auth.enabled` is false.)
 {{include:auth from customer-common.yaml}}
 
-# Include shared rate limiting (may want different limits for AI tools)
 {{include:rate-limit from customer-common.yaml}}
 
 # Include shared connection and template

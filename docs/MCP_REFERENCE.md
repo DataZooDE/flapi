@@ -52,6 +52,7 @@ This document provides a comprehensive reference for flAPI's MCP (Model Context 
    - [Prompt Configuration](#71-prompt-configuration)
    - [Template Syntax](#72-template-syntax)
    - [Arguments](#73-arguments)
+7A. [Dashboards (`dashboard:`, MCP Apps `ui://`, & View Tools)](#7a-dashboards-dashboard-mcp-apps-ui--view-tools)
 8. [Authentication](#8-authentication)
    - [Basic Auth](#81-basic-auth)
    - [Bearer/JWT Auth](#82-bearerjwt-auth)
@@ -66,6 +67,7 @@ This document provides a comprehensive reference for flAPI's MCP (Model Context 
 10. [Testing & Examples](#10-testing--examples)
     - [cURL Examples](#101-curl-examples)
     - [Python Client](#102-python-client)
+11. [MCP 2026-07-28 (dual-era)](#11-mcp-2026-07-28-dual-era)
 - [Appendix A: Complete Configuration Example](#appendix-a-complete-configuration-example)
 - [Appendix B: Error Reference](#appendix-b-error-reference)
 - [Related Documentation](#related-documentation)
@@ -169,12 +171,14 @@ mcp:
 | `instructions` | string | - | Inline instructions for LLM clients |
 
 > MCP has no port or host of its own: it shares the HTTP server's port and host
-> (`http-port`, `-p/--port`/`FLAPI_PORT`, `--host`/`FLAPI_HOST`). `listChanged` is
-> advertised as `true`: `tools/list`, `resources/list` and `prompts/list` are
-> rebuilt on every endpoint change (create, update, delete, reload; through REST,
+> (`http-port`, `-p/--port`/`FLAPI_PORT`, `--host`/`FLAPI_HOST`). Over plain HTTP,
+> `listChanged` is advertised as `true`: `tools/list`, `resources/list` and `prompts/list` are
+> rebuilt on every endpoint or dashboard change (create, update, delete, reload; through REST,
 > `Embedder::reloadEndpoints`, or the `flapi_*` tools), and connected SSE clients
 > (`GET /mcp` / `GET /mcp/jsonrpc` with `Accept: text/event-stream`) receive
-> `notifications/tools/list_changed` (or the resources/prompts equivalent).
+> `notifications/tools/list_changed` (or the resources/prompts equivalent). Under direct TLS
+> (`enforce-https.enabled: true`), SSE streaming is disabled: `GET` returns `405` and
+> `listChanged` is advertised as `false`.
 > Pagination cursors issued before a change are rejected; start the listing
 > again. The keys `mcp.port`, `mcp.host` and
 > `mcp.allow-list-changed-notifications` are ignored (flAPI warns when any of
@@ -240,7 +244,7 @@ curl -X POST http://localhost:8080/mcp/jsonrpc \
   "result": {
     "protocolVersion": "2025-11-25",
     "capabilities": {
-      "tools": { "listChanged": true },
+      "tools": { "listChanged": true },          // false when enforce-https.enabled: true (GET SSE returns 405)
       "resources": { "subscribe": false, "listChanged": true },
       "prompts": { "listChanged": true },
       "logging": {}
@@ -362,9 +366,19 @@ MCP uses HTTP headers for session tracking:
 **Close Session:**
 
 ```bash
-curl -X DELETE http://localhost:8080/mcp/jsonrpc \
+curl -X DELETE http://localhost:8080/mcp \
   -H "Mcp-Session-Id: <session_id>"
 ```
+
+When `mcp.auth.enabled: true`, `DELETE /mcp` (and `/mcp/jsonrpc`) requires valid authentication (`401` if unauthenticated) and enforces session ownership (`403` if the session belongs to another principal; `404` if the session does not exist).
+
+**SSE Notification Stream (`GET /mcp` and `GET /mcp/jsonrpc`):**
+
+Over plain HTTP, clients can open a Server-Sent Events stream to receive `notifications/tools/list_changed`, `notifications/resources/list_changed`, and `notifications/prompts/list_changed`:
+
+- **`Accept` negotiation (RFC 9110):** The request must explicitly accept the exact media type `text/event-stream` with a positive quality value (`q > 0`). Missing `Accept`, wildcards such as `*/*`, non-exact types (`text/event-stream-extra`), or `text/event-stream;q=0` (including `q=0.0` / `q=0.000`) are rejected with `405 Method Not Allowed`.
+- **TLS:** Under direct TLS (`enforce-https.enabled: true`), `GET` immediately returns `405` before auth or session side effects and `initialize` advertises `listChanged: false`.
+- **Auth & session binding:** When `mcp.auth.enabled: true`, `GET` enforces MCP authentication (`401` on missing/invalid credentials). If `Mcp-Session-Id` is sent, flAPI verifies that the session exists (`404` otherwise) and belongs to the authenticated caller (`403` on ownership mismatch). Evicting or expiring a session closes its attached SSE stream cleanly, and `SIGTERM` drains open streams.
 
 > **Implementation:** `src/mcp_session_manager.cpp` | **Tests:** `test/integration/test_mcp_sessions.py`, `test/integration/test_pre_auth_hardening.py`, `test/cpp/mcp_session_manager_test.cpp`
 
@@ -439,7 +453,7 @@ Establishes a new MCP session and negotiates capabilities.
   "result": {
     "protocolVersion": "2025-11-25",
     "capabilities": {
-      "tools": { "listChanged": true },
+      "tools": { "listChanged": true },          // false when enforce-https.enabled: true (GET SSE returns 405)
       "resources": { "subscribe": false, "listChanged": true },
       "prompts": { "listChanged": true },
       "logging": {}
@@ -944,9 +958,11 @@ Provides argument completion suggestions for tools and prompts.
   "jsonrpc": "2.0",
   "id": 10,
   "result": {
-    "values": ["active", "inactive"],
-    "total": 2,
-    "hasMore": false
+    "completion": {
+      "values": ["active", "inactive"],
+      "total": 2,
+      "hasMore": false
+    }
   }
 }
 ```
@@ -1017,7 +1033,8 @@ The `inputSchema` for tools is automatically generated from `request` fields:
 **Example Conversion:**
 
 ```yaml
-# YAML Request Definition
+# YAML Request Definition (do not declare `limit` or `offset` on paginated GET endpoints;
+# those query parameters are reserved for flAPI's pagination wrapper)
 request:
   - field-name: customer_id
     description: Customer identifier
@@ -1025,10 +1042,12 @@ request:
     validators:
       - type: int
         min: 1
-  - field-name: limit
-    default: "10"
+  - field-name: days
+    description: Lookback window in days
+    default: "30"
     validators:
       - type: int
+        min: 1
 ```
 
 ```json
@@ -1041,10 +1060,11 @@ request:
       "minimum": 1,
       "description": "Customer identifier"
     },
-    "limit": {
+    "days": {
       "type": "integer",
-      "default": 10,
-      "description": ""
+      "minimum": 1,
+      "default": 30,
+      "description": "Lookback window in days"
     }
   },
   "required": ["customer_id"]
@@ -1298,8 +1318,9 @@ Arguments are passed in the `prompts/get` request and substituted into the templ
 
 Dashboard YAML files discovered under `template.path` or `<base_path>/dashboards/` are planned and linted at startup, `--validate-config`, and reload via the DuckDB dashboard planner contract ([dashboards-contract.md](./spec/components/dashboards-contract.md) · [guides/mcp-apps.md](./guides/mcp-apps.md)).
 
+- **Deny-by-default Dashboard RBAC:** When `mcp.auth.enabled: true`, every dashboard MUST declare `dashboard.allowed-roles` (or `["*"]` to admit any authenticated user); a dashboard without `allowed-roles` fails closed (`Permission denied`) on tool calls and resource reads. Both `tools/list` (dashboard tool descriptions) and `resources/list` (`flapi://dashboards/<id>` and `ui://flapi/dashboards/<id>`) filter dashboards to only those the authenticated caller's roles permit.
 - **Describing resources (`flapi://dashboards/<id>`)**: Listed in `resources/list` and served via `resources/read` (`application/json`) containing `{id, tabs, panels (name, title, subtitle, roles), vars, view_schema, model_context_schema}` without SQL or row data. Respects `dashboard.allowed-roles`.
-- **Interactive MCP App resources (`ui://flapi/dashboards/<id>`)**: Advertised in `resources/list` (`mimeType: "text/html;profile=mcp-app"`) when the client negotiates `capabilities.extensions["io.modelcontextprotocol/ui"]` with `"text/html;profile=mcp-app"`. `resources/read` enforces RBAC, returns the HTML shell booting from `<origin>/ui-assets/<version>/...` (configured via `dashboards.ui-assets-dir` or `<base_path>/ui-assets/`), enforces `manifest.json` version match at startup/`--validate-config`, returns strict self-origin `_meta.ui.csp`, and falls back automatically to `render_dashboard_view` + plain HTML controls/tables when `WebAssembly.compile` is blocked.
+- **Interactive MCP App resources (`ui://flapi/dashboards/<id>`)**: Advertised in `resources/list` (`mimeType: "text/html;profile=mcp-app"`) when the client negotiates `capabilities.extensions["io.modelcontextprotocol/ui"]` (with `mimeTypes` containing `"text/html;profile=mcp-app"`). `resources/read` enforces RBAC, returns the HTML shell booting from `<origin>/ui-assets/<version>/...` (configured via `dashboards.ui-assets-dir` or `<base_path>/ui-assets/`, using `dashboards.public-origin` when set or deriving `<origin>` from validated `Host`/scheme honoring `http.trusted-proxies`), enforces `manifest.json` version match at startup/`--validate-config`, returns strict self-origin `_meta.ui.csp` and hardened `postMessage` bridge origin checks, and falls back automatically to `render_dashboard_view` + plain HTML controls/tables when `WebAssembly.compile` is blocked.
 - **`dashboard_panel` tool**: Listed in `tools/list` whenever at least one dashboard is loaded. Accepts `{dashboard, panel, view?: {tab?, vars?, selection?}, page?: {limit?, offset?}}` and returns `structuredContent = {columns, rows, roles, title, subtitle, row_count, truncated}` preserving exact SQL column order.
 - **`open_dashboard` & `set_dashboard_view` tools**: Stateless view validation/normalization tools enforcing `dashboard.allowed-roles` and returning normalized `structuredContent` (`{dashboard, view, title?, tabs?}`) plus `_meta.ui.resourceUri` when the session negotiated MCP Apps.
 - **`render_dashboard_view` tool**: Server-rendered SVG fallback tool (`{dashboard, view?}`) for Wasm-blocked hosts. Enforces `dashboard.allowed-roles` and restricted external-access policy on `setup_sql`, calls `anofox_render_dashboard_svg(?, ?, ?)` after typed `SET VARIABLE`, sanitizes active SVG markup (`DashboardFallback::sanitizeSvg`), executes active-tab table panels via `DashboardExecutor::execute`, and returns `{dashboard, view, tab, svg, table_panels}` in `structuredContent`.
@@ -1323,7 +1344,7 @@ mcp:
     type: basic
     users:
       - username: admin
-        password: "$apr1$xyz..."  # MD5 hashed
+        password: "{{env.ADMIN_PASSWORD}}"  # $pbkdf2-sha256$... recommended; 32-char lowercase hex for legacy MD5 (not $apr1$)
         roles: [admin, read, write]
       - username: reader
         password: plaintext123    # Plain text (not recommended)
@@ -1348,7 +1369,10 @@ mcp:
     enabled: true
     type: bearer
     jwt-secret: "{{env.JWT_SECRET}}"
-    jwt-issuer: "my-auth-server"
+    jwt-issuer: "my-auth-server"   # default: "flapi"; set "" to disable issuer verification
+    allowed-audiences:             # optional: required `aud` values when non-empty
+      - "my-mcp-api"
+    require-exp: true              # optional (default: false): reject tokens missing `exp`
 ```
 
 **Request Header:**
@@ -1363,8 +1387,9 @@ Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...
 |-------|-------------|
 | `sub` | Username/subject |
 | `roles` | Array of role strings |
-| `iss` | Issuer (must match `jwt-issuer`) |
-| `exp` | Expiration timestamp |
+| `iss` | Issuer (must match `jwt-issuer`, which defaults to `"flapi"` unless set to `""`) |
+| `aud` | Audience (verified against `allowed-audiences` when configured) |
+| `exp` | Expiration timestamp (verified when present; required when `require-exp: true`) |
 
 ### 8.3 OIDC Auth
 
@@ -1378,7 +1403,7 @@ mcp:
     enabled: true
     type: oidc
     oidc:
-      provider-type: auth0  # or: okta, google, microsoft (alias azure), keycloak, github, generic
+      provider-type: auth0  # or: okta, google, microsoft (aliases: azure, azure-ad, entra), keycloak, generic (github deprecated)
       issuer-url: "https://your-tenant.auth0.com/"
       client-id: "your-client-id"
       client-secret: "{{env.OIDC_CLIENT_SECRET}}"
@@ -1386,17 +1411,26 @@ mcp:
         - "your-api-audience"
       username-claim: email
       roles-claim: "https://your-app/roles"
+      jwks-cooldown-seconds: 30
 ```
 
 **Provider Presets:**
 
 | Provider | `provider-type` | Auto-configured |
 |----------|----------------|-----------------|
-| Auth0 | `auth0` | JWKS URL, claims mapping |
+| Auth0 | `auth0` | JWKS URL (`https://{domain}.auth0.com/`), claims mapping |
 | Okta | `okta` | JWKS URL, claims mapping |
 | Google | `google` | JWKS URL, claims mapping |
-| Microsoft Entra ID (Azure AD) | `microsoft` (alias `azure`) | JWKS URL, claims mapping |
+| Microsoft Entra ID (Azure AD) | `microsoft` (aliases `azure`, `azure-ad`, `entra`) | JWKS URL (`https://login.microsoftonline.com/{tenant}/v2.0`), claims mapping |
+| Keycloak | `keycloak` | JWKS URL (`https://{domain}/realms/{realm}`), `preferred_username` / `realm_access.roles` |
+| GitHub | `github` (**deprecated**, warns at load) | Opaque OAuth tokens are not OIDC JWTs; use a JWT/OIDC provider instead |
 | Generic | `generic` | Manual configuration |
+
+**OIDC Validation Rules:**
+- **Algorithms:** Explicitly restricted to `RS256`, `RS384`, `RS512`, `ES256`, and `ES384` (canonical base64url signatures; `none` and `HS*` rejected).
+- **Temporal checks:** When `verify-expiration: true` (default), flAPI enforces `exp`, `nbf`, and future `iat` within `clock-skew-seconds` (default `300`).
+- **Identity claims:** Tokens with an empty `sub` claim are rejected. If `username-claim` is configured but missing or empty in a token, flAPI falls back to `sub`.
+- **JWKS refresh cooldown:** `jwks-cooldown-seconds` (default `30`) throttles repeated JWKS refetches on unresolved unknown `kid` misses.
 
 ### 8.4 Per-Method Auth
 
@@ -1835,7 +1869,7 @@ visible to every intermediary.
   `nextCursor` on the list methods; a cursor minted before a config reload is
   rejected with `-32602`.
 - **Notifications:** a JSON-RPC request with no `id` gets HTTP 202 and no body.
-- **`listChanged`** is advertised as `true`: clients holding an SSE stream (`GET /mcp` or `GET /mcp/jsonrpc` with `Accept: text/event-stream`) receive `notifications/tools/list_changed`, `notifications/resources/list_changed`, and `notifications/prompts/list_changed` when endpoints are created, updated, deleted, or reloaded.
+- **`listChanged`** is advertised as `true` over plain HTTP: clients holding an SSE stream (`GET /mcp` or `GET /mcp/jsonrpc` with `Accept: text/event-stream`, `q > 0`) receive `notifications/tools/list_changed`, `notifications/resources/list_changed`, and `notifications/prompts/list_changed` when endpoints or dashboards are created, updated, deleted, or reloaded. Under direct TLS (`enforce-https.enabled: true`), SSE streaming is disabled (`GET` returns `405` and `listChanged` is `false`).
 - **`completion/complete`** results are wrapped under a `completion` key.
 - **Resource templates:** `mcp-resource.uri-template` (e.g. `flapi://customers/{id}`)
   exposes a resource in `resources/templates/list` (and not in `resources/list`) and

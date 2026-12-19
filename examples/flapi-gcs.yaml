@@ -1,11 +1,16 @@
 # Example flAPI configuration with Google Cloud Storage
 #
-# Required environment variables:
-#   GOOGLE_APPLICATION_CREDENTIALS=/path/to/service-account.json
+# Required environment variables (GCS S3-interoperability HMAC keys for DuckDB httpfs):
+#   GCS_ACCESS_KEY_ID=your-hmac-access-key
+#   GCS_SECRET_ACCESS_KEY=your-hmac-secret-key
+#   (GS_ACCESS_KEY_ID / GS_SECRET_ACCESS_KEY aliases are also accepted)
 #
 # Optional environment variables:
-#   GOOGLE_CLOUD_PROJECT=my-project-id
-#   GCLOUD_PROJECT=my-project-id (fallback)
+#   GCS_ENDPOINT_URL=https://storage.googleapis.com (or S3-compatible gateway)
+#
+# Note: DuckDB httpfs does NOT authenticate gs:// reads with a service-account
+# JSON file (GOOGLE_APPLICATION_CREDENTIALS); use HMAC keys via the env vars
+# above or a `CREATE SECRET (TYPE gcs, KEY_ID '...', SECRET '...')` in init.
 #
 # Usage:
 #   ./flapi -c gs://my-bucket/config/flapi.yaml
@@ -22,20 +27,18 @@ template:
   # Which environment variables env references may read. It belongs HERE, under
   # template:. A top-level environment-whitelist is never read and is rejected.
   environment-whitelist:
-  - GOOGLE_APPLICATION_CREDENTIALS
-  - GOOGLE_CLOUD_PROJECT
-  - GCLOUD_PROJECT
+  - GCS_ACCESS_KEY_ID
+  - GCS_SECRET_ACCESS_KEY
+  - GCS_ENDPOINT_URL
 
 # Storage configuration
+# GCS credentials come from GCS_ACCESS_KEY_ID / GCS_SECRET_ACCESS_KEY (HMAC keys)
+# in the environment; DuckDB httpfs loads them automatically at startup.
 storage:
   cache:
     enabled: true
     ttl: 300           # 5 minutes
-    max_size: 50MB
-  credentials:
-    gcs:
-      type: environment
-      # key_file: /path/to/service-account.json  # Optional explicit path
+    max_size_mb: 50
 
 # Data connections
 connections:

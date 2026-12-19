@@ -9,7 +9,7 @@ This directory contains working examples that demonstrate flAPI's capabilities. 
 ./build/release/flapi --config examples/flapi.yaml
 
 # Server starts at http://localhost:8080
-# MCP endpoint at http://localhost:8080/mcp/jsonrpc
+# MCP endpoint at http://localhost:8080/mcp (also aliased at /mcp/jsonrpc)
 ```
 
 ## Directory Structure
@@ -17,16 +17,21 @@ This directory contains working examples that demonstrate flAPI's capabilities. 
 ```
 examples/
 ├── flapi.yaml              # Main configuration (connections, DuckDB settings, MCP config)
+├── flapi-hardened.yaml     # Production-hardened config (DuckDB restriction, JWT, CORS, MCP bounds)
+├── mcp-apps/               # Interactive MCP Apps & Dashboards (`dashboard:` & `ui://`)
+│   ├── flapi.yaml          # Self-contained dashboards configuration
+│   └── dashboards/         # `sales_overview.yaml` + `sales_overview.sql`
 ├── data/                   # Data files used by the examples
 │   ├── customers.parquet   # TPC-H customer data (1500 rows)
 │   └── northwind.sqlite    # Northwind sample database
-└── sqls/                   # Endpoint configurations organized by topic
-    ├── customers/          # Tutorial 2-3: Config reuse, validators, MCP
-    ├── northwind/          # Tutorial 1: Basic REST CRUD
-    ├── publicis/           # Tutorial 4: BigQuery + caching
-    ├── sap/                # Tutorial 5: Enterprise integration
-    ├── taxi/               # Advanced: AWS Secrets Manager (inactive)
-    └── recommendations/    # Advanced: Composite keys (inactive)
+├── sqls/                   # Endpoint configurations organized by topic
+│   ├── customers/          # Tutorial 2-3: Config reuse, validators, MCP
+│   ├── northwind/          # Tutorial 1: REST CRUD, POST read search, modern MCP tool
+│   ├── publicis/           # Tutorial 4: BigQuery + caching
+│   ├── sap/                # Tutorial 5: Enterprise integration
+│   ├── taxi/               # Advanced: AWS Secrets Manager (inactive)
+│   └── recommendations/    # Advanced: Composite keys (inactive)
+└── sqls-hardened/          # Strict-key endpoints used by `flapi-hardened.yaml`
 ```
 
 ---
@@ -78,8 +83,8 @@ ORDER BY ProductName
 **Key concepts:**
 - `WHERE 1=1` allows optional filters to be appended with `AND`
 - `{{#params.field}}...{{/params.field}}` - Mustache conditional (only renders if parameter exists)
-- `{{{ }}}` triple braces - String values (auto-escaped for SQL injection protection)
-- `{{ }}` double braces - Numeric values (no quotes)
+- `{{{ }}}` triple braces - Renders the raw value without Mustache HTML-entity escaping (does **not** SQL-escape strings; use inside single-quoted string literals and rely on validators + prepared binding for injection defense)
+- `{{ }}` double braces - Outside `{{#...}}`/`{{^...}}` sections and SQL string literals, typed parameters are rewritten to DuckDB `?` placeholders and bound as prepared-statement values (`#277`). Validators (`RequestValidator`) plus prepared-statement binding provide the SQL-injection defense.
 
 ### Try It Yourself
 
@@ -105,6 +110,11 @@ curl -X PUT http://localhost:8080/northwind/products/78 \
 
 # Delete a product
 curl -X DELETE http://localhost:8080/northwind/products/78
+
+# Search products via POST read endpoint (`operation: {type: read}`) with JSON body + pagination
+curl -X POST "http://localhost:8080/northwind/products/search?limit=5&offset=0" \
+  -H "Content-Type: application/json" \
+  -d '{"min_price": 20.0, "category_id": 1, "in_stock_only": true}'
 ```
 
 **Key Takeaways:**
@@ -218,6 +228,7 @@ curl -u admin:secret "http://localhost:8080/customers/?segment=invalid"
 - `sqls/customers/customers-mcp-tool.yaml` - MCP tool definition
 - `sqls/customers/customers-mcp-resource.yaml` - MCP resource definition
 - `sqls/customers/customers-mcp-prompt.yaml` - MCP prompt definition
+- `sqls/northwind/products-catalog-mcp.yaml` - Modern MCP tool showcase (response shaping, column redaction, per-tool rate limit, async task promotion)
 
 ### MCP Tools
 
@@ -272,16 +283,16 @@ mcp-prompt:
 
 ### Testing MCP
 
-The MCP endpoint is available at `http://localhost:8080/mcp/jsonrpc`
+The MCP endpoint defaults to `http://localhost:8080/mcp` (configurable via `mcp.path`; `/mcp/jsonrpc` always works as an alias). Connected SSE clients (`GET /mcp` or `GET /mcp/jsonrpc` with `Accept: text/event-stream`) also receive `listChanged` notifications (`notifications/tools/list_changed`, `notifications/resources/list_changed`, `notifications/prompts/list_changed`) whenever endpoints are created, updated, deleted, or reloaded (`#232`).
 
 ```bash
 # List available tools
-curl -X POST http://localhost:8080/mcp/jsonrpc \
+curl -X POST http://localhost:8080/mcp \
   -H "Content-Type: application/json" \
   -d '{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}'
 
 # Call a tool
-curl -X POST http://localhost:8080/mcp/jsonrpc \
+curl -X POST http://localhost:8080/mcp \
   -H "Content-Type: application/json" \
   -d '{
     "jsonrpc": "2.0",
@@ -292,7 +303,42 @@ curl -X POST http://localhost:8080/mcp/jsonrpc \
       "arguments": {"segment": "AUTOMOBILE"}
     }
   }'
+
+# Call the modern Northwind MCP tool (response shaping, redaction, rate limit, async-after-ms)
+curl -X POST http://localhost:8080/mcp \
+  -H "Content-Type: application/json" \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 3,
+    "method": "tools/call",
+    "params": {
+      "name": "northwind_products_catalog",
+      "arguments": {"min_price": 15.0, "category_id": 1}
+    }
+  }'
 ```
+
+### Live `listChanged` Notifications over SSE (`GET /mcp`)
+
+Keep an SSE stream open on `GET /mcp` (or `GET /mcp/jsonrpc`) to receive live `notifications/tools/list_changed`, `notifications/resources/list_changed`, and `notifications/prompts/list_changed` events whenever endpoints change:
+
+```bash
+# Terminal 1: start flAPI with Config Service enabled
+./build/release/flapi --config examples/flapi.yaml \
+  --config-service --config-service-token dev-secret
+
+# Terminal 2: subscribe to MCP SSE notifications
+curl -N -H "Accept: text/event-stream" http://localhost:8080/mcp
+
+# Terminal 3: trigger a live reload (or create/update an endpoint) via Config Service
+curl -X POST http://localhost:8080/api/v1/_config/endpoints/reload-file \
+  -H "X-Config-Token: dev-secret" \
+  -H "Content-Type: application/json" \
+  -d '{"file": "northwind/products-catalog-mcp.yaml"}'
+# (or with the CLI: `flapii --base-url http://localhost:8080 --config-service-token dev-secret endpoints reload --file examples/sqls/northwind/products-catalog-mcp.yaml`)
+```
+
+Terminal 2 receives JSON-RPC notification frames such as `data: {"jsonrpc":"2.0","method":"notifications/tools/list_changed"}`.
 
 **Key Takeaways:**
 - Same endpoint can be both REST and MCP tool
@@ -306,7 +352,7 @@ curl -X POST http://localhost:8080/mcp/jsonrpc \
 **Goal:** Understand how to cache query results for performance.
 
 **Files to examine:**
-- `sqls/publicis/publicis.yaml` - Endpoint with cache config
+- `sqls/publicis/publicis.yaml.inactive` - Endpoint with cache config
 - `sqls/publicis/publicis_cache.sql` - Cache population template
 - `flapi.yaml` - DuckLake configuration
 
@@ -422,7 +468,7 @@ These examples demonstrate advanced patterns but are marked inactive (`.yaml.ina
 
 ### AWS Secrets Manager (`sqls/taxi/`)
 
-Demonstrates fetching credentials from AWS Secrets Manager:
+Demonstrates fetching Basic-auth users from AWS Secrets Manager using the AWS SDK default credential chain, with scheduled background refresh (and on-demand rotation via `POST /api/v1/_config/auth/secrets/refresh`):
 
 ```yaml
 auth:
@@ -430,7 +476,8 @@ auth:
   type: basic
   from-aws-secretmanager:
     secret-name: flapi_endpoint_users
-    secret-table: taxi_auth
+    region: us-east-1
+    refresh: 5m
 ```
 
 ### Composite Primary Keys (`sqls/recommendations/`)
@@ -444,6 +491,30 @@ cache:
 ```
 
 To activate these examples, rename the file (remove `.inactive`) and ensure the required infrastructure is available.
+
+---
+
+## Additional Capabilities & Examples
+
+### Interactive MCP Apps & Dashboards (`mcp-apps/`)
+
+[mcp-apps/](mcp-apps/) is a self-contained project declaring [`dashboards/sales_overview.yaml`](mcp-apps/dashboards/sales_overview.yaml) and [`dashboards/sales_overview.sql`](mcp-apps/dashboards/sales_overview.sql) over `data/customers.parquet` (kept in its own sibling directory so `examples/flapi.yaml` does not auto-scan its `dashboards/` folder). It demonstrates `flapi://dashboards/<id>`, `ui://flapi/dashboards/<id>`, `open_dashboard`, `set_dashboard_view`, `dashboard_panel`, `render_dashboard_view` (server-rendered SVG fallback), and single-binary packaging with `flapi pack`. See [mcp-apps/README.md](mcp-apps/README.md) and [docs/guides/mcp-apps.md](../docs/guides/mcp-apps.md).
+
+### POST Read Endpoints & Prepared-Statement Binding (`sqls/northwind/products-search.yaml`)
+
+[`sqls/northwind/products-search.yaml`](sqls/northwind/products-search.yaml) and [`sqls/northwind/products-search.sql`](sqls/northwind/products-search.sql) expose `POST /northwind/products/search` with `operation: {type: read}`. JSON body fields (`min_price`, `in_stock_only`, `category_id`, `name_contains`) run through full validation and pagination without write transactions, and unquoted `{{ params.min_price }}` / `{{ params.in_stock_only }}` outside Mustache sections bind directly as DuckDB `?` prepared parameters.
+
+### Modern MCP Tool Showcase (`sqls/northwind/products-catalog-mcp.yaml`)
+
+[`sqls/northwind/products-catalog-mcp.yaml`](sqls/northwind/products-catalog-mcp.yaml) and [`sqls/northwind/products-catalog-mcp.sql`](sqls/northwind/products-catalog-mcp.sql) showcase `mcp-tool.response` (`max-rows`, `redact-columns`, `sample`), per-tool `mcp-tool.rate-limit`, and `async-after-ms` task promotion.
+
+### Hardened Production Config (`flapi-hardened.yaml`)
+
+[`flapi-hardened.yaml`](flapi-hardened.yaml) (paired with [`sqls-hardened/customers-summary.yaml`](sqls-hardened/customers-summary.yaml)) combines `duckdb-hardening` (`external-access: restricted`, `allowed-directories`), `http.trusted-proxies`, `cors.reject-disallowed-origins: true`, `max-request-body-bytes`, `template.strict-endpoint-keys: true`, explicit `template.environment-whitelist`, hardened Bearer JWT auth (`allowed-audiences`, `require-exp`, plus commented OIDC & AWS Secrets Manager templates), and bounded MCP `sessions` and `tasks`. Operators can enforce a minimum floor that `flapi.yaml` cannot lower using `--external-access-floor restricted` or `FLAPI_EXTERNAL_ACCESS_FLOOR=restricted`.
+
+### C++ Library Embedding (`embed_host/`)
+
+[embed_host/](embed_host/) is a standalone C++ host program linking `flapi-lib` via `flapi::Embedder` on the host's own DuckDB instance—demonstrating custom host routes, atomic `reloadEndpoints()`, and MCP authorization/audit hooks.
 
 ---
 

@@ -2,7 +2,7 @@
 # CONSOLIDATED CUSTOMER CONFIGURATION
 # ====================================================================================
 # This file contains all shared configuration components for customer endpoints.
-# Use section includes to access specific parts: {{include:section_name from common/customer-common.yaml}}
+# Use section includes to access specific parts: {{include:section_name from customers/customer-common.yaml}}
 
 # ====================================================================================
 # REQUEST FIELDS - Common request parameters

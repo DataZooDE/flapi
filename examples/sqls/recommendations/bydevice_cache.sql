@@ -1,4 +1,4 @@
-CREATE TABLE {{cache.schema}}.{{cache.table}} AS
+CREATE OR REPLACE TABLE {{cache.catalog}}.{{cache.schema}}.{{cache.table}} AS
 SELECT * 
 FROM bigquery_query(
     'd-kaercher-lakehouse',

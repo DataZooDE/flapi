@@ -180,15 +180,14 @@ the token.
 
 **Where flapii gets the token**, first match wins:
 
-1. `-t`, `--config-service-token <token>`
+1. `-t`, `--config-service-token <token>` or `--auth-token <token>`
 2. the environment variable `FLAPI_CONFIG_SERVICE_TOKEN`
-3. `--auth-token <token>`
-4. the environment variable `FLAPI_TOKEN`
+3. the environment variable `FLAPI_TOKEN`
 
-The environment variable beats `--auth-token` (it is the default value of
-`-t`), so with `FLAPI_CONFIG_SERVICE_TOKEN` exported, `--auth-token` is
-ignored. Use `-t` to override. flapii sends the token as both
-`Authorization: Bearer` and `X-Config-Token`, and never reads it from a file.
+Both `-t` / `--config-service-token` and `--auth-token` override
+`FLAPI_CONFIG_SERVICE_TOKEN` when passed explicitly on the command line. flapii
+sends the token as both `Authorization: Bearer` and `X-Config-Token`, and never
+reads it from a file.
 
 **Where flapii gets the URL**, first match wins:
 
@@ -199,9 +198,8 @@ ignored. Use `-t` to override. flapii sends the token as both
    directory or a parent, else `~/.config/flapii/flapi.yaml`
 4. `http://localhost:8080`
 
-Keep a default URL in the per-user file, not in your project's `flapi.yaml`.
-The server warns about a `cli:` key in its own config:
-``Unknown top-level configuration key `cli` is ignored; nothing reads it.``
+Top-level `cli:` is accepted in `flapi.yaml` without warning, or you can keep
+your personal defaults in `~/.config/flapii/flapi.yaml`:
 
 ```bash
 mkdir -p ~/.config/flapii
@@ -311,8 +309,10 @@ curl 'http://localhost:8080/by-category?category=toys'
 
 `create` writes `sqls/by-category.yaml` on the server's disk and registers the
 endpoint at once; `templates update` writes `sqls/by_category.sql`. `--file`
-takes YAML or JSON (YAML files keep their comments in block style); `--stdin`
-reads the payload from a pipe.
+takes YAML or JSON (for `.yaml`/`.yml` files, `endpoints create` and `endpoints
+update` send raw YAML with `Content-Type: application/yaml` so comments and
+block style are preserved); `--file -` and `--stdin` read the payload from a
+pipe (also supported by `endpoints update` and `endpoints validate`).
 
 ### Update
 
@@ -547,7 +547,8 @@ flapii schema tables --connection cache
 
 `--connection` filters by **attached database name**: the DuckLake alias
 (`cache`) or a database a connection's `init` attaches. A connection that only
-holds a file path, like `sample-data`, attaches nothing and lists no tables.
+holds a file path, like `sample-data`, attaches nothing and lists no tables
+(`{"tables":[]}` in JSON output, or `No tables found` in human/table output).
 
 `flapii schema get` returns attached databases, tables, and columns, and
 supports `--connection`, `--table`, and `-d`/`--database` filters (as well as
@@ -561,7 +562,9 @@ flapii schema get --connection cache --table sample_cache
 ["category", "id", "name", "price"]
 ```
 
-`schema refresh` re-reads the schema after you attach something new.
+`schema refresh` re-reads the schema after you attach something new and returns
+a JSON summary (`status`, `message`, `connections_refreshed`,
+`tables_discovered`, and `connection` when filtered with `--connection`).
 
 ## 8. Runtime log level
 
@@ -646,8 +649,8 @@ declares none, so they return `[]`. See [MCP tools](./mcp-tools.md).
   /sample-cached
   ```
 
-- `-q`, `--quiet` drops the progress lines; a failure still prints one line.
-  It also hides the `Use --force` hint of `endpoints delete`.
+- `-q`, `--quiet` drops the progress lines; a failure still prints one line,
+  including the `Use --force or --yes` error from `endpoints delete`.
 - `--json-style hyphen` returns keys as the YAML spells them (`url-path`)
   instead of camelCase.
 
@@ -682,9 +685,12 @@ flapi -c flapi.yaml --validate-config
 
 It parses every YAML and checks every template's Mustache syntax, and exits
 `1` on an error (`ERROR: Template file does not exist: .../sqls/missing.sql`).
-It opens **no data source** and runs no SQL, so a misspelled column passes;
-the CI job in step 14 catches those. `flapii config validate` is a weaker,
-local check of the endpoint files.
+For ordinary REST/MCP configs it opens **no data source** and runs no SQL, so a
+misspelled column passes (the CI job in step 14 catches those); when `dashboard:`
+configs or `dashboards.ui-assets-dir` are present, `--validate-config`
+initializes DuckDB to lint and plan the dashboard SQL scripts and verify the
+renderer version. `flapii config validate` is a weaker, local check of the
+endpoint files.
 
 ### Refresh caches once: `flapi cache refresh`
 

@@ -48,8 +48,11 @@ tools (`flapi_*`) inside the server. `flapii` is its CLI client. It is **off by 
   404 means the endpoint is unknown (a file the server has not loaded yet: use `reload --file`).
 - **Create, update and delete persist.** `POST /endpoints` (`flapii endpoints create`)
   writes `<template dir>/<slug>.yaml` (leading `-` dropped: `/orders` -> `orders.yaml`)
-  and answers 201; an existing endpoint is 409. `PUT` deep-merges the body onto the YAML
-  file and re-parses it (comments in that file are lost). `DELETE` removes the file.
+  and answers 201; an existing endpoint is 409. Both `POST` and `PUT` accept
+  `Content-Type: application/yaml` preserving comments and block style (JSON `PUT`
+  deep-merges onto the YAML file and re-parses it, losing comments). `DELETE` removes
+  the endpoint's YAML file and its unshared local `.sql` template under `template.path`,
+  while preserving any template referenced by another loaded or unloaded YAML file.
   Do not also hand-write a file for an endpoint you create this way: the server writes
   its own, and two files with one `url-path` + method stop the next startup: `Duplicate
   endpoint GET /x: declared in a.yaml and b.yaml` (reload and create refuse it with 409).
@@ -136,8 +139,8 @@ ORDER BY nation
 | Option | Env | Default | Notes |
 |---|---|---|---|
 | `-u, --base-url <url>` | `FLAPI_BASE_URL`, then `FLAPI_URL` | `http://localhost:8080` | |
-| `-t, --config-service-token <t>` | `FLAPI_CONFIG_SERVICE_TOKEN` | — | Sent as `Authorization: Bearer` |
-| `--auth-token <t>` | `FLAPI_TOKEN` | — | Fallback if no config-service token |
+| `-t, --config-service-token <t>` | `FLAPI_CONFIG_SERVICE_TOKEN` | — | Sent as both `Authorization: Bearer` and `X-Config-Token` |
+| `--auth-token <t>` | `FLAPI_TOKEN` | — | CLI flag overrides `FLAPI_CONFIG_SERVICE_TOKEN`; env `FLAPI_TOKEN` is fallback |
 | `-o, --output <json\|table>` | — | `json` | |
 | `--json-style <camel\|hyphen>` | — | `camel` | Re-cases config documents only (see gotchas) |
 | `--timeout <s>`, `--retries <n>` | `FLAPI_TIMEOUT`, `FLAPI_RETRIES` | | |
@@ -156,14 +159,15 @@ ORDER BY nation
 | (top) | `ping` (GET project), `health` (GET `_config/health`), `metrics [-e, --endpoint <path>]` |
 | `config` | `show`, `validate [-f file] [-d dir]` (client-side check of YAML files; prefer `flapi --validate-config`), `env` (whitelisted env vars), `filesystem`, `log-level get\|set <level>\|list` |
 | `project` | `get`, `init [name] [--force] [--skip-validation] [--no-examples]` (local scaffold, see `flapi-setup`) |
-| `endpoints` | `list`, `get <path>`, `parameters <path>`, `create -f <file>\|--stdin [--allow-missing-template]`, `update <path> -f <file>\|--stdin`, `delete <path> [--force]`, `validate <path> [-f <file>]`, `reload <path>`, `wizard [--ai] [--output-file f] [--dry-run] [--skip-validation]` |
+| `endpoints` | `list`, `get <path>`, `parameters <path>`, `create -f <file>\|--stdin [--allow-missing-template]` (rolls back if the template file is missing unless `--allow-missing-template` is passed), `update <path> -f <file>\|--stdin`, `delete <path> [--force]`, `validate <path> [-f <file>\|-]` (validates live endpoint config on a TTY; `-f -` or piped stdin reads stdin), `reload <path>`, `wizard [--ai] [--output-file f] [--dry-run] [--skip-validation]` |
 | `templates` | `list`, `get <path>`, `update <path> -f <file>\|--stdin`, `expand <path> -p '<json>'\|--params-file f`, `test <path> -p '<json>'` (runs it, 10 rows) |
-| `cache` | `list`, `get <path>`, `update <path> [--enabled] [--schedule 5m] [--table] [--schema] [-f file]`, `template <path>`, `update-template <path> -f <file>`, `refresh <path> [--full]`, `gc <path>`, `audit [path] [-o table]` |
-| `schema` | `get [--connection c] [--table t] [--database d]`, `refresh [--connection c] [--force]`, `connections` (configured connections), `tables [--connection c]` (tables only, no views) |
+| `cache` | `list`, `get <path>`, `update <path> [--enabled] [--schedule 5m] [--table] [--schema] [-f file]`, `template <path>`, `update-template <path> -f <file>`, `refresh <path> [--full]`, `gc <path>`, `drop-table [schema.]table`, `compact [path]`, `audit [path] [-o table]` |
+| `schema` | `get [--connection c] [--table t] [--database d]`, `refresh [--connection c] [--force]`, `connections` (configured connections), `tables [--connection c]` (tables only, no views; prints `"No tables found"` when empty) |
 | `mcp` | `tools list\|get <name>`, `resources list\|get <name>`, `prompts list\|get <name>` |
 
-`flapii cache update` also lists `--ttl`, `--max-size` and `--strategy`; the server does not
-support them. There is no TTL; use `--schedule`. `cache refresh --full` drops and rebuilds
+`flapii cache update` actively rejects `--ttl`, `--max-size` and `--strategy` client-side
+with exit code 1 (the server does not support them; there is no TTL — use `--schedule`).
+`cache refresh --full` drops and rebuilds
 the table (watermark erased); the old `-f/--force` is a hidden, deprecated normal refresh.
 
 ```bash
@@ -203,6 +207,7 @@ older docs is wrong (404).
 | A renamed or moved YAML file | Restart |
 | `flapi.yaml` (connections, `template`, `auth`, `ducklake`, `mcp`, `rate_limit`) | **Restart**. There is no full-config reload: `DELETE /config` is 405 (`Allow: GET`) |
 | Log level | `flapii config log-level set <debug\|info\|warning\|error>` (until restart; `warn` is accepted as `warning`) |
+| AWS Secrets Manager users | `POST /api/v1/_config/auth/secrets/refresh` (re-fetches `from-aws-secretmanager` secrets and clears the PBKDF2 cache on change; no restart) |
 
 The scheduler reads each endpoint's `cache.schedule` on every tick, so a reloaded schedule
 applies from the next tick.

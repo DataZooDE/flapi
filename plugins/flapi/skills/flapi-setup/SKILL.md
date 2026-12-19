@@ -24,12 +24,13 @@ user-invocable: false
   with `./` or `../` is resolved against the directory of `flapi.yaml`. A path inside `init`
   SQL (`ATTACH './data/x.sqlite' ...`) is plain DuckDB SQL: it resolves against the
   **process's working directory**. Run the server from the project directory or use absolute
-  paths in `init`. A SQLite `ATTACH` is lazy, so a wrong path shows up on the first request
-  (`Unable to open database`), not at startup.
+  paths in `init`. A local SQLite `ATTACH` fails fast at startup if the file is missing
+  (unless opened `READ_WRITE` or created by schema statements in `init`).
 - **`{{env.VAR}}` only works for whitelisted names.** `template.environment-whitelist` is a
   list of regexes. An unlisted variable in any YAML file **stops startup**. A missing or
   empty whitelist allows none. A top-level `environment-whitelist:` is rejected; it goes
-  under `template:`. `${VAR}` is not supported.
+  under `template:`. `${VAR}` is not supported (it stays literal and logs a startup/validation
+  warning).
 - **There is no `server:` block and no MCP port.** A `server:` key stops startup. Use the
   top-level `http-port` / `http-host` (or `-p`, `--host`, `FLAPI_PORT`, `FLAPI_HOST`). MCP
   runs on the same port at `/mcp/jsonrpc`. `mcp.port` / `mcp.host` only log a warning.
@@ -80,6 +81,14 @@ Under `restricted`, load extensions in a connection `init` (or `duckdb.default-e
 defaults httpfs, ducklake, fts, json, postgres, sqlite, parquet: list them too) and create secrets in a connection
 `init`; both run before the lock. Extensions only templates use (excel, spatial, iceberg, delta) must be loaded there.
 An allowed http(s) origin must not redirect: redirects are not re-checked.
+
+- **Operator floor (`--external-access-floor` / `FLAPI_EXTERNAL_ACCESS_FLOOR`):** set `full` or `restricted` (CLI overrides
+  env); the effective policy is the stricter of the floor and `duckdb-hardening.external-access`, so a `restricted` floor
+  cannot be lowered by `flapi.yaml`.
+- **Refusals under `restricted`:** HTTP(S) URLs containing userinfo (`user@` / `user:pass@`) in `allowed-directories` or
+  `--config` are refused at startup and `--validate-config`, and `write_log(...)` calls in SQL templates are refused.
+- **Signed extensions (`duckdb.allow-unsigned-extensions`):** defaults to `true` (and warns under `restricted`); set
+  `duckdb.allow-unsigned-extensions: false` to require signed extensions.
 
 ## Install
 
@@ -303,6 +312,7 @@ flapi -c flapi.yaml --config-service --config-service-token "$FLAPI_CONFIG_SERVI
 flapi -c flapi.yaml --no-telemetry
 flapi -c flapi.yaml --cache-warmup if-empty   # always | if-empty | never (env FLAPI_CACHE_WARMUP)
 flapi -c flapi.yaml --no-cache-warmup
+flapi -c flapi.yaml --external-access-floor restricted   # full | restricted (env FLAPI_EXTERNAL_ACCESS_FLOOR)
 ```
 
 Precedence is **CLI flag > env var > flapi.yaml > default** for the port, host, log level and

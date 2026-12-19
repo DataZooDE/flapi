@@ -47,7 +47,8 @@ user-invocable: false
 - **`flapi cache refresh` (the one-shot) cannot run next to a server on the same DuckLake
   file catalog.** It exits 1 with a JSON `error` saying a running server holds the catalog
   lock; refresh through that server with `flapii cache refresh <path>`.
-- **`--validate-config` does not open the database or create the audit log file.** A missing
+- **`--validate-config` does not create the audit log file and skips opening DuckDB unless
+  dashboards or `dashboards.ui-assets-dir` are configured.** Without dashboards, a missing
   extension, a bad `ATTACH` or a DuckLake lock passes validation and fails at startup; `audit.path`
   is validated without creating directories or files.
 - **`flapii` errors show the server's reason**: a status line such as `✘ [400] Bad Request:

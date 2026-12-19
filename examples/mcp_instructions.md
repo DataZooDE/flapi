@@ -31,10 +31,12 @@ This server provides SQL-based data access through MCP tools. Each tool executes
 
 ## Constraints and Limits
 
-- **Maximum Result Set**: 10,000 rows per query
-- **Request Timeout**: 30 seconds per query
-- **Rate Limiting**: 100 requests per minute per client
-- **Parameter Limits**: String parameters limited to 4KB
+Limits are configurable per server and per tool rather than fixed globally:
+
+- **Result Size & Response Shaping**: Paginated REST/query endpoints default to 100 rows per page (`limit` / `offset`); MCP tools can cap returned rows via `mcp-tool.response.max-rows`, redact sensitive columns via `mcp-tool.response.redact-columns`, or return summary metadata only via `mcp-tool.response.sample`.
+- **Query Timeouts**: Query execution time depends on the backing data source and connection settings (dashboard panels default to `timeout-s: 30`, configurable from `1` to `3600`).
+- **Rate Limiting**: Disabled by default; when enabled, enforced per global `rate_limit:` settings (REST) or per-tool `mcp-tool.rate-limit:` configuration (MCP).
+- **Parameter Limits**: Enforced by each endpoint's declared `validators:` (`min`/`max`, `min-length`/`max-length`, `regex`, `enum`, etc.) and the server's HTTP request body size limit.
 
 ## Data Access Patterns
 

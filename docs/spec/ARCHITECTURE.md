@@ -21,9 +21,9 @@ graph TB
 
     subgraph "Middleware Layer"
         ReqCtx[RequestContextMiddleware<br/>identity · span · audit]
-        CORS[CORS Handlers]
-        RateLimit[Rate Limit Middleware]
-        Auth[Auth Middleware]
+        CORS[FlapiCorsMiddleware + crow::CORSHandler]
+        Auth[Auth Middleware<br/>+ pre-auth IP backstop]
+        RateLimit[Rate Limit Middleware<br/>verified principal / IP]
     end
 
     subgraph "Observability"
@@ -35,7 +35,8 @@ graph TB
 
     subgraph "Request Processing"
         RequestHandler[Request Handler]
-        MCPRouteHandlers[MCP Route Handlers]
+        MCPRouteHandlers[MCP Route Handlers<br/>JSON-RPC · SSE · Tasks]
+        DashboardHandler[Dashboard App Handler<br/>MCP Apps ui:// · SVG fallback]
         Validator[Request Validator]
     end
 
@@ -61,15 +62,17 @@ graph TB
     MCP --> MCPServer
     CLI --> APIServer
 
-    APIServer --> ReqCtx --> CORS --> RateLimit --> Auth
+    APIServer --> ReqCtx --> CORS --> Auth --> RateLimit
     ReqCtx --> Tracing
     ReqCtx --> Capture
     ReqCtx --> AuditLog
     ReqCtx --> LogHandler
     MCPServer --> MCPRouteHandlers
+    MCPRouteHandlers --> DashboardHandler
 
-    Auth --> RequestHandler
+    RateLimit --> RequestHandler
     MCPRouteHandlers --> MCPToolHandler
+    DashboardHandler --> DatabaseManager
 
     RequestHandler --> Validator
     RequestHandler --> ConfigManager
@@ -145,12 +148,14 @@ Storage and external data access:
 | **RequestValidator** | `src/request_validator.cpp` | Parameter validation |
 | **CacheManager** | `src/cache_manager.cpp` | DuckLake cache operations |
 | **HeartbeatWorker** | `src/heartbeat_worker.cpp` | Background endpoint warm-up (every `heartbeat.worker-interval`, default 60 s) and cache refresh scheduler (on by default; checks every `ducklake.scheduler.scan-interval`, default `min(worker-interval, shortest cache.schedule)`) plus DuckLake compaction on `ducklake.compaction.schedule`; calls `APIServer::warmEndpoint()` / `CacheManager::refreshCache()` directly, never the HTTP router |
-| **MCPRouteHandlers** | `src/mcp_route_handlers.cpp` | MCP JSON-RPC method handlers |
-| **MCPToolHandler** | `src/mcp_tool_handler.cpp` | MCP tool execution |
-| **MCPSessionManager** | `src/mcp_session_manager.cpp` | MCP session state |
-| **AuthMiddleware** | `src/auth_middleware.cpp` | JWT/Basic/OIDC authentication |
-| **RateLimitMiddleware** | `src/rate_limit_middleware.cpp` | Request rate limiting |
-| **FlapiApp** | `src/include/flapi_app.hpp` | The single spelling of the Crow middleware tuple (CI-guarded) |
+| **MCPRouteHandlers** | `src/mcp_route_handlers.cpp` | MCP JSON-RPC, SSE `listChanged` stream, Tasks, and MCP `2026-07-28` handlers |
+| **MCPToolHandler** | `src/mcp_tool_handler.cpp` | MCP tool execution and response shaping |
+| **MCPSessionManager** | `src/mcp_session_manager.cpp` | Legacy MCP session state and SSE subscriber tracking |
+| **MCPTaskManager** | `src/mcp_task_manager.cpp` | Background worker pool and DuckDB-backed persistence for `async` MCP Tasks |
+| **DashboardLoader / Executor / AppHandler / Fallback** | `src/dashboard_*.cpp` | Dashboards as MCP Apps (`ui://`), DuckDB planner/linter contract, panel execution, and sanitized SVG/HTML fallback |
+| **AuthMiddleware** | `src/auth_middleware.cpp` | JWT/Basic/OIDC authentication (runs before `RateLimitMiddleware` with pre-auth IP backstop) |
+| **RateLimitMiddleware** | `src/rate_limit_middleware.cpp` | Verified-principal (`user` / `user-or-ip`) and per-IP rate limiting |
+| **FlapiApp** | `src/include/flapi_app.hpp` | The single middleware-stack alias (`RequestContextMiddleware -> FlapiCorsMiddleware -> crow::CORSHandler -> AuthMiddleware -> RateLimitMiddleware`, compile-time `static_assert` and CI-guarded) |
 
 ### Observability
 
@@ -200,7 +205,7 @@ artifact serve the API _and_ produce new bundled artifacts via
 1. HTTP Request arrives at APIServer (Crow)
 2. RequestContextMiddleware mints the request id, starts the clock and the
    SERVER span, and makes the context ambient
-3. Rest of the chain executes: CORS → FlapiCors → RateLimit → Auth
+3. Rest of the chain executes: `FlapiCorsMiddleware` → `crow::CORSHandler` → `AuthMiddleware` (with pre-auth IP backstop) → `RateLimitMiddleware` (`after_handle` unwinds in reverse so `FlapiCorsMiddleware` has the last word on CORS headers)
 4. ConfigManager resolves the endpoint, returning a pinned EndpointRef
 5. RequestHandler extracts parameters from query/path/body/header
 6. RequestValidator applies validation rules
@@ -269,12 +274,13 @@ flAPI supports two protocols from a unified configuration:
 - OpenAPI documentation generation
 
 ### MCP (Model Context Protocol)
-- JSON-RPC 2.0 over HTTP
-- Tools, Resources, and Prompts
-- Session management
-- AI/LLM integration
+- Dual-era JSON-RPC 2.0 over HTTP at `/mcp` (configurable via `mcp.path`) and alias `/mcp/jsonrpc`: stateless MCP `2026-07-28` (`server/discover`, `x-mcp-header`, Tasks) and legacy `initialize` sessions (`2024-11-05` … `2025-11-25`)
+- Tools, Resources (including URI templates), Prompts, and Dashboards as MCP Apps (`ui://flapi/dashboards/<id>`, `flapi://dashboards/<id>`, view/render tools, and `/ui-assets/<version>/...`)
+- Plain-HTTP SSE notification stream (`GET /mcp` / `GET /mcp/jsonrpc` with `Accept: text/event-stream`) pushing `notifications/*/list_changed` on endpoint or dashboard changes
+- Background MCP Tasks (`async: true` tools) and OAuth Protected Resource metadata (`/.well-known/oauth-protected-resource`)
+- AI/LLM integration with deny-by-default RBAC, dry-run previews, and description hygiene scanning
 
-See [components/mcp-protocol.md](./components/mcp-protocol.md) for MCP implementation details.
+See [components/mcp-protocol.md](./components/mcp-protocol.md) and [components/dashboards-contract.md](./components/dashboards-contract.md) for MCP and Dashboard implementation details.
 
 ## Extension Points
 

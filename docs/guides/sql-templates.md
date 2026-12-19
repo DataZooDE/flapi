@@ -196,18 +196,23 @@ These sites stay **text**, and the validator is your only defence there:
 | Site | Example |
 |---|---|
 | Inside a section | `{{#params.x}} AND c = {{{ params.x }}} {{/params.x}}` |
-| A typed literal or a keyword that takes a string (`{{{ }}}` only) | `DATE '{{{ params.d }}}'`, `INTERVAL '{{{ params.n }}} days'`, `ATTACH '{{{ params.f }}}'` |
-| Where a name is expected (`{{{ }}}` only) | `FROM {{{ params.t }}}`, `JOIN`, `INTO`, `AS`, `BY`, ... |
-| Glued to an identifier (`{{{ }}}` only) | `sales_{{{ params.year }}}` |
-| An `enum` field without quotes (`{{{ }}}` only) | `ORDER BY {{{ params.sort }}}` |
-| A DuckLake time-travel clause (`{{{ }}}` only) | `AT (VERSION => {{{ params.v }}})` |
+| A typed literal or a keyword that takes a string | `DATE '{{{ params.d }}}'`, `INTERVAL '{{{ params.n }}} days'`, `ATTACH '{{{ params.f }}}'` |
+| A single-quoted double-brace literal | `'{{ params.x }}'` (not rewritten to `?`; triggers an HTML-escaping load warning) |
+| Where a name is expected | `FROM {{{ params.t }}}`, `JOIN`, `INTO`, `AS`, `BY`, `ORDER BY {{ params.sort }}` |
+| Glued to an identifier | `sales_{{{ params.year }}}` |
+| An `enum` field without quotes (`{{{ }}}` only) | `ORDER BY {{{ params.sort }}}` (`{{ params.sort }}` binds as `VARCHAR` at value sites) |
+| A DuckLake time-travel clause | `AT (VERSION => {{{ params.v }}})` |
 | A SQL comment | `-- {{ params.x }}` |
 | Every variable that is not `params.*` | `{{{ conn.path }}}`, `{{{ auth.username }}}`, `{{{ env.X }}}` |
 
-The "`{{{ }}}` only" rows matter: the rewriter checks the surrounding SQL only
-for triple braces. A double-brace reference to a typed field outside a section
-is turned into `?` wherever it is, so at most of those sites it breaks the
-statement (see [Common mistakes](#common-mistakes)).
+Both `{{ params.x }}` and `{{{ params.x }}}` share the same site-safety checks:
+neither is rewritten to `?` inside sections, comments, unrewritten single-quoted
+literals (`'{{ params.x }}'`), typed literals, DuckLake time-travel clauses, or
+non-value positions such as `ORDER BY`. The two differences are single-quoted
+literals—`'{{{ params.x }}}'` outside sections is rewritten to `?` (stripping
+the quotes), whereas `'{{ params.x }}'` is left unrewritten and warns about HTML
+escaping—and unquoted `enum` fields, which stay raw text with `{{{ }}}` (useful
+for whitelisted column names) and bind as `VARCHAR` with `{{ }}` at value sites.
 
 Binding is also the fast path. A bound template renders to the same SQL text
 for every value, and each request thread keeps up to 64 prepared `SELECT`s keyed
@@ -395,7 +400,7 @@ a caller cannot set it through parameters.
 |---|---|
 | `auth.username` | The user name (for a JWT, its `sub` claim) |
 | `auth.roles` | The roles, joined with commas: `sales,eu` |
-| `auth.email` | The email claim, only with `type: oidc`; empty for `basic` and `bearer` |
+| `auth.email` | The `email` claim from `oidc` and `bearer` JWTs; empty for `basic` or when absent |
 | `auth.type` | `basic`, `bearer` (also for `type: jwt`) or `oidc` |
 | `auth.authenticated` | `true` |
 
@@ -558,13 +563,16 @@ those two names are reserved:
 own `LIMIT`, set `with-pagination: false`. See
 [REST endpoints](./rest-endpoints.md#pagination-is-on-by-default).
 
-A full page runs your query twice: once for the page, and once as
-`SELECT COUNT(*)` over it for `total_count`. On a warehouse that bills per scan,
-the second query costs money. Set `total-count: false` on endpoints whose
-clients only page forward (no count query runs then), or serve the endpoint from
-a [cache](./caching.md). A trace shows the two queries as separate spans,
-`main query` and `count query`; see
-[Observability](./observability.md#what-the-spans-show).
+A full page normally runs your query twice: once for the page, and once as
+`SELECT COUNT(*)` over it for `total_count`. For templates that read remote URIs
+(`http://`, `https://`, `s3://`, `gs://`, `az://`, `abfss://`, `r2://`), flAPI
+automatically computes the count in a single pass via `COUNT(*) OVER()` so the
+remote file is not fetched twice. On a warehouse that bills per scan, a second
+query still costs money: set `total-count: false` on endpoints whose clients
+only page forward (no count query runs then), or serve the endpoint from a
+[cache](./caching.md). A trace shows the two queries as separate spans,
+`main query` and `count query` (only `main query` on a single-pass remote read);
+see [Observability](./observability.md#what-the-spans-show).
 
 ## 8. Preview an MCP tool call with `_dryRun`
 
@@ -580,8 +588,8 @@ curl -s -X POST http://localhost:8080/mcp/jsonrpc -H 'Content-Type: application/
 
 The result carries `"dry_run": true`, `rendered_sql` (with `?` placeholders)
 and `bindings`, the same shape as `templates expand`. `_dryRun` is removed from
-the arguments before validation. The result also has `"rows": []`: nothing ran,
-so that is not the query's answer.
+the arguments before validation, and both `rows` and `row_count` are omitted
+from the dry-run payload because nothing ran.
 
 ## 9. Write data: POST, PUT, PATCH, DELETE
 
@@ -703,11 +711,11 @@ A write template may hold several `;`-separated statements. They run in one
 transaction (`operation.transaction`, on by default), each as its own prepared
 statement.
 
-> **Known limitation: a POST cannot serve a plain `SELECT` ([#271](https://github.com/DataZooDE/flapi/issues/271)).**
-> A `POST` whose template is a single `SELECT` returns no rows: `{"rows_affected":0}`,
-> or `"data": []` with `returns-data: true`. A search that takes its input as a
-> JSON body hits this. Until it is fixed, make the `SELECT` the second statement;
-> with `returns-data: true` the rows of a final `SELECT` become `data`.
+To serve a `SELECT` over `POST` with JSON body filters, set
+`operation.type: read`. flAPI runs the read path instead of a write transaction:
+it extracts `field-in: body` parameters (malformed JSON returns `400`), applies
+validators and pagination, and answers `200` with `{data, next, total_count}`
+(the `next` link carries only URL-encoded query parameters, not the POST body):
 
 `sqls/notes-search.yaml`:
 
@@ -723,37 +731,42 @@ request:
       - type: string
         max-length: 100
 operation:
-  returns-data: true
+  type: read
 template-source: notes-search.sql
 connection: [notes]
 ```
-<!-- flapi: check POST /notes/search body={"q":"Brien"} -> 201 contains "O'Brien's list" -->
+<!-- flapi: check POST /notes/search body={"q":"Brien"} -> 200 contains "O'Brien's list" -->
 
 `sqls/notes-search.sql`:
 
 <!-- flapi: template group=notes file=notes-search.sql -->
 ```sql
-SET VARIABLE q = {{ params.q }};
 SELECT id, title FROM notesdb.notes
-WHERE title ILIKE '%' || getvariable('q') || '%'
+WHERE title ILIKE '%' || {{ params.q }} || '%'
+ORDER BY id
 ```
 
 ```bash
 curl -s -X POST http://localhost:8080/notes/search -H 'Content-Type: application/json' -d '{"q":"Brien"}'
-# {"rows_affected":0,"data":[{"id":1,"title":"O'Brien's list"}]}
+# {"data":[{"id":1,"title":"O'Brien's list"}],"next":"","total_count":1}
 ```
+
+On write endpoints (`operation.type: write`, the default for `POST`/`PUT`/`PATCH`/`DELETE`),
+`operation.returns-data: true` returns rows under `data` from `INSERT`/`UPDATE`/`DELETE`/`MERGE ... RETURNING`
+as well as from a single or trailing `SELECT` statement (including `WITH ... SELECT`),
+keeping `"data": []` even when no rows match.
 
 ## Common mistakes
 
 - **`'{{ params.x }}'` with double braces inside quotes.** Outside a section it
-  becomes the string `'?'`, not a placeholder, and the request fails with `500`
-  (the log says `Failed to bind parameter`). The same happens in
-  `DATE '{{ params.d }}'`. Write `{{ params.x }}` without quotes, or
-  `'{{{ params.x }}}'`.
-- **`ORDER BY {{ params.sort }}`.** Double braces become `?`, and DuckDB answers
-  `Parameter not supported in ORDER BY clause` (a `500`). Use
-  `{{{ params.sort }}}` with an `enum` validator. The same goes for table and
-  column names.
+  is not rewritten to `?`: flAPI leaves it as text, HTML-escapes the value (so
+  `O'Brien` becomes `O&#39;Brien`), and emits a load-time HTML-escaping warning.
+  Write `{{ params.x }}` without quotes, or `'{{{ params.x }}}'` (which is bound
+  as `?` outside sections).
+- **`ORDER BY {{ params.sort }}`.** Non-value positions such as `ORDER BY`,
+  `FROM`, or `JOIN` are never bound to `?`—both double and triple braces stay
+  raw text there, and double braces HTML-escape special characters. Use
+  `{{{ params.sort }}}` with an `enum` validator for column and table names.
 - **`{{ conn.path }}`, or `{{ }}` on a string inside a section.** HTML escaping
   turns `/srv/data/x.parquet` into `&#x2F;srv&#x2F;data&#x2F;x.parquet` (a
   `./data/...` path too, since it is made absolute first) and `O'Brien` into

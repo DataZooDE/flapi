@@ -126,11 +126,12 @@ Unsupported major `version` strings fail loading with a clear version error.
 
 ---
 
-## 5. UI Asset Bundle & Version Match (`dashboards.ui-assets-dir`)
+## 5. UI Asset Bundle, Public Origin & Version Match (`dashboards.ui-assets-dir`, `dashboards.public-origin`)
 
 Optional renderer assets (`manifest.json` with `{"version": "<ver>"}`, `app.js`, `renderer.wasm`, `theme.css`) can be configured under `dashboards.ui-assets-dir` in `flapi.yaml` (or placed in `<base_path>/ui-assets/`).
 
 - At startup, `--validate-config`, and `flapi pack`, flAPI verifies `manifest.json` `"version"` matches `SELECT anofox_visualization_version()` (when defined in DuckDB) or each dashboard's `plan.version` (`anofox_plan_dashboard`); mismatches refuse startup and `--validate-config`.
+- **`dashboards.public-origin`** (optional `http(s)://host[:port]`, no path/query/userinfo): pins the public origin used to construct `<origin>/ui-assets/<version>/...` asset URLs and `_meta.ui.csp` (`resourceDomains` / `connectDomains`) in `ui://flapi/dashboards/<id>` responses behind reverse proxies or CDNs. When unset, flAPI derives the origin from validated `Host`/scheme (honoring `http.trusted-proxies`).
 - Assets are served read-only at `GET /ui-assets/<version>/<asset_path>` with strict path-traversal rejection, `Cache-Control: public, max-age=31536000, immutable`, `X-Content-Type-Options: nosniff`, and `Content-Security-Policy: default-src 'none'; sandbox`.
 - `flapi pack` bundles configured `ui-assets` and `dashboards/` into the single-binary archive so `/ui-assets/<version>/...`, `ui://`, `open_dashboard`, `set_dashboard_view`, `dashboard_panel`, and `render_dashboard_view` run directly from the packed executable.
 

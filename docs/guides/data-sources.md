@@ -288,9 +288,11 @@ Two things to know:
 
 - **A path inside `init` is not rewritten.** `'./data/northwind.sqlite'` is
   resolved by DuckDB against the server's **working directory**, not the directory
-  of `flapi.yaml`. Use an absolute path in production. A SQLite file that is not
-  there does not stop startup: the first request fails with
-  `Unable to open database "./data/northwind.sqlite"` in the log.
+  of `flapi.yaml`. Use an absolute path in production. At startup, flAPI validates
+  that every local SQLite file (including `file:` URIs) referenced by a read-only
+  `ATTACH` exists (`ValidateSqliteAttachmentsExist`) and fails fast if it is
+  missing, unless the `ATTACH` opens `READ_WRITE` or the `init` creates schema
+  objects in it.
 - **One query at a time.** A connection whose `init` attaches SQLite is
   **serialised**: flAPI runs only one query on it at a time, because a read and a
   write at the same moment can deadlock a SQLite attachment. Other connections still
@@ -534,8 +536,9 @@ directory (or a specific `metadata.json`). In a bucket, the credentials come fro
 *Not run here; needs a reachable SAP system. The ERPL trampoline extracts the SAP NetWeaver RFC libraries it needs into the extension directory itself.*
 
 [ERPL](https://erpl.io) is a DuckDB extension from its own repository, and it is
-**unsigned**. flAPI always starts DuckDB with `allow_unsigned_extensions` enabled,
-so it loads:
+**unsigned**. `duckdb.allow-unsigned-extensions` defaults to `true` (set it to
+`false` to forbid unsigned extensions; leaving it `true` while `external-access`
+is `restricted` logs a startup warning), so ERPL loads by default:
 
 ```yaml
 template:
@@ -556,9 +559,10 @@ connections:
 SELECT MATNR, WERKS, LABST FROM sap_read_table('MARD')
 ```
 
-`flapi extensions install --config` and `flapi pack --with-extensions` do not pick
-up an `INSTALL` from a URL repository like this one: on a host without network,
-put the extension into the extension directory yourself.
+`flapi extensions install --config` and `flapi pack --with-extensions` pick up
+`INSTALL ... FROM 'http(s)://...'` URL repositories like this one (such as ERPL),
+so you can pre-install or bundle them for offline hosts alongside core and
+community extensions.
 
 ## 10. Object storage
 
@@ -641,6 +645,17 @@ What it means for data sources:
   `template.path`, the DuckLake `data-path`, every attached database file, and
   `allowed-directories` / `allowed-paths`. Symlinks are resolved first, so a
   symlinked `data/` pointing elsewhere is refused until its target is listed.
+- **Operator floor (`--external-access-floor` / `FLAPI_EXTERNAL_ACCESS_FLOOR`):**
+  an operator can enforce a minimum restriction floor of `restricted` (or `full`;
+  the CLI flag overrides the environment variable, and the effective mode is
+  `max(floor, config)` where `restricted` > `full`) so a config file cannot
+  downgrade to `full`.
+- **No URL userinfo and no `write_log()` under `restricted`:** any `http://` or
+  `https://` URL containing userinfo (`user@host` or `user:pass@host`) in
+  `allowed-directories`, `allowed-paths`, `template.path`, `ducklake.data-path`,
+  or `--config` is refused at startup and `--validate-config` (without disclosing
+  the password). Templates are also blocked from calling `write_log(...)` under
+  `restricted`.
 - **`init` runs before the policy, with full access.** Its `ATTACH`es and secrets
   keep working; a template cannot `ATTACH`, `INSTALL`, `LOAD` or `CREATE SECRET`.
 - **Extensions are preloaded, then frozen.** flAPI loads `httpfs`, `ducklake`, every
@@ -659,7 +674,7 @@ local, snapshot-versioned cache store) and requests read only that table; see
 
 | | Live query | Cache |
 |---|---|---|
-| Source queries per request | 1, plus a `SELECT COUNT(*)` for `total_count` when the page is full (`total-count: false` drops it) | 0; one populate run per `schedule` |
+| Source queries per request | 1, plus a `SELECT COUNT(*)` for `total_count` when the page is full (`total-count: false` drops it; paginated GETs over remote URIs use single-pass `COUNT(*) OVER()` so the remote file is fetched once) | 0; one populate run per `schedule` |
 | Freshness | current | as of the last refresh |
 | Source down | that request fails (500) | the last snapshot is still served |
 | `/health` | knows nothing about the source; only `stalled` (below) | `starting` while the first build runs, `degraded` when it failed or is stale |
@@ -693,9 +708,10 @@ How to follow a `request_id` and read `/health`: [Observability](./observability
 
 ## Common mistakes
 
-- **`${VAR}` is not substituted.** flAPI does not support it, and it does not warn:
-  `password: '${PG_PASSWORD}'` is the literal text `${PG_PASSWORD}`. Write
-  `{{env.PG_PASSWORD}}`.
+- **`${VAR}` is not substituted.** flAPI does not support shell-style `${VAR}`:
+  `password: '${PG_PASSWORD}'` stays literal text, and startup as well as
+  `--validate-config` emit a warning when `${VAR}` appears outside YAML comments
+  (including inside block scalars). Write `{{env.PG_PASSWORD}}`.
 - **An environment variable that is not whitelisted stops startup.** Every
   `{{env.NAME}}` in a YAML file must match a pattern under
   `template.environment-whitelist` in the main `flapi.yaml`; an empty or missing

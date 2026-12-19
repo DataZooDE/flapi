@@ -1,0 +1,135 @@
+# Hardened Production flAPI Configuration
+#
+# Combines flAPI's defense-in-depth controls in a single valid config:
+#   - DuckDB external-access restriction (`duckdb-hardening`)
+#   - Reverse-proxy trust list (`http.trusted-proxies`)
+#   - Strict CORS origin enforcement (`cors.reject-disallowed-origins`)
+#   - Pre-auth request body size cap (`max-request-body-bytes`)
+#   - Strict endpoint YAML key checking + explicit env whitelist (`template`)
+#   - Hardened Bearer JWT authentication (`allowed-audiences`, `require-exp`)
+#     plus commented OIDC & AWS Secrets Manager templates
+#   - Bounded MCP sessions, bounded MCP async tasks, strict tool description
+#     scanning, and authenticated MCP access
+#
+# Validate offline:
+#   flapi -c examples/flapi-hardened.yaml --validate-config
+#
+# Run with an operator-enforced external-access floor (cannot be lowered by YAML):
+#   JWT_SECRET="replace-with-32-plus-byte-random-secret" \
+#     flapi -c examples/flapi-hardened.yaml --external-access-floor restricted
+# (or set FLAPI_EXTERNAL_ACCESS_FLOOR=restricted in the environment)
+
+project-name: flapi-hardened-production
+project-description: Reference production-hardened flAPI configuration
+
+http-host: 127.0.0.1
+http-port: 8080
+
+# Cap inbound HTTP request bodies (1 MiB) before parsing or authentication.
+max-request-body-bytes: 1048576
+
+# Only honor X-Forwarded-For / X-Forwarded-Proto / X-Forwarded-Host from trusted proxies.
+http:
+  trusted-proxies:
+    - 10.0.0.0/8
+    - 127.0.0.1/32
+    - ::1/128
+
+# Explicit browser origin allow-list; reject requests carrying a disallowed Origin header.
+cors:
+  allow-origins:
+    - https://app.example.com
+  reject-disallowed-origins: true
+
+# Strict endpoint key validation rejects typos (e.g. `redact-column` vs `redact-columns`)
+# at load/validate time. Every `{{env.VAR}}` reference must match `environment-whitelist`.
+template:
+  path: ./sqls-hardened
+  strict-endpoint-keys: true
+  environment-whitelist:
+    - "JWT_SECRET"
+    - "OIDC_CLIENT_SECRET"
+    - "AWS_REGION"
+
+connections:
+  customers-parquet:
+    properties:
+      path: './data/customers.parquet'
+
+duckdb:
+  access_mode: READ_WRITE
+  allow-unsigned-extensions: false
+  threads: 4
+  max_memory: 2GB
+
+# Lock down filesystem/network access from SQL templates to the approved data directory.
+# Operators can also enforce a non-downgradable floor at process launch via
+# `--external-access-floor restricted` or `FLAPI_EXTERNAL_ACCESS_FLOOR=restricted`.
+duckdb-hardening:
+  external-access: restricted
+  allowed-directories:
+    - ./data
+
+# Global REST authentication (Bearer JWT with strict issuer, audience, and expiry checks).
+# NOTE: If JWT_SECRET is unset at runtime, flAPI fails closed and refuses all bearer tokens.
+auth:
+  enabled: true
+  type: bearer
+  jwt-secret: '{{env.JWT_SECRET}}'
+  jwt-issuer: flapi
+  allowed-audiences:
+    - flapi-api
+  require-exp: true
+
+# Alternative 1: OIDC authentication with provider preset and JWKS refresh cooldown:
+# auth:
+#   enabled: true
+#   type: oidc
+#   oidc:
+#     provider-type: keycloak
+#     issuer-url: https://idp.example.com/realms/analytics
+#     client-id: flapi-api
+#     allowed-audiences:
+#       - flapi-api
+#     verify-expiration: true
+#     clock-skew-seconds: 30
+#     jwks-cache-hours: 12
+#     jwks-cooldown-seconds: 60
+
+# Alternative 2: Basic auth users loaded & periodically rotated from AWS Secrets Manager:
+# auth:
+#   enabled: true
+#   type: basic
+#   from-aws-secretmanager:
+#     secret-name: flapi/prod/api-users
+#     region: '{{env.AWS_REGION}}'
+#     refresh: 5m
+
+# Global rate limiting keyed by authenticated principal (falling back to client IP).
+rate_limit:
+  enabled: true
+  max: 120
+  interval: 60
+  key: user-or-ip
+
+# Hardened MCP server configuration.
+mcp:
+  enabled: true
+  path: /mcp
+  # Refuse startup if any mcp-tool.description contains control chars or prompt-injection patterns.
+  strict-descriptions: true
+  sessions:
+    max-count: 500
+    idle-timeout-s: 1800
+  tasks:
+    workers: 2
+    queue-depth: 32
+    default-ttl-ms: 300000
+  auth:
+    enabled: true
+    type: bearer
+    jwt-secret: '{{env.JWT_SECRET}}'
+    jwt-issuer: flapi
+    allowed-audiences:
+      - flapi-mcp
+    require-exp: true

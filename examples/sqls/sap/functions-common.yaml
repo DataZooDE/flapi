@@ -17,4 +17,4 @@ cache:
   retention:
     keep-last-snapshots: 5
     max-snapshot-age: 14d
-  template-file: sap/functions_cache.sql 
+  template-file: functions_cache.sql

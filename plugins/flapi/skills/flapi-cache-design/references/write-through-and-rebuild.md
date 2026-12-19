@@ -1,7 +1,9 @@
 # Write-through: refresh the cache after a write
 
 The write endpoint gets its **own** `cache:` block naming the same table and
-populate template. After a successful POST/PUT/PATCH/DELETE flAPI re-runs that
+populate template (`cache.template-file` is **required** when `cache.enabled: true`
+on a write endpoint — omitting it is an enforced load/validation error so a refresh
+cannot run the write SQL). After a successful POST/PUT/PATCH/DELETE flAPI re-runs that
 populate SQL:
 
 - `invalidate-on-write: true`: synchronously, before it answers. The caller

@@ -55,7 +55,8 @@ Claude loads a skill when your request matches it. You do not have to invoke one
 ### MCP server
 
 The plugin registers a `flapi` MCP server at `$FLAPI_URL/mcp/jsonrpc` (default
-`http://localhost:8080`). It sends two headers:
+`http://localhost:8080`; flAPI serves MCP at `mcp.path`, default `/mcp`, with
+`/mcp/jsonrpc` always answered as an alias). It sends two headers:
 
 - `X-Config-Token: $FLAPI_CONFIG_SERVICE_TOKEN`, for the `flapi_*` config tools;
 - `Authorization: Bearer $FLAPI_MCP_TOKEN`, for `mcp.auth` (a JWT the server's

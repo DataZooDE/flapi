@@ -426,12 +426,12 @@ mcp:
   auth:
     enabled: true
     type: oidc
-    canonical-resource-uri: https://api.example.com/mcp/jsonrpc   # else derived from Host / X-Forwarded-*
+    canonical-resource-uri: https://api.example.com/mcp   # else derived from Host + mcp.path (/mcp); X-Forwarded-* honored only from http.trusted-proxies
     scopes-supported: [flapi.read]
     oidc:
       issuer-url: https://sso.example.com/realms/sales
       client-id: flapi-mcp
-      allowed-audiences: [https://api.example.com/mcp/jsonrpc]
+      allowed-audiences: [https://api.example.com/mcp]
 ```
 
 ## Config-service token
@@ -482,6 +482,8 @@ load error, `AUTH_UNKNOWN_TYPE`, see above.)
 | `AUTH_EMPTY_JWT_SECRET` | bearer endpoint, global block or `mcp.auth` with empty `jwt-secret`: fails closed, every token is refused |
 | `CORS_WILDCARD_WITH_AUTH` | `cors.allow-origins` empty or `"*"` while any auth is enabled |
 | `MCP_UNAUTHENTICATED_TOOLS` | `mcp.enabled` with tools and `mcp.auth.enabled: false` |
+| `MCP_BYPASSES_REST_AUTH_ROLES` | an MCP tool exposes a REST endpoint whose `auth.roles` is set while `mcp.auth.enabled: false` (MCP callers bypass the REST role check) |
+| `MCP_TOOL_NO_ALLOWED_ROLES` | `mcp.auth.enabled: true` and a tool has no `allowed-roles` (fails closed: refuses every caller with 403) |
 | `CREDENTIAL_TOO_SHORT_TO_REDACT` | a credential connection property under 4 chars: error detail is withheld |
 
 ## Canonical auth setup

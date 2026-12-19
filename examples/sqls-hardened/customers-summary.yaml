@@ -1,0 +1,51 @@
+# Hardened Customer Summary Endpoint (REST + MCP Tool)
+#
+# Used by `examples/flapi-hardened.yaml` (`template.strict-endpoint-keys: true`).
+# Demonstrates:
+#   - Inheriting top-level Bearer JWT auth (no local `auth:` override)
+#   - `mcp-tool.allowed-roles` (required when `mcp.auth.enabled: true`)
+#   - Response row cap, column redaction (`c_phone`), and per-tool rate limit
+#   - Prepared-statement binding (`{{ params.min_balance }}`)
+
+url-path: /customers/summary
+method: GET
+description: Return customer account summaries filtered by minimum balance and optional market segment
+
+request:
+  - field-name: min_balance
+    field-in: query
+    description: Minimum account balance (inclusive); defaults to 0
+    required: false
+    default: "0"
+    validators:
+      - type: double
+        min: -10000
+
+  - field-name: segment
+    field-in: query
+    description: Optional market segment filter
+    required: false
+    validators:
+      - type: enum
+        allowedValues: [AUTOMOBILE, BUILDING, FURNITURE, HOUSEHOLD, MACHINERY]
+
+template-source: customers-summary.sql
+connection:
+  - customers-parquet
+
+with-pagination: true
+
+mcp-tool:
+  name: hardened_customers_summary
+  description: Retrieve customer account summaries filtered by minimum balance and optional market segment.
+  allowed-roles:
+    - analyst
+    - admin
+  response:
+    max-rows: 100
+    redact-columns:
+      - c_phone
+  rate-limit:
+    enabled: true
+    max: 30
+    interval: 60

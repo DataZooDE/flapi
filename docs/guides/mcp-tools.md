@@ -5,7 +5,8 @@ have.
 
 Add an `mcp-tool:` block to an endpoint file and the endpoint becomes a tool. MCP
 (the Model Context Protocol) is the protocol agents such as Claude use to find tools and
-call them. flAPI serves it on the same port as the REST API, at `/mcp/jsonrpc`. You need
+call them. flAPI serves it on the same port as the REST API, at `mcp.path` (default `/mcp`,
+with `/mcp/jsonrpc` always answered as an alias). You need
 no second implementation and no second server.
 
 Read this guide before you connect an agent to real data. Agents use a tool well when its
@@ -128,9 +129,16 @@ laptop.
 **Adding files later.** flAPI reads `sqls/` at startup. When you add or edit a file by
 hand, restart the server (Ctrl-C, then start it again). If the server runs with
 `--config-service`, you can load the file without a restart:
-`flapii endpoints reload --file sqls/contacts.yaml`. Endpoints that are created or
-changed through the config service update `tools/list` at once. flAPI sends no
-`list_changed` notification, so clients must list the tools again to see a change.
+`flapii endpoints reload --file sqls/contacts.yaml`. Endpoints created, updated, deleted,
+or reloaded through the config service (or `Embedder::reloadEndpoints`) update `tools/list`,
+`resources/list`, and `prompts/list` at once. Over plain HTTP, flAPI advertises
+`listChanged: true` and pushes `notifications/tools/list_changed`,
+`notifications/resources/list_changed`, and `notifications/prompts/list_changed` to clients
+holding an SSE stream (`GET /mcp` or `GET /mcp/jsonrpc` with an RFC 9110
+`Accept: text/event-stream` header; `Accept: text/event-stream;q=0` or wildcard `*/*`
+without `text/event-stream` answers `405`). When TLS is enabled on flAPI directly, SSE push
+is gated off (`GET` returns `405` and `listChanged` is advertised as `false`), so clients
+behind native TLS re-list on their own.
 
 ## Call it
 
@@ -150,9 +158,14 @@ curl -s http://localhost:8080/mcp/health              # plain HTTP probe; report
 
 Tool inputs go under `arguments`, not `parameters`. A full client sends `initialize`
 first, and flAPI agrees on the highest protocol version that both sides support (the
-default is `2025-11-25`). flAPI returns an `Mcp-Session-Id` header, which a client may
-echo back. Nothing depends on the session, because authentication is checked on every
-request.
+default is `2025-11-25`). flAPI returns an `Mcp-Session-Id` header, which a client echoes
+back on subsequent requests. Authentication still runs on every request, while the session
+binds open SSE notification streams (`GET /mcp` / `GET /mcp/jsonrpc`), enforces `DELETE /mcp`
+(and `DELETE /mcp/jsonrpc`) session ownership (closing another principal's session returns
+`403` when `mcp.auth` is enabled), and remembers `io.modelcontextprotocol/ui` MCP App
+capability negotiation for `ui://` dashboard resources. Session capacity and expiry are
+controlled by `mcp.sessions.max-count` (default `1000`) and `mcp.sessions.idle-timeout-s`
+(default `1800`).
 
 The rest of this guide uses a small shell function for these calls. Define it in the
 second terminal:
@@ -389,7 +402,9 @@ mcp '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"customer_co
 # ... "c_phone":"<redacted>" ... "row_count":20
 ```
 
-`redact-columns` keeps the column, so the agent can see that it exists. `max-rows` stops the
+`redact-columns` keeps the column, so the agent can see that it exists. Response shaping
+preserves the SQL `SELECT` column order in serialized JSON rows rather than sorting keys
+alphabetically. `max-rows` stops the
 query within about one chunk of the cap (flAPI reads a 21st row only to say `truncated: true`), but a query that must see every
 row before its first one - `ORDER BY`, an aggregate - still does that work, so put a filter in
 front of a big sorted query.
@@ -512,7 +527,9 @@ mcp '{"jsonrpc":"2.0","id":1,"method":"prompts/get","params":{"name":"review_cus
 ```
 
 `prompts/get` substitutes the arguments and returns one user message. All prompt
-arguments are strings.
+arguments are strings. For prompt arguments and tool `enum` parameters, `completion/complete`
+returns matching suggestions under `completion.values` along with the pre-cap `completion.total`
+match count and `completion.hasMore`.
 
 ## Preview a call with `_dryRun`
 
@@ -529,7 +546,9 @@ The result holds `dry_run: true`, `tool_name`, `rendered_sql`, `bindings` and th
 section is a prepared-statement parameter, so it appears as `?` with its value in
 `bindings`. Values inside a `{{#...}}` section, like `id` here, are rendered into the SQL.
 Role checks, rate limits and validators all still apply, and credentials that the
-template interpolates are scrubbed from the preview. Use dry runs to see what an agent's
+template interpolates are scrubbed from the preview. Even on `async: true` tools or under
+the 2026-07-28 Tasks extension, `_dryRun: true` always runs inline and returns the preview
+directly without creating an async task. Use dry runs to see what an agent's
 arguments turn into, and to smoke-test every tool in CI.
 
 ## Protect it
@@ -867,10 +886,15 @@ never gets a session. On the modern path `ping` and `logging/setLevel` are gone
 - **Arguments without validators.** An unvalidated argument appears as a bare `string` in
   the schema, and nothing but your template stands between it and the SQL.
 - **`parameters` instead of `arguments`** in a hand-written `tools/call`.
-- **Waiting for `list_changed`.** flAPI never sends it. Clients must list the tools again.
+- **Waiting for `list_changed` without opening an SSE stream (or under native TLS).**
+  Over plain HTTP, clients must open `GET /mcp` (or `GET /mcp/jsonrpc`) with
+  `Accept: text/event-stream` to receive `notifications/{tools,resources,prompts}/list_changed`.
+  When flAPI terminates TLS directly, `listChanged` is `false` and `GET` returns `405`, so
+  clients must re-list on their own.
 
 ## Next
 
+- [Interactive MCP Apps & Dashboards](./mcp-apps.md): expose SQL-backed `ui://` dashboards over MCP
 - [Authentication](./authentication.md): users, password hashes, JWT
 - [Caching](./caching.md): serve agents from a cache table, not the warehouse
 - [Using flAPI with Claude Code](./claude-code.md): the plugin and the `flapi_*` config tools

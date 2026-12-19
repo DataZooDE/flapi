@@ -138,10 +138,11 @@ flapii schema get                                         # tables/columns that 
 Likely causes, by error text:
 - `Binder Error ... not found` / `Catalog Error: Table with name X does not exist`: wrong
   column/table, or a cache table queried before it was built.
-- `Parser Error`: the template rendered invalid SQL (an empty optional section, a quoted
-  `'{{ params.x }}'` that became `'?'`, a missing default).
+- `Parser Error`: the template rendered invalid SQL (an empty optional section, an
+  unquoted/unbalanced expression, or a missing default).
 - `Unable to open database` / `IO Error`: a connection path or remote source is wrong or
-  unreachable (SQLite `ATTACH` is lazy and fails on first use).
+  unreachable (a missing local SQLite file now fails fast at startup unless opened
+  `READ_WRITE` or created by schema statements in `init`).
 - `HTTP 403` / credentials errors from httpfs: cloud secrets missing (`flapi-setup`).
 
 Fix: correct the template (no reload needed for `.sql`), validate, re-test, reset the log

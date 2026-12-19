@@ -1,0 +1,20 @@
+# Sales & Customer Segment Overview Dashboard
+#
+# Discovered automatically from `examples/mcp-apps/dashboards/`.
+# Exposes:
+#   - Resource: flapi://dashboards/sales_overview (schema, tabs, panels, vars; never row data)
+#   - MCP App:  ui://flapi/dashboards/sales_overview (when client negotiates MCP Apps UI)
+#   - Tools:    open_dashboard, set_dashboard_view, dashboard_panel, render_dashboard_view
+
+dashboard:
+  id: sales_overview
+  source: sales_overview.sql
+  connection: [customers-parquet]
+  vars: [segment, min_balance]
+  max-rows: 500
+  timeout-s: 15
+  redact-columns: []
+  # Uncomment when `mcp.auth.enabled: true` to enforce per-dashboard RBAC across
+  # `resources/read`, `open_dashboard`, `set_dashboard_view`, `dashboard_panel`,
+  # and `render_dashboard_view`:
+  # allowed-roles: [analyst, admin]

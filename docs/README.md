@@ -46,10 +46,10 @@ New to flAPI? Start with [Getting started](./guides/getting-started.md).
 | Goal | Start here |
 |---|---|
 | Cache an expensive query | [guides/caching.md](./guides/caching.md) |
-| Choose full refresh vs incremental | [guides/caching.md#choosing-a-refresh-strategy](./guides/caching.md#choosing-a-refresh-strategy) |
+| Choose full refresh vs incremental | [guides/caching.md#3-choose-a-refresh-strategy](./guides/caching.md#3-choose-a-refresh-strategy) |
 | Handle deleted rows in an incremental cache | [guides/caching.md#deletes-in-merge-mode](./guides/caching.md#deletes-in-merge-mode) |
-| Rebuild a cache from scratch, or understand when it refreshes | [guides/caching.md#when-it-refreshes](./guides/caching.md#when-it-refreshes) |
-| Measure and shorten cache refresh time | [guides/caching.md#measuring-and-tuning-refresh-time](./guides/caching.md#measuring-and-tuning-refresh-time) |
+| Rebuild a cache from scratch, or understand when it refreshes | [guides/caching.md#2-when-it-refreshes](./guides/caching.md#2-when-it-refreshes) |
+| Measure and shorten cache refresh time | [guides/caching.md#6-measure-and-tune-refresh-time](./guides/caching.md#6-measure-and-tune-refresh-time) |
 | Understand cache snapshots and time travel | [guides/caching.md](./guides/caching.md) · [spec/components/caching.md](./spec/components/caching.md) |
 | Run on Cloud Run / scale-to-zero without loading data at startup | [guides/serverless.md](./guides/serverless.md) |
 
@@ -80,6 +80,7 @@ New to flAPI? Start with [Getting started](./guides/getting-started.md).
 | Goal | Start here |
 |---|---|
 | Ship one self-contained binary | [guides/self-packaging.md](./guides/self-packaging.md) |
+| Embed flAPI inside a C++ application | [guides/embedding.md](./guides/embedding.md) |
 | Run in Kubernetes, serverless or air-gapped | [OBSERVABILITY.md § 6](./OBSERVABILITY.md#6-deployment) |
 
 ---
@@ -116,6 +117,7 @@ something strange, or deciding whether a design will fit.
 | [spec/components/query-execution.md](./spec/components/query-execution.md) | Template rendering and DuckDB execution |
 | [spec/components/caching.md](./spec/components/caching.md) | DuckLake caching internals |
 | [spec/components/mcp-protocol.md](./spec/components/mcp-protocol.md) | MCP dispatch, sessions, SEP-414 trace context |
+| [spec/components/dashboards-contract.md](./spec/components/dashboards-contract.md) | Dashboards as MCP Apps, planner/linter contract, and fallback rendering |
 | [spec/components/security.md](./spec/components/security.md) | Auth, validation, and telemetry egress |
 | [spec/components/observability.md](./spec/components/observability.md) | Span tree, request context, capture tiers, exporters |
 

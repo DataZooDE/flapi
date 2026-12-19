@@ -119,6 +119,19 @@ Cache design is covered in `flapi-cache-design` and refresh tuning in `flapi-cac
 | `mcp.auth.*` | disabled | see `flapi-auth` / `flapi-mcp` |
 | `mcp.port`, `mcp.host` | – | **ignored with a warning**; MCP shares the HTTP port |
 
+## dashboards
+
+| Key | Default | Notes |
+|---|---|---|
+| `dashboards.ui-assets-dir` | – | local directory of built dashboard UI assets (auto-bundled by `flapi pack`) |
+| `dashboards.public-origin` | – | public origin URL for dashboard CSP / external asset links |
+
+## http
+
+| Key | Default | Notes |
+|---|---|---|
+| `http.trusted-proxies` | `[]` | IP/CIDR list of trusted reverse proxies; when set, `X-Forwarded-For` / `X-Forwarded-*` are honored from those hops for rate limiting, audit `client_ip`, and OAuth metadata |
+
 ## Security, limits, CORS, TLS
 
 | Key | Default | Notes |
@@ -160,4 +173,5 @@ enforce-https:
 | Key | Notes |
 |---|---|
 | `cache-schema` | fallback schema for cache tables; endpoint `cache.schema` (default `cache`) normally wins |
+| `cli` | client-side settings read by `flapii` when pointing `-c` at `flapi.yaml` (ignored by the server) |
 | `storage.cache.*` | caches REMOTE template files (`template.path` in s3://, gs://, az://, https://); with a local `template.path` this block has no effect and a load warning says so. Plain https needs a `manifest.txt` listing the endpoint YAMLs at the root of `template.path` |

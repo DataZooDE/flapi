@@ -22,14 +22,21 @@ becomes a route.
 
 ## Critical gotchas
 
-- **`{{ params.x }}` outside a section is a bound `?` parameter**, but only when
-  the field has a typed validator (`int`, `number`, `boolean`, `date`, `time`,
-  `string`, `enum`, `email`, `uuid`). Never quote it: `'{{ params.name }}'`
-  becomes the literal string `'?'`. Inside `{{#...}}...{{/...}}` it is NOT bound;
-  it is pasted in, HTML-escaped and unquoted.
-- **`{{{ params.x }}}` is raw text interpolation, everywhere.** Use it only for
-  values pinned by an `enum` or a strict `regex` (identifiers, sort columns, or
-  quoted literals inside sections).
+- **Typed `{{ params.x }}` and `{{{ params.x }}}` outside sections bind as `?`
+  parameters** when the field has a typed validator (`int`, `number`, `boolean`,
+  `date`, `time`, `string`, `enum`, `email`, `uuid`). Unquoted `{{ params.x }}` and
+  `{{{ params.x }}}` share site-safety checks: neither binds inside sections,
+  comments, unrewritten typed literals (`DATE '...'`), `AT (...)` time-travel
+  clauses, or non-value positions (`FROM`, `ORDER BY`). Unquoted `{{{ params.x }}}`
+  on an `enum` field stays raw for identifier/keyword slots (such as `ORDER BY`).
+  Inside a single-quoted SQL string literal outside sections, `'{{{ params.x }}}'`
+  IS bound as `?` (`bindLiteral` drops the quotes, and `'%{{{ params.x }}}%'`
+  becomes `('%' || ? || '%')`), whereas `'{{ params.x }}'` does **not** turn into
+  `'?'` — it stays unrewritten and `--validate-config` warns on HTML-escaping.
+- **Inside `{{#...}}...{{/...}}` sections nothing is bound**: values are pasted
+  in (`{{ }}` HTML-escaped, `{{{ }}}` raw). Keep section values to `int`, `number`,
+  `enum` or strict-`regex` fields, and use `'{{{ params.x }}}'` for quoted strings
+  there.
 - **Do not write `LIMIT`/`OFFSET` in a template.** `with-pagination` defaults to
   `true`, flAPI always wraps your query in `LIMIT <limit> OFFSET <offset>`
   (default `limit=100`), and an inner LIMIT corrupts `total_count` and makes
@@ -410,8 +417,9 @@ DELETE FROM notesdb.notes WHERE id = {{ params.id }}
 
 `{{include from f.yaml}}` / `{{include:key from f.yaml}}` (optionally `if env.VAR`) splice
 text before parsing, relative to the including file, without recursion. `{{env.VAR}}` works
-in any YAML value only when `VAR` matches `template.environment-whitelist`; `${VAR}` stays
-literal. Runnable example and the rules: [references/includes.md](references/includes.md).
+in any YAML value (including inside included files) only when `VAR` matches
+`template.environment-whitelist`; `${VAR}` stays literal and emits a startup/validation
+warning. Runnable example and the rules: [references/includes.md](references/includes.md).
 
 ## Per-endpoint rate limit
 
@@ -424,7 +432,10 @@ rate-limit:
 ```
 
 Buckets are per route and method. Over the limit: 429, `Retry-After`,
-`X-RateLimit-Limit/Remaining/Reset`; it is checked before auth and validation.
+`X-RateLimit-Limit/Remaining/Reset`. Rate limiting runs a pre-auth IP check (full
+limit for `key: ip`, and a `10×max` per-IP backstop for `key: user` / `user-or-ip`)
+before authentication, and enforces verified-principal (`user` / `user-or-ip`) limits
+after authentication (before validation and SQL execution).
 An endpoint with its own block (even `enabled: false`) ignores the global
 `rate_limit:` block in `flapi.yaml`, which applies to every other endpoint.
 

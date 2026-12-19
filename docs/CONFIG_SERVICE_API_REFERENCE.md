@@ -250,11 +250,11 @@ MCP-only tools and resources carry their `templateSource` and `connection` too.
 
 #### POST /api/v1/_config/endpoints
 
-Create a new endpoint. The body goes through the same loader as a YAML file on disk, so
+Create a new endpoint. Accepts `Content-Type: application/json` or `Content-Type: application/yaml` (raw YAML preserves comments and block formatting when persisted). The body goes through the same loader as a YAML file on disk, so
 `mcp-tool`, validators, `rate-limit`, `auth` and `cache` all survive. The endpoint is written to
-A file named after the url-path (`/orders` -> `orders.yaml`, `/a/b` -> `a_b.yaml`; an MCP-only endpoint after its name) in the templates directory
-and registered at once, including in MCP `tools/list`. An endpoint without an `auth:` block inherits
-the top-level `auth:`. `409` when that file exists, when a loaded endpoint has the same url-path and
+a file named after the url-path (`/orders` -> `orders.yaml`, `/a/b` -> `a_b.yaml`; an MCP-only endpoint after its name) in the templates directory
+and registered at once, including in MCP `tools/list`. An endpoint without an `auth:` block (or with `auth: null`) inherits
+the top-level `auth:`. For `auth.from-aws-secretmanager`, `secret-id` and `secret-key` must be `'{{env.VAR}}'` references; raw plaintext AWS credentials are refused with `400`. `409` when that file exists, when a loaded endpoint has the same url-path and
 method or the same MCP tool/resource/prompt name, or when any YAML file in the templates directory
 already declares them (loaded or not). In that last case the error names the file and says to load
 it with `POST /api/v1/_config/endpoints/reload-file` (`flapii endpoints reload --file <yaml>`)
@@ -291,14 +291,17 @@ Content-Type: application/json
   "endpoint": "REST endpoint: /orders",
   "slug": "-orders",
   "url-path": "/orders",
-  "file": "/srv/api/sqls/orders.yaml"
+  "file": "/srv/api/sqls/orders.yaml",
+  "warnings": []
 }
 ```
 
+When config loading produces non-fatal warnings (for example unknown endpoint keys when `template.strict-endpoint-keys` is `false`, or a missing `template-source` file), `warnings` lists them in the `201` response.
+
 | Status | When |
 |--------|------|
-| `201` | created and written to `file` |
-| `400` | invalid JSON, or the configuration does not parse: `{"error": "..."}` |
+| `201` | created and written to `file` (includes optional `warnings` array) |
+| `400` | invalid JSON/YAML, configuration does not parse, or plaintext AWS Secrets Manager credentials (`secret-id` / `secret-key` must use `{{env.VAR}}`): `{"error": "..."}` |
 | `409` | an endpoint with that path/name already exists (update it with PUT, or delete it first), or the server runs from a packed bundle |
 
 **CLI:** `flapii endpoints create -f endpoint.yaml`
@@ -340,15 +343,7 @@ Authorization: Bearer <token>
 
 #### PUT /api/v1/_config/endpoints/{slug}
 
-Update an endpoint configuration. The body is deep-merged onto the endpoint's YAML file and the
-result is re-parsed and written back, so you can send only the keys you change - `{"template-source":
-"customers-v2.sql"}` is a complete request; the url-path comes from `{slug}`. The file is patched
-as text: only the keys the request changes are rewritten, and comments, blank lines, key order and
-flow-style values elsewhere in the file are kept (an inline `# comment` after a changed one-line
-scalar is kept too). Comments *inside* a value that is replaced - a `request:` list whose
-contents change, for example - are lost with it. A file the patcher cannot handle line by line
-(document markers, quoted or complex keys) is re-emitted whole, which drops its comments; the
-result is always re-parsed and verified before it is written.
+Update an endpoint configuration. Accepts `Content-Type: application/json` (deep-merged onto the existing YAML file) or `Content-Type: application/yaml` (raw YAML replacement preserving comments and block formatting). With JSON, you can send only the keys you change — `{"template-source": "customers-v2.sql"}` is a complete request; the url-path comes from `{slug}`. Sending `"auth": null` (or YAML `auth: null`) cleanly clears the endpoint's own `auth:` block so it reverts to inheriting the global `auth:`. Plaintext AWS Secrets Manager credentials (`secret-id` / `secret-key` without `{{env.VAR}}`) are refused with `400`. The JSON patcher edits the file as text: only the keys the request changes are rewritten, and comments, blank lines, key order and flow-style values elsewhere in the file are kept (an inline `# comment` after a changed one-line scalar is kept too). Comments *inside* a value that is replaced — a `request:` list whose contents change, for example — are lost with it. A file the patcher cannot handle line by line (document markers, quoted or complex keys) is re-emitted whole, which drops its comments; the result is always re-parsed and verified before it is written.
 
 **Request:**
 ```http
@@ -397,7 +392,7 @@ DELETE /api/v1/_config/endpoints/-customers HTTP/1.1
 Authorization: Bearer <token>
 ```
 
-Unregisters the endpoint and removes its YAML file.
+Unregisters the endpoint, removes its YAML file, and removes its `.sql` template file if no other endpoint references it. Any `.sql` file still referenced by another loaded endpoint **or by an unloaded YAML file under `template.path`** is preserved on disk.
 
 **Response (200):**
 ```json
@@ -485,10 +480,13 @@ The reload replaces the endpoint(s) loaded **from that endpoint's file**. It use
 endpoint with the same url-path, so reloading the `POST /orders` file overwrote `GET /orders` and
 answered 200 with the POST change not applied. Use `?method=` when the path is shared.
 
-Every endpoint change (create, update, delete, reload; over REST or the `flapi_*` MCP tools)
+Every endpoint or dashboard change (create, update, delete, reload; over REST or the `flapi_*` MCP tools)
 rebuilds the MCP `tools/list`, `resources/list` and `prompts/list` at once. Pagination cursors issued
-before the change are rejected. No `notifications/list_changed` is sent (`listChanged` stays `false`),
-so MCP clients see the change on their next list call.
+before the change are rejected. Over plain HTTP, connected MCP SSE clients (`GET /mcp` or
+`GET /mcp/jsonrpc` with `Accept: text/event-stream`) receive `notifications/tools/list_changed`,
+`notifications/resources/list_changed`, and `notifications/prompts/list_changed` pushes (`listChanged`
+is `true`). Under direct TLS (`enforce-https.enabled: true`), SSE streaming is disabled (`listChanged`
+is `false`), so MCP clients see changes on their next list call.
 
 **CLI:** `flapii endpoints reload /customers [--method POST]`
 
@@ -1228,7 +1226,9 @@ Retrieve database schema information.
 | `tables` | boolean | Return only the table list (tables, not views) |
 | `connections` | boolean | Return the connections `flapi.yaml` declares |
 | `format` | string | `completion` for flattened format |
-| `connection` | string | Filter by database name (an attached database named like the connection) |
+| `connection` | string | Filter by connection / attached database name |
+| `database` | string | Filter by DuckDB database/catalog name |
+| `table` | string | Filter to a specific table name |
 
 **Request:**
 ```http
@@ -1273,7 +1273,7 @@ Authorization: Bearer <token>
 {"connections": [{"name": "customers", "type": "parquet", "status": "configured"}]}
 ```
 
-A failing introspection query answers `500` with the reason.
+When no tables match (or the database has no tables yet), `GET /api/v1/_config/schema` returns an empty JSON object `{}` (and `?tables=true` returns `{"tables": []}`). A failing introspection query answers `500` with the reason.
 
 **CLI:** `flapii schema get [--connection <name>] [--table <name>]`, `flapii schema tables`,
 `flapii schema connections`
@@ -1288,7 +1288,15 @@ Refresh the cached schema information.
 ```http
 POST /api/v1/_config/schema/refresh HTTP/1.1
 Authorization: Bearer <token>
+Content-Type: application/json
+
+{
+  "connection": "postgres-db",
+  "force": true
+}
 ```
+
+Both `connection` (optional string) and `force` (optional boolean) are optional; an empty body or `{}` refreshes all connections.
 
 **Response (200):**
 ```json
@@ -1533,6 +1541,8 @@ X-Config-Token: your-token
 }
 ```
 
+**Response (503):** returned when auth secrets refresh is not available on this server (`{"error": "Auth secrets refresh is not available"}`) or when the database has been invalidated (`database_invalidated`).
+
 > **Implementation:** `src/config_service.cpp`, `src/auth_middleware.cpp` | **Tests:** `test/integration/test_auth_secretsmanager.py`
 
 ---
@@ -1614,7 +1624,7 @@ flapii --version
 |--------|-------|------|---------|-------------|
 | `--config` | `-c` | string | - | Path to flapi.yaml configuration file |
 | `--base-url` | `-u` | string | - | Base URL of the flapi server |
-| `--auth-token` | - | string | - | Bearer token for authentication |
+| `--auth-token` | - | string | - | Bearer token for authentication (takes precedence over `FLAPI_CONFIG_SERVICE_TOKEN` and `FLAPI_TOKEN`; `--config-service-token` / `-t` takes highest precedence) |
 | `--config-service-token` | `-t` | string | - | Config service authentication token |
 | `--timeout` | - | number | - | Request timeout in seconds |
 | `--retries` | - | number | - | Number of retries for failed requests |
@@ -1721,7 +1731,9 @@ flapii project init --force
 |--------|-------------|
 | `--force` | Overwrite existing files |
 | `--skip-validation` | Skip config validation after setup |
-| `--no-examples` | Create minimal structure |
+| `--no-examples` | Create minimal structure (directories and `flapi.yaml` only) |
+
+When `[project-name]` is omitted (or `.`), `project-name` defaults to the resolved directory basename (falling back to `my-flapi-project`). The generated `flapi.yaml` includes a `cli:` metadata block. Exit codes: `0` on success, `1` if post-init validation fails, and `3` if the supplied project name is invalid.
 
 **Creates:**
 ```
@@ -1778,9 +1790,11 @@ cat endpoint.json | flapii endpoints create --stdin
 
 | Option | Short | Description |
 |--------|-------|-------------|
-| `--file` | `-f` | JSON/YAML file with endpoint config |
+| `--file` | `-f` | JSON/YAML file with endpoint config (YAML files are uploaded with `Content-Type: application/yaml` to preserve comments and formatting) |
 | `--stdin` | - | Read config from stdin |
 | `--allow-missing-template` | - | Allow creation when `template-source` does not exist yet |
+
+By default, if the server reports a missing-template warning after creation, `flapii endpoints create` rolls back the created endpoint and exits non-zero unless `--allow-missing-template` is passed.
 
 ---
 
@@ -2015,6 +2029,27 @@ Prints the server's answer (`status`, `duration_ms`, `files_rewritten` when Duck
 
 ---
 
+#### cache gc
+
+Apply a cache's retention policy now (`POST /api/v1/_config/endpoints/{slug}/cache/gc`) to expire old snapshots and delete unreferenced files.
+
+```bash
+flapii cache gc /customers
+flapii cache gc /orders --method GET
+```
+
+---
+
+#### cache drop-table
+
+Drop an unused DuckLake cache table (`POST /api/v1/_config/cache/drop-table`) and clean up its unreferenced snapshots and files.
+
+```bash
+flapii cache drop-table old.customers_cache
+```
+
+---
+
 #### schema get
 
 Get database schema.
@@ -2065,6 +2100,8 @@ List tables.
 flapii schema tables
 flapii schema tables --connection postgres-db
 ```
+
+In table output mode, prints `"No tables found"` when the server returns an empty `tables` array.
 
 ---
 

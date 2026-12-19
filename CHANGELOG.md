@@ -92,7 +92,7 @@ All notable changes to flAPI are documented here. Versions follow `vYY.MM.DD` (t
   `McpCallOutcome`, principal, timing, row count, and status) and `mcp_auth_failed` (reporting
   Layer-1 authentication refusals) for embedded host observability.
 - **AWS Secrets Manager rotation and runtime reload (`#257`).** Added periodic `refresh:` secret
-  rotation, `POST /api/v1/_config/secrets/refresh`, and config-service reload support for updated
+  rotation, `POST /api/v1/_config/auth/secrets/refresh`, and config-service reload support for updated
   credentials.
 - **Trusted reverse-proxy IP resolution (`#279`).** Added `http.trusted-proxies` CIDR/IP matching
   with right-most untrusted `X-Forwarded-For` extraction for rate limiting and audit `client_ip`.
@@ -194,8 +194,19 @@ All notable changes to flAPI are documented here. Versions follow `vYY.MM.DD` (t
   `FLAPI_EXTERNAL_ACCESS_FLOOR` / `--external-access-floor` process floor enforcement and refused
   RFC 3986 userinfo (`user:pass@host`) in config/remote paths under restricted external access.
 - **Log injection and restricted SQL bypass hardening (`#259`).** Quoted interpolated error values
-  in server logs and refused `SET VARIABLE` / `EXECUTE write_log` bypasses when external access is
-  restricted.
+  in server logs, escaped C0/ANSI control characters, `DEL`, Unicode line separators (`U+0085`,
+  `U+2028`, `U+2029`), and delimiter-preceded correlation keys in `FlapiLogHandler`/`quoteLogText`,
+  and expanded `write_log()` AST blocking across `COPY` options, `CREATE TABLE`/`INDEX`/`SCHEMA`/
+  `TYPE`, `MACRO` defaults, and `ALTER` statements alongside `SET VARIABLE`/`EXECUTE` checks when
+  external access is restricted.
+- **Auth, OIDC, AWS Secrets Manager, and Dashboard hardening.** Shared REST/MCP Basic, Bearer, and
+  OIDC verification so MCP Basic also performs constant-time dummy PBKDF2 work on unknown users;
+  enforced OIDC `nbf` and future-`iat` checks (with clock-skew tolerance), rejected empty `sub`, and
+  fell back to `sub` when `username-claim` is empty; tightened `AwsHelper` loopback/endpoint
+  validation (authority boundaries and leading whitespace) and evicted removed/modified Secrets
+  Manager entries on refresh; hardened dashboard SVG sanitization, `postMessage` bridge, origin/CSP
+  headers, CAS reload swaps, and deny-by-default dashboard RBAC filtering in `tools/list` and
+  `resources/list`.
 - The JWKS load logs each skipped key and why at WARNING and the loaded keys at INFO; a refusal for
   a missing key says it may have been skipped at load.
 - The first OIDC requests no longer race on the discovery document (#289).
@@ -251,6 +262,14 @@ All notable changes to flAPI are documented here. Versions follow `vYY.MM.DD` (t
   in `LICENSE` to four years (`#270`), honoured `operation.type: Read` and single-statement
   `returns-data: true` queries on `POST`/write routes (`#271`), and rejected write endpoints with
   `cache.enabled: true` missing `cache.template-file` (`#276`).
+- **Core SQL, config-service, MCP SSE, and CLI bug fixes.** Added `MERGE ... RETURNING` support;
+  treated `auth: null` as absent/inherited on load and cleared endpoint auth cleanly on config-service
+  updates; restricted POST-read pagination `next` links to URL-encoded query parameters and returned
+  `400` on malformed JSON bodies; preserved `.sql` templates referenced by unloaded YAMLs on
+  `DELETE`; added SQLite `file:` URI startup validation; implemented RFC 9110 `Accept` media-range
+  and `q`-value parsing on MCP SSE `GET` (rejecting `q=0` and `*/*` with `405`); ignored `#` inside
+  YAML block scalars during `${VAR}` warning scans; and printed `"No tables found"` in
+  `flapii schema tables` when the server returns an empty array.
 
 ### Upgrade notes
 

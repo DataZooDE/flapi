@@ -184,8 +184,11 @@ Trim `duckdb.default-extensions` to what your endpoints use.
   been in flight longer than `stall-timeout-s`; it is `200` (`ready`, or
   `degraded` for a stale or unbuilt cache) otherwise. See
   [CLI_REFERENCE § 6](../CLI_REFERENCE.md#6-runtime-health-endpoints).
-- **CI:** `flapi --validate-config` never opens the database. To smoke-test
-  the real server without touching data, start it with `--no-cache-warmup`.
+- **CI:** for ordinary REST/MCP configs, `flapi --validate-config` never opens
+  the database (when `dashboard:` configs or `dashboards.ui-assets-dir` are
+  configured, it initializes DuckDB to lint/plan the dashboard SQL and check the
+  renderer manifest). To smoke-test the real server without touching data, start
+  it with `--no-cache-warmup`.
   `/health` then answers `200` with `status: degraded` and lists the unbuilt
   caches. After `terraform apply`, check the live revision.
 

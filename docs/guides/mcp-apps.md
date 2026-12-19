@@ -55,7 +55,7 @@ Assets are served read-only at `GET /ui-assets/<version>/<asset_path>` with path
 
 ### Single-Binary Packaging (`flapi pack`)
 
-`flapi pack --in ./my-project --out ./flapi-dashboards` embeds both `dashboards/` and configured `ui-assets` into the self-contained binary while refusing secrets such as `.env`, `secrets/*`, `*.pem`, and `*.key` by default (`--exclude .env` omits dotenv files when needed). At runtime, `/ui-assets/<version>/...`, `flapi://dashboards/<id>`, `ui://flapi/dashboards/<id>`, and all four dashboard tools run directly from memory with no filesystem dependency.
+`flapi pack --in ./my-project --out ./flapi-dashboards` automatically bundles `dashboards/` and any configured `dashboards.ui-assets-dir` (including an external directory outside `--in`, mapped under `ui-assets/` inside the archive) while refusing symlinks and secrets such as `.env`, `secrets/*`, `*.pem`, and `*.key` by default (`--exclude .env` omits dotenv files when needed). At runtime, `/ui-assets/<version>/...`, `flapi://dashboards/<id>`, `ui://flapi/dashboards/<id>`, and all four dashboard tools run directly from memory with no filesystem dependency.
 
 ---
 
@@ -63,9 +63,9 @@ Assets are served read-only at `GET /ui-assets/<version>/<asset_path>` with path
 
 | Surface | Availability | Behavior |
 |---|---|---|
-| `flapi://dashboards/<id>` | Always in `resources/list` | Describing JSON: `{id, tabs, panels (name, title, subtitle, roles), vars, view_schema, model_context_schema}`. Never exposes SQL or row data. |
-| `ui://flapi/dashboards/<id>` | `resources/list` when client negotiates `io.modelcontextprotocol/ui` (`text/html;profile=mcp-app`) | Self-hosted HTML shell with strict self-origin `_meta.ui.csp` (`resourceDomains`, `connectDomains`). |
-| `open_dashboard(dashboard, view?)` | `tools/list` | Validates RBAC + optional initial `view`; returns `{dashboard, view, title, tabs}` and `_meta.ui.resourceUri`. |
+| `flapi://dashboards/<id>` | In `resources/list` (filtered per caller by `dashboard.allowed-roles`) | Describing JSON: `{id, tabs, panels (name, title, subtitle, roles), vars, view_schema, model_context_schema}`. Never exposes SQL or row data. |
+| `ui://flapi/dashboards/<id>` | In `resources/list` when client negotiates `io.modelcontextprotocol/ui` (`text/html;profile=mcp-app`) and passes `dashboard.allowed-roles` | Self-hosted HTML shell with strict self-origin `_meta.ui.csp` (`resourceDomains`, `connectDomains`). |
+| `open_dashboard(dashboard, view?)` | `tools/list` (description lists only dashboards allowed for the caller's roles) | Validates RBAC + optional initial `view`; returns `{dashboard, view, title, tabs}` and `_meta.ui.resourceUri`. |
 | `set_dashboard_view(dashboard, view)` | `tools/list` | Stateless `{tab, vars, selection}` validator/normalizer; emits normalized view + `_meta.ui.resourceUri`. |
 | `dashboard_panel(dashboard, panel, view?, page?)` | `tools/list` | Runs panel SQL on an isolated DuckDB connection with `setup_sql`, typed `SET VARIABLE`, column redaction, and `max-rows`. |
 | `render_dashboard_view(dashboard, view?)` | `tools/list` | Wasm-blocked fallback renderer returning sanitized SVG (`svg`) + pre-executed redacted `table_panels`. |

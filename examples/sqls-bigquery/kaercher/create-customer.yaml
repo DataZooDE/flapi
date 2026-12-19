@@ -4,7 +4,6 @@ method: POST
 request:
   - field-name: name
     field-in: body
-    field-type: string
     required: true
     validators:
       - type: string

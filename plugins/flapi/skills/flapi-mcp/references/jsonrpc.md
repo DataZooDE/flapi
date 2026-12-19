@@ -1,7 +1,7 @@
 # flAPI MCP over JSON-RPC: reference
 
-All calls are `POST /mcp/jsonrpc` with `Content-Type: application/json`, on the HTTP port.
-`GET /mcp/jsonrpc` is `405`. `GET /mcp/health` is a plain JSON health document.
+All calls are `POST /mcp` (or `POST /mcp/jsonrpc`) with `Content-Type: application/json`, on the HTTP port.
+`GET /mcp` and `GET /mcp/jsonrpc` with an RFC 9110 `Accept: text/event-stream` header (`q>0`, not `*/*`) return a `200` SSE stream over plain HTTP delivering `notifications/{tools,resources,prompts}/list_changed`; without a valid SSE `Accept` header, or when TLS (`enforce-https`) is enabled, `GET` returns `405`. `GET /mcp/health` is a plain JSON health document.
 
 ## Two protocol eras on one endpoint
 
@@ -9,7 +9,7 @@ All calls are `POST /mcp/jsonrpc` with `Content-Type: application/json`, on the 
 |---|---|---|
 | Selected by | anything else | `params._meta["io.modelcontextprotocol/protocolVersion"]` present |
 | Handshake | `initialize` (protocol `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`) | `server/discover` (public, no auth) |
-| Sessions | `Mcp-Session-Id` minted on first call, optional to send back | none, inbound header ignored |
+| Sessions | `Mcp-Session-Id` minted on `initialize` (not arbitrary first calls); binds SSE streams, `DELETE` ownership, and `io.modelcontextprotocol/ui` capabilities (`mcp.sessions.max-count` / `idle-timeout-s`) | none, inbound header ignored |
 | `ping`, `logging/setLevel` | yes | removed (`-32601`) |
 | Async tasks | never (async tools run synchronously) | yes, if the client declares the tasks extension |
 | Extra headers | none | `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name` must mirror the body, else `-32020`, HTTP 400 |
@@ -59,9 +59,9 @@ curl -s $B -H 'Content-Type: application/json' \
 | MCP auth on, no credentials | 401 + `WWW-Authenticate` | `-32000` `Authentication required for method: tools/call` |
 | MCP auth on, credentials refused (bad/expired JWT, wrong password) | 401 + `WWW-Authenticate` | `-32000` `The credentials sent were not accepted.` |
 | Caller lacks the tool's `allowed-roles` | 403 (`insufficient_scope`) | `-32000` `Permission denied: ...` |
-| `flapi_*` tool without the config-service token (`X-Config-Token` or `Authorization: Bearer`) | 200 | `-32603` `Tool execution failed: Authentication required for tool: flapi_x` |
-| `flapi_*` tool with a wrong token | 200 | `-32603` `Tool execution failed: Authentication validation failed: Invalid authentication token` |
-| Per-tool rate limit exceeded | 200 | JSON-RPC error, like the RBAC denial |
+| `flapi_*` tool without the config-service token (`X-Config-Token` or `Authorization: Bearer`) | 200 | `-32001` `Authentication required for tool: flapi_x` |
+| `flapi_*` tool with a wrong token | 200 | `-32001` `Authentication validation failed: Invalid authentication token` |
+| Per-tool rate limit exceeded | 200 | `result.isError: true` tool result (not a JSON-RPC error) |
 | Notification (no `id`) | 202, empty body | none |
 
 ## Results

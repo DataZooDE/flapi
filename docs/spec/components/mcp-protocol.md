@@ -4,11 +4,12 @@ This document describes the Model Context Protocol (MCP) server implementation i
 
 ## Overview
 
-flAPI implements MCP to expose endpoints as AI-consumable tools:
-- JSON-RPC 2.0 transport over HTTP
-- Tools, Resources, and Prompts primitives
-- Session management for stateful interactions
-- Authentication via Bearer tokens or OIDC
+flAPI implements a dual-era MCP server (`2026-07-28` stateless modern era and `2024-11-05`…`2025-11-25` legacy session era) to expose endpoints and dashboards to AI clients:
+- JSON-RPC 2.0 over HTTP at `mcp.path` (default `/mcp`) and always at the `/mcp/jsonrpc` alias
+- Plain-HTTP SSE notification stream (`GET /mcp` and `GET /mcp/jsonrpc` with `Accept: text/event-stream`) pushing `notifications/*/list_changed`
+- Tools, Resources (including URI templates), Prompts, background MCP Tasks (`async: true`), and Dashboards as MCP Apps (`ui://flapi/dashboards/<id>`)
+- Authentication via Basic, Bearer/JWT, or OIDC plus RFC 9728 OAuth Protected Resource discovery (`/.well-known/oauth-protected-resource`)
+- Embedder host hooks (`authorize_mcp_call`, `host_authorizes_mcp_calls`, `mcp_list_filter`, `mcp_task_hooks`, `mcp_call_finished`, `mcp_auth_failed`)
 
 ## Architecture
 
@@ -54,12 +55,15 @@ graph TB
 ### Route Registration
 
 ```cpp
-void registerRoutes(crow::App<...>& app, int port) {
-    // Main JSON-RPC endpoint
-    CROW_ROUTE(app, "/mcp").methods("POST"_method)
-        ([this](const crow::request& req) {
-            return handleMCPRequest(req);
-        });
+void registerRoutes(FlapiApp& app, int port) {
+    // Primary MCP path (`mcp.path`, default "/mcp") and always "/mcp/jsonrpc" alias:
+    // POST (JSON-RPC), GET (plain-HTTP SSE listChanged stream), DELETE (close session)
+    CROW_ROUTE(app, mcp_path).methods("POST"_method, "GET"_method, "DELETE"_method)
+        ([this](const crow::request& req) { return handleMCPRequest(req); });
+
+    // OAuth 2.0 Protected Resource Metadata (RFC 9728; names mcp.path unless canonical-resource-uri is set)
+    CROW_ROUTE(app, "/.well-known/oauth-protected-resource").methods("GET"_method)
+        ([this](const crow::request& req) { return handleOAuthProtectedResource(req); });
 
     // Health check
     CROW_ROUTE(app, "/mcp/health").methods("GET"_method)
@@ -73,30 +77,51 @@ void registerRoutes(crow::App<...>& app, int port) {
 
 ```cpp
 crow::response handleMCPRequest(const crow::request& req) {
-    // 1. Parse JSON-RPC request
+    // 1. Parse single JSON-RPC object (batches/arrays rejected with HTTP 400 / -32600)
     auto mcp_request = parseMCPRequest(req);
     if (!mcp_request) {
         return createJsonRpcErrorResponse("-32700", "Parse error");
     }
 
-    // 2. Validate authentication
+    // 2. Validate authentication (shared REST/MCP Basic/Bearer/OIDC helpers; fires mcp_auth_failed on 401)
     if (!auth_handler_->validateAuth(req)) {
         return createJsonRpcErrorResponse("-32001", "Authentication failed");
     }
 
-    // 3. Get or create session
+    // 3. Session lookup: stateless 2026-07-28 ignores Mcp-Session-Id; on the legacy path,
+    //    ONLY `initialize` creates a session (capped by mcp.sessions.max-count / idle-timeout-s).
     auto session_id = extractSessionIdFromRequest(req);
-    if (!session_id) {
-        session_id = session_manager_->createSession();
-    }
 
-    // 4. Dispatch to handler
+    // 4. Pin live endpoint/dashboard snapshot, run host authorize_mcp_call / RBAC, dispatch
     auto response = dispatchMCPRequest(*mcp_request, req);
 
-    // 5. Return JSON-RPC response
+    // 5. Return JSON-RPC response (and invoke Embedder::Options::mcp_call_finished)
     return createJsonRpcResponse(*mcp_request, response, session_id);
 }
 ```
+
+### SSE Transport (`GET /mcp` and `GET /mcp/jsonrpc`)
+
+Over plain HTTP, clients may hold a Server-Sent Events stream for `notifications/tools/list_changed`, `notifications/resources/list_changed`, and `notifications/prompts/list_changed`:
+- **RFC 9110 `Accept` parsing:** requires exact media type `text/event-stream` with `q > 0`; wildcards (`*/*`), `q=0` (`q=0.0`/`0.000`), and non-exact types return `405`.
+- **Direct TLS:** when `enforce-https.enabled: true`, `GET` returns `405` before auth/session side effects and `initialize` advertises `listChanged: false`.
+- **Auth & session binding:** enforces MCP auth (`401`) and, when `Mcp-Session-Id` is sent, checks session existence (`404`) and principal ownership (`403`). Bounded outbox per subscriber coalesces overflow; session eviction/expiry and `SIGTERM` close streams cleanly.
+
+### Dual-Era MCP `2026-07-28` & Tasks
+
+Requests carrying `params._meta["io.modelcontextprotocol/protocolVersion"]` take the stateless `2026-07-28` path: `server/discover` replaces `initialize`, no `Mcp-Session-Id` is minted, `request[].mcp-header` emits `x-mcp-header` in tool schemas, and `async: true` tools execute via `MCPTaskManager` (`tasks/get`, `tasks/result`, `tasks/list`, `tasks/cancel`, persisted in `flapi_mcp_tasks` unless `Embedder::Options::persist_mcp_tasks = false`).
+
+### Dashboards as MCP Apps
+
+When `dashboard:` YAML files are loaded (see [dashboards-contract.md](./dashboards-contract.md)), flAPI exposes `flapi://dashboards/<id>` (describing JSON), `ui://flapi/dashboards/<id>` (`text/html;profile=mcp-app`, negotiated via `capabilities.extensions["io.modelcontextprotocol/ui"]`), versioned static assets under `/ui-assets/<version>/...`, and the four dashboard tools (`dashboard_panel`, `open_dashboard`, `set_dashboard_view`, `render_dashboard_view`). When `mcp.auth.enabled: true`, dashboards enforce deny-by-default `dashboard.allowed-roles` and filter both `tools/list` and `resources/list` per caller.
+
+### Embedder MCP Hooks
+
+When embedded via `flapi::Embedder` (`src/include/embedder.hpp`), the host can customize MCP behavior via `Embedder::Options`:
+- `authorize_mcp_call` (and `host_authorizes_mcp_calls` to replace flAPI's `allowed-roles` checks)
+- `mcp_list_filter` (per-caller filtering on `tools/list`, `resources/list`, `resources/templates/list`, `prompts/list`)
+- `mcp_task_hooks` (`around` worker wrapper and `on_cancel` status message hook)
+- `mcp_call_finished` and `mcp_auth_failed` (host audit/observability callbacks)
 
 ### Method Dispatch
 
@@ -151,27 +176,30 @@ Protocol handshake and capability negotiation:
   "result": {
     "protocolVersion": "2024-11-05",
     "capabilities": {
-      "tools": { "listChanged": false },
-      "resources": { "listChanged": false },
-      "prompts": { "listChanged": false }
+      "tools": { "listChanged": true },
+      "resources": { "subscribe": false, "listChanged": true },
+      "prompts": { "listChanged": true }
     },
     "serverInfo": {
       "name": "flapi-mcp-server",
-      "version": "0.1.0"
+      "version": "<FLAPI_VERSION>"
     }
   },
   "id": 1
 }
 ```
 
+(When direct TLS is enabled via `enforce-https.enabled: true`, SSE is disabled and `listChanged` is advertised as `false`.)
+
 ### tools/list
 
-Lists available tools derived from endpoint configurations. The tool, resource
-and prompt lists are rebuilt on every endpoint change (create, update, delete or
-reload, through the REST config service or the `flapi_*` tools), so they never
-lag the loaded configuration; cursors issued before a change are rejected.
-`listChanged` stays `false`: no notification is sent. Property types and typed
-`default` values come from the field's validators.
+Lists available tools derived from endpoint and dashboard configurations. The tool, resource
+and prompt lists are rebuilt on every endpoint or dashboard change (create, update, delete or
+reload, through the REST config service, `Embedder::reloadEndpoints()`, or the `flapi_*` tools),
+so they never lag the loaded configuration; cursors issued before a change are rejected.
+Over plain HTTP, `listChanged` is `true` and connected SSE subscribers receive
+`notifications/tools/list_changed` (or the resources/prompts equivalent); under direct TLS,
+`listChanged` is `false`. Property types and typed `default` values come from the field's validators.
 
 ```json
 // Response
@@ -352,11 +380,12 @@ struct MCPSession {
 ```yaml
 mcp:
   enabled: true
+  path: /mcp               # default /mcp; /mcp/jsonrpc always answers as an alias
   auth:
     enabled: true
     type: bearer           # or "basic", "oidc"
-    jwt_secret: '{{env.JWT_SECRET}}'
-    jwt_issuer: flapi
+    jwt-secret: '{{env.JWT_SECRET}}'
+    jwt-issuer: flapi
     methods:
       tools/call:
         required: true
@@ -410,7 +439,7 @@ mcp:
   instructions: |
     This MCP server provides access to customer data.
     Use the get_customers tool to query the database.
-  instructions_file: ./mcp_instructions.md  # Alternative
+  instructions-file: ./mcp_instructions.md  # Alternative
   auth:
     enabled: true
     type: bearer
@@ -472,9 +501,11 @@ flAPI also enforces that the `MCP-Protocol-Version` header matches
 
 **One call, one span.** A `tools/call` produces a single SERVER span named
 `tools/call <tool>`, carrying both the `http.*` and the `mcp.*`/`gen_ai.*`
-attribute sets — not a `POST /mcp/jsonrpc` span with a child. This holds only
-because there is strictly one JSON-RPC call per HTTP request; batching or SSE
-would break it, and both are currently rejected.
+attribute sets — not a `POST /mcp` span with a child. This holds for `POST`
+JSON-RPC requests (one call per HTTP request; JSON-RPC batches are rejected with
+HTTP 400 / `-32600`). For the plain-HTTP `GET` SSE stream, the handshake span
+ends as soon as the stream opens and `RequestContextScope` is re-activated on
+IO-thread close.
 
 **One call, one audit line.** The tool handler sets `audit_suppressed` so the
 HTTP middleware does not also write one and report the same work twice under two
