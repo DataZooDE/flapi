@@ -30,6 +30,7 @@
 
 #include "sql_template_processor.hpp"
 #include "sql_utils.hpp"
+#include "auth_params.hpp"
 #include "database_manager.hpp"
 #include "redaction.hpp"
 #include "database_health.hpp"
@@ -2442,7 +2443,7 @@ bool ShouldIncludeInNextLink(const std::string& key, const EndpointConfig* endpo
     if (key == "offset") {
         return false;
     }
-    if (key.rfind("__auth_", 0) == 0) {
+    if (::flapi::isReservedAuthKey(key)) {
         return false;
     }
     if (endpoint != nullptr) {

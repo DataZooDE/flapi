@@ -4,9 +4,11 @@
 #include <chrono>
 #include <stdexcept>
 #include <string>
+#ifndef _WIN32
 #include <sys/wait.h>
-#include <thread>
 #include <unistd.h>
+#endif
+#include <thread>
 #include <vector>
 
 #include "mcp_task_manager.hpp"
@@ -330,11 +332,11 @@ TEST_CASE("MCPTaskManager: submit racing with shutdown does not enqueue after st
 
 TEST_CASE("MCPTaskManager: terminal TTL is measured from finished_at, not created_at (V-12)", "[mcp][tasks]") {
     MCPTaskManager m(1, 16);
-    // Task takes 120ms to run, with ttl_ms = 80ms.
-    // Previously created_at was > 120ms old on completion, so it expired immediately!
-    auto id = m.submit("slow_short_ttl", "alice", /*ttl_ms=*/80, 100,
+    // Task takes 300ms to run, with ttl_ms = 250ms.
+    // Previously created_at was > 250ms old on completion, so it expired immediately!
+    auto id = m.submit("slow_short_ttl", "alice", /*ttl_ms=*/250, 100,
                        [](const std::atomic<bool>&, const MCPTaskManager::SetInterrupt&) {
-                           std::this_thread::sleep_for(std::chrono::milliseconds(120));
+                           std::this_thread::sleep_for(std::chrono::milliseconds(300));
                            return std::string("{\"done\":true}");
                        });
     REQUIRE_FALSE(id.empty());
@@ -345,12 +347,13 @@ TEST_CASE("MCPTaskManager: terminal TTL is measured from finished_at, not create
     REQUIRE(m.get(id, "alice", t, found));
     CHECK(t.result_json == "{\"done\":true}");
 
-    // Now wait > 80ms after completion and confirm it DOES expire.
-    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    // Now wait > 250ms after completion and confirm it DOES expire.
+    std::this_thread::sleep_for(std::chrono::milliseconds(350));
     REQUIRE_FALSE(m.get(id, "alice", t, found));
 }
 
 TEST_CASE("MCPTaskManager: non-std::exception in work does not terminate process (V-12)", "[mcp][tasks]") {
+#ifndef _WIN32
     // Run in a forked child so an unhandled non-std exception (std::terminate in RED)
     // fails cleanly instead of aborting the whole Catch2 runner.
     const pid_t pid = ::fork();
@@ -375,6 +378,14 @@ TEST_CASE("MCPTaskManager: non-std::exception in work does not terminate process
     REQUIRE(::waitpid(pid, &status, 0) == pid);
     REQUIRE(WIFEXITED(status));
     REQUIRE(WEXITSTATUS(status) == 0);
+#else
+    MCPTaskManager m(1, 16);
+    auto id = m.submit("bad_host_hook", "alice", 60000, 100,
+                       [](const std::atomic<bool>&, const MCPTaskManager::SetInterrupt&) -> std::string {
+                           throw 42;
+                       });
+    REQUIRE(waitFor(m, id, "alice", Status::Failed, 2000));
+#endif
 }
 
 TEST_CASE("MCPTaskManager: workers=0 clamps to 1 and shutdown is idempotent", "[mcp][tasks]") {
@@ -516,12 +527,12 @@ TEST_CASE("MCPTaskManager: cancel unknown id returns false and submit sweeps exp
     MCPTaskManager m(1, 1);
     REQUIRE_FALSE(m.cancel("task_does_not_exist", "alice"));
 
-    auto id1 = m.submit("t", "alice", /*ttl_ms=*/20, 10,
+    auto id1 = m.submit("t", "alice", /*ttl_ms=*/250, 10,
                         [](const std::atomic<bool>&, const MCPTaskManager::SetInterrupt&) {
                             return std::string("{\"n\":1}");
                         });
     REQUIRE(waitFor(m, id1, "alice", Status::Completed));
-    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    std::this_thread::sleep_for(std::chrono::milliseconds(350));
 
     // Submitting a new task sweeps the expired terminal entry.
     auto id2 = m.submit("t", "alice", 60000, 10,
