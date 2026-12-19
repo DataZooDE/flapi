@@ -317,6 +317,18 @@ int validateConfiguration(std::shared_ptr<ConfigManager> config_manager, const s
         }
     }
     
+    if (!config_manager->getDashboards()->empty()) {
+        auto dash_db = std::make_shared<DatabaseManager>();
+        try {
+            dash_db->initializeDBManagerFromConfig(config_manager);
+        } catch (const std::exception& e) {
+            all_valid = false;
+            std::cerr << "  ERROR: " << flapi::RedactUrlsInText(e.what()) << std::endl;
+            errors_count++;
+        }
+        dash_db->shutdown();
+    }
+
     printValidationSummary(all_valid, errors_count, warnings_count);
     return all_valid ? 0 : 1;
 }

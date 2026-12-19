@@ -17,6 +17,8 @@
 #include "crow/compression.h"
 
 #include "config_manager.hpp"
+#include "dashboard_config.hpp"
+#include "dashboard_executor.hpp"
 #include "cors_middleware.hpp"
 #include "flapi_app.hpp"
 #include "database_manager.hpp"
@@ -305,6 +307,7 @@ private:
     // just its address) so the vector cannot be freed and a new snapshot
     // allocated at the same address, which would hide a change.
     mutable std::shared_ptr<const std::vector<EndpointConfig>> discovered_snapshot_;
+    mutable std::shared_ptr<const std::vector<DashboardConfig>> discovered_dashboards_snapshot_;
     // Bumped on every rediscovery; embedded in pagination cursors so a cursor
     // minted before a config change is rejected rather than silently paging
     // over a changed list.

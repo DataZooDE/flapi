@@ -8,6 +8,7 @@
 #include "crow/json.h"
 #include <yaml-cpp/yaml.h>
 
+#include "dashboard_loader.hpp"
 #include "duckdb.hpp"
 #include "duckdb/main/capi/capi_internal.hpp"
 #include "duckdb/parser/parser.hpp"
@@ -302,79 +303,95 @@ std::string DatabaseManager::DuckLakeAttachErrorMessage(const DuckLakeConfig& du
 }
 
 void DatabaseManager::initializeDBManagerFromConfig(std::shared_ptr<ConfigManager> config_manager) {
-    std::lock_guard<std::mutex> lock(db_mutex);
-    if (!db) {
-        duckdb_config config;
-        std::string db_path = config_manager->getDuckDBPath();
-        createAndInitializeDuckDBConfig(config_manager, config);
-        
-        // Open the database using the configuration
-        char* error = nullptr;
-        if (duckdb_open_ext(db_path.c_str(), &db, config, &error) == DuckDBError) {
-            DuckDBString error_wrapper(error);
-            std::string error_message = error_wrapper.to_string();
-            if (error_message.empty()) {
-                error_message = "Unknown error";
+    {
+        std::lock_guard<std::mutex> lock(db_mutex);
+        if (!db) {
+            duckdb_config config;
+            std::string db_path = config_manager->getDuckDBPath();
+            createAndInitializeDuckDBConfig(config_manager, config);
+            
+            // Open the database using the configuration
+            char* error = nullptr;
+            if (duckdb_open_ext(db_path.c_str(), &db, config, &error) == DuckDBError) {
+                DuckDBString error_wrapper(error);
+                std::string error_message = error_wrapper.to_string();
+                if (error_message.empty()) {
+                    error_message = "Unknown error";
+                }
+                duckdb_destroy_config(&config);
+                throw std::runtime_error("Failed to open database: " + error_message);
             }
+
+            // Cleanup the configuration object
             duckdb_destroy_config(&config);
-            throw std::runtime_error("Failed to open database: " + error_message);
+
+            initializeOpenDatabaseLocked(config_manager);
         }
-
-        // Cleanup the configuration object
-        duckdb_destroy_config(&config);
-
-        initializeOpenDatabaseLocked(config_manager);
+    }
+    try {
+        config_manager->planLoadedDashboards(/*collect_errors=*/false);
+    } catch (...) {
+        shutdown();
+        throw;
     }
 }
 
 void DatabaseManager::initializeDBManagerFromHostDatabase(std::shared_ptr<ConfigManager> config_manager,
                                                           duckdb::DuckDB& host_db) {
-    std::lock_guard<std::mutex> lock(db_mutex);
-    if (db) {
-        return;
-    }
-    // The open-time configuration cannot apply to an instance that is already
-    // open, and must not be applied as SET GLOBAL to one that is not ours.
-    const auto& duckdb_config = config_manager->getDuckDBConfig();
-    if (!duckdb_config.db_path.empty() || !duckdb_config.settings.empty()) {
-        std::vector<std::string> keys;
-        for (const auto& [key, value] : duckdb_config.settings) {
-            keys.push_back(key);
+    {
+        std::lock_guard<std::mutex> lock(db_mutex);
+        if (db) {
+            return;
         }
-        std::sort(keys.begin(), keys.end());
-        std::string list;
-        for (const auto& key : keys) {
-            list += (list.empty() ? "" : ", ") + key;
-        }
-        CROW_LOG_WARNING << "flAPI is embedded and uses the host's DuckDB instance: duckdb.db_path and the "
-                            "duckdb settings [" << list << "] in the configuration are not applied";
-    }
-    // A C API handle that shares the host's DatabaseInstance, built the way
-    // duckdb_open_internal() builds one (duckdb/main/capi/duckdb-c.cpp) but on an
-    // existing instance: duckdb_close() deletes the wrapper and releases this
-    // share only; the host's database stays open.
-    auto* wrapper = new duckdb::DatabaseWrapper();
-    wrapper->database = duckdb::make_shared_ptr<duckdb::DuckDB>(*host_db.instance);
-    db = reinterpret_cast<duckdb_database>(wrapper);
-    host_owned_ = true;
-    // What the connection inits and DuckLake ATTACH is DETACHed again on close.
-    const auto before = AttachedDatabaseNames(db);
-    const auto remember_attached = [&] {
-        host_attached_.clear();
-        for (const auto& name : AttachedDatabaseNames(db)) {
-            if (std::find(before.begin(), before.end(), name) == before.end()) {
-                host_attached_.push_back(name);
+        // The open-time configuration cannot apply to an instance that is already
+        // open, and must not be applied as SET GLOBAL to one that is not ours.
+        const auto& duckdb_config = config_manager->getDuckDBConfig();
+        if (!duckdb_config.db_path.empty() || !duckdb_config.settings.empty()) {
+            std::vector<std::string> keys;
+            for (const auto& [key, value] : duckdb_config.settings) {
+                keys.push_back(key);
             }
+            std::sort(keys.begin(), keys.end());
+            std::string list;
+            for (const auto& key : keys) {
+                list += (list.empty() ? "" : ", ") + key;
+            }
+            CROW_LOG_WARNING << "flAPI is embedded and uses the host's DuckDB instance: duckdb.db_path and the "
+                                "duckdb settings [" << list << "] in the configuration are not applied";
         }
-    };
-    try {
-        initializeOpenDatabaseLocked(config_manager);
-    } catch (...) {
+        // A C API handle that shares the host's DatabaseInstance, built the way
+        // duckdb_open_internal() builds one (duckdb/main/capi/duckdb-c.cpp) but on an
+        // existing instance: duckdb_close() deletes the wrapper and releases this
+        // share only; the host's database stays open.
+        auto* wrapper = new duckdb::DatabaseWrapper();
+        wrapper->database = duckdb::make_shared_ptr<duckdb::DuckDB>(*host_db.instance);
+        db = reinterpret_cast<duckdb_database>(wrapper);
+        host_owned_ = true;
+        // What the connection inits and DuckLake ATTACH is DETACHed again on close.
+        const auto before = AttachedDatabaseNames(db);
+        const auto remember_attached = [&] {
+            host_attached_.clear();
+            for (const auto& name : AttachedDatabaseNames(db)) {
+                if (std::find(before.begin(), before.end(), name) == before.end()) {
+                    host_attached_.push_back(name);
+                }
+            }
+        };
+        try {
+            initializeOpenDatabaseLocked(config_manager);
+        } catch (...) {
+            remember_attached();
+            closeDatabaseLocked(/*graceful=*/false);
+            throw;
+        }
         remember_attached();
-        closeDatabaseLocked(/*graceful=*/false);
+    }
+    try {
+        config_manager->planLoadedDashboards(/*collect_errors=*/false);
+    } catch (...) {
+        shutdown();
         throw;
     }
-    remember_attached();
 }
 
 void DatabaseManager::initializeOpenDatabaseLocked(std::shared_ptr<ConfigManager> config_manager) {
@@ -502,6 +519,10 @@ void DatabaseManager::initializeOpenDatabaseLocked(std::shared_ptr<ConfigManager
                 cache->syncReadinessWithEndpoints(config);
             }
         });
+
+    config_manager->setDashboardPlanner([this](DashboardConfig& dashboard) {
+        DashboardLoader::planAndLint(dashboard, *this);
+    });
 
     // Last statement, deliberately: everything above can throw, and the
     // destructor must be able to tell a half-built manager from a working

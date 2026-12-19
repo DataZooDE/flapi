@@ -1523,7 +1523,19 @@ std::vector<std::string> ConfigManager::listRemoteEndpointFiles(const std::strin
 // Endpoint configuration methods
 void ConfigManager::loadEndpointConfigsRecursively(const std::filesystem::path& template_path) {
     CROW_LOG_INFO << "Loading endpoint configs recursively from: " << PathSchemeUtils::RedactUrl(template_path.string());
-    mutateEndpointsVoid([](std::vector<EndpointConfig>& eps) { eps.clear(); });
+    {
+        std::vector<std::function<void()>> listeners;
+        std::shared_ptr<const std::vector<EndpointConfig>> published;
+        {
+            std::lock_guard<MovableMutex> guard(endpoints_mutex);
+            endpoints_snapshot = std::make_shared<const std::vector<EndpointConfig>>();
+            dashboards_snapshot = std::make_shared<const std::vector<DashboardConfig>>();
+            published = endpoints_snapshot;
+            listeners = endpoints_changed_listeners;
+        }
+        movePinTo(published);
+        notifyEndpointsChanged(listeners);
+    }
 
     size_t total_yaml_files = 0;
     size_t loaded_endpoints = 0;
@@ -1568,6 +1580,13 @@ void ConfigManager::loadEndpointConfigsRecursively(const std::filesystem::path& 
         loadOne(file);
         if (endpointsSnapshot()->size() > endpoints_before) {
             loaded_endpoints++;
+        }
+    }
+
+    // Also scan sibling `<base_path>/dashboards` directory (if not already scanned under template_path).
+    for (const auto& dash_file : dashboardFilesToScan()) {
+        if (std::find(files.begin(), files.end(), dash_file) == files.end()) {
+            loadOne(dash_file);
         }
     }
 
@@ -1646,8 +1665,42 @@ void ConfigManager::loadEndpointConfig(const std::string& config_file) {
     try {
         CROW_LOG_DEBUG << "\tLoading endpoint config from file: " << PathSchemeUtils::RedactUrl(config_file);
 
-        // Use EndpointConfigParser for consistent path resolution
+        // Detect `dashboard:` configs before EndpointConfigParser so strict-endpoint-keys
+        // never rejects them and dashboard loading handles its own schema & SQL script.
         auto yaml = endpointYamlParser();
+        auto raw_parse = yaml.parseFile(config_file);
+        if (raw_parse.success && DashboardLoader::isDashboardYaml(raw_parse.node)) {
+            auto provider = getFileProvider();
+            if (!provider) {
+                provider = std::make_shared<LocalFileProvider>();
+            }
+            auto dash = DashboardLoader::parseFromFile(config_file, base_path, yaml, *provider);
+            for (const auto& conn_name : dash.connections) {
+                if (connections.find(conn_name) == connections.end()) {
+                    throw std::runtime_error("Dashboard '" + dash.id + "' references unknown connection '" +
+                                             conn_name + "'");
+                }
+            }
+            std::vector<std::function<void()>> listeners;
+            {
+                std::lock_guard<MovableMutex> guard(endpoints_mutex);
+                for (const auto& existing : *dashboards_snapshot) {
+                    if (existing.id == dash.id) {
+                        throw std::runtime_error("Duplicate dashboard id '" + dash.id + "' in '" +
+                                                 config_file + "' (already defined in '" +
+                                                 existing.config_file_path + "')");
+                    }
+                }
+                auto next = std::make_shared<std::vector<DashboardConfig>>(*dashboards_snapshot);
+                next->push_back(std::move(dash));
+                dashboards_snapshot = std::shared_ptr<const std::vector<DashboardConfig>>(std::move(next));
+                listeners = endpoints_changed_listeners;
+            }
+            notifyEndpointsChanged(listeners);
+            return;
+        }
+
+        // Use EndpointConfigParser for consistent path resolution
         EndpointConfigParser parser(yaml, this);
         auto parse_result = parser.parseFromFile(config_file);
         
@@ -2883,6 +2936,77 @@ std::shared_ptr<const std::vector<EndpointConfig>> ConfigManager::endpointsSnaps
 std::shared_ptr<const std::vector<EndpointConfig>> ConfigManager::liveEndpointsSnapshot() const {
     std::lock_guard<MovableMutex> guard(endpoints_mutex);
     return endpoints_snapshot;
+}
+
+std::shared_ptr<const std::vector<DashboardConfig>> ConfigManager::getDashboards() const {
+    return liveDashboardsSnapshot();
+}
+
+std::shared_ptr<const std::vector<DashboardConfig>> ConfigManager::liveDashboardsSnapshot() const {
+    std::lock_guard<MovableMutex> guard(endpoints_mutex);
+    return dashboards_snapshot;
+}
+
+std::optional<DashboardConfig> ConfigManager::getDashboardById(const std::string& id) const {
+    auto snap = liveDashboardsSnapshot();
+    for (const auto& d : *snap) {
+        if (d.id == id) {
+            return d;
+        }
+    }
+    return std::nullopt;
+}
+
+void ConfigManager::setDashboardPlanner(std::function<void(DashboardConfig&)> planner) {
+    std::lock_guard<MovableMutex> guard(endpoints_mutex);
+    dashboard_planner_ = std::move(planner);
+}
+
+std::vector<std::string> ConfigManager::planLoadedDashboards(bool collect_errors) {
+    std::function<void(DashboardConfig&)> planner;
+    std::shared_ptr<std::vector<DashboardConfig>> next;
+    {
+        std::lock_guard<MovableMutex> guard(endpoints_mutex);
+        planner = dashboard_planner_;
+        next = std::make_shared<std::vector<DashboardConfig>>(*dashboards_snapshot);
+    }
+    if (!planner || next->empty()) {
+        return {};
+    }
+    std::vector<std::string> errors;
+    for (auto& dash : *next) {
+        try {
+            planner(dash);
+        } catch (const std::exception& e) {
+            if (!collect_errors) {
+                throw;
+            }
+            errors.emplace_back(e.what());
+        }
+    }
+    std::vector<std::function<void()>> listeners;
+    {
+        std::lock_guard<MovableMutex> guard(endpoints_mutex);
+        dashboards_snapshot = std::shared_ptr<const std::vector<DashboardConfig>>(std::move(next));
+        listeners = endpoints_changed_listeners;
+    }
+    notifyEndpointsChanged(listeners);
+    return errors;
+}
+
+std::vector<std::string> ConfigManager::dashboardFilesToScan() const {
+    if (PathSchemeUtils::IsRemotePath(base_path.string())) {
+        return {};
+    }
+    if (FileProviderFactory::GetBundleContents() != nullptr) {
+        return endpointFilesUnder("dashboards");
+    }
+    const std::filesystem::path dash_dir = base_path / "dashboards";
+    std::error_code ec;
+    if (!std::filesystem::exists(dash_dir, ec) || !std::filesystem::is_directory(dash_dir, ec)) {
+        return {};
+    }
+    return endpointFilesUnder(dash_dir);
 }
 
 namespace {
@@ -5094,6 +5218,30 @@ ConfigManager::FileReloadResult ConfigManager::reloadEndpointFile(const std::fil
             eps.erase(it, eps.end());
         });
         if (removed.empty()) {
+            bool removed_dashboard = false;
+            std::vector<std::function<void()>> listeners;
+            {
+                std::lock_guard<MovableMutex> guard(endpoints_mutex);
+                auto next = std::make_shared<std::vector<DashboardConfig>>();
+                for (const auto& d : *dashboards_snapshot) {
+                    if (!d.config_file_path.empty() && canonicalOrSelf(d.config_file_path) == wanted) {
+                        removed_dashboard = true;
+                        result.removed.push_back("dashboard:" + d.id);
+                    } else {
+                        next->push_back(d);
+                    }
+                }
+                if (removed_dashboard) {
+                    dashboards_snapshot = std::shared_ptr<const std::vector<DashboardConfig>>(std::move(next));
+                    listeners = endpoints_changed_listeners;
+                }
+            }
+            if (removed_dashboard) {
+                notifyEndpointsChanged(listeners);
+                result.ok = true;
+                result.status = 200;
+                return result;
+            }
             result.status = 404;
             result.error = "YAML file not found: " + file.string();
             return result;
@@ -5112,6 +5260,81 @@ ConfigManager::FileReloadResult ConfigManager::reloadEndpointFile(const std::fil
         result.status = 200;
         CROW_LOG_INFO << "Endpoint file " << file << " was deleted; unloaded " << removed.size() << " endpoint(s)";
         return result;
+    }
+
+    // Handle `dashboard:` YAML files before validateEndpointConfigFile rejects them as non-endpoints.
+    {
+        auto yaml = endpointYamlParser();
+        auto raw_parse = yaml.parseFile(file.string());
+        if (raw_parse.success && DashboardLoader::isDashboardYaml(raw_parse.node)) {
+            try {
+                auto provider = getFileProvider();
+                if (!provider) {
+                    provider = std::make_shared<LocalFileProvider>();
+                }
+                auto fresh = DashboardLoader::parseFromFile(file.string(), base_path, yaml, *provider);
+                for (const auto& conn_name : fresh.connections) {
+                    if (connections.find(conn_name) == connections.end()) {
+                        result.status = 400;
+                        result.error = "Dashboard '" + fresh.id + "' references unknown connection '" +
+                                       conn_name + "'";
+                        return result;
+                    }
+                }
+                std::function<void(DashboardConfig&)> planner;
+                {
+                    std::lock_guard<MovableMutex> guard(endpoints_mutex);
+                    planner = dashboard_planner_;
+                }
+                if (planner) {
+                    planner(fresh);
+                }
+                bool loaded_new = true;
+                std::vector<std::function<void()>> listeners;
+                {
+                    std::lock_guard<MovableMutex> guard(endpoints_mutex);
+                    for (const auto& existing : *dashboards_snapshot) {
+                        const bool same_file = !existing.config_file_path.empty() &&
+                                               canonicalOrSelf(existing.config_file_path) == wanted;
+                        if (existing.id == fresh.id && !same_file) {
+                            result.status = 409;
+                            result.error = "Duplicate dashboard id '" + fresh.id + "' (already defined in '" +
+                                           existing.config_file_path + "')";
+                            return result;
+                        }
+                    }
+                    auto next = std::make_shared<std::vector<DashboardConfig>>();
+                    for (const auto& existing : *dashboards_snapshot) {
+                        const bool same_file = !existing.config_file_path.empty() &&
+                                               canonicalOrSelf(existing.config_file_path) == wanted;
+                        if (same_file) {
+                            if (loaded_new) {
+                                next->push_back(fresh);
+                                loaded_new = false;
+                            }
+                        } else {
+                            next->push_back(existing);
+                        }
+                    }
+                    if (loaded_new) {
+                        next->push_back(fresh);
+                    }
+                    dashboards_snapshot = std::shared_ptr<const std::vector<DashboardConfig>>(std::move(next));
+                    listeners = endpoints_changed_listeners;
+                }
+                notifyEndpointsChanged(listeners);
+                result.ok = true;
+                result.loaded_new = loaded_new;
+                result.status = loaded_new ? 201 : 200;
+                result.endpoints.push_back("dashboard:" + fresh.id);
+                return result;
+            } catch (const std::exception& e) {
+                result.status = 400;
+                result.error = file.string() + ": " + e.what();
+                CROW_LOG_ERROR << "Failed to reload dashboard: " << e.what();
+                return result;
+            }
+        }
     }
 
     // Validate the file first
@@ -5366,8 +5589,56 @@ EndpointsReloadResult ConfigManager::reloadEndpoints(const EndpointAdmissionChec
     // `next` is what will be served; `seen` also holds endpoints refused for
     // another reason, so a duplicate name is reported even then.
     auto next = std::make_shared<std::vector<EndpointConfig>>();
+    auto next_dashboards = std::make_shared<std::vector<DashboardConfig>>();
     std::vector<EndpointConfig> seen;
-    for (const auto& file : files) {
+
+    std::vector<std::string> all_files = files;
+    for (const auto& df : dashboardFilesToScan()) {
+        if (std::find(all_files.begin(), all_files.end(), df) == all_files.end()) {
+            all_files.push_back(df);
+        }
+    }
+    std::function<void(DashboardConfig&)> planner;
+    {
+        std::lock_guard<MovableMutex> guard(endpoints_mutex);
+        planner = dashboard_planner_;
+    }
+
+    for (const auto& file : all_files) {
+        try {
+            auto yaml = endpointYamlParser();
+            auto raw_parse = yaml.parseFile(file);
+            if (raw_parse.success && DashboardLoader::isDashboardYaml(raw_parse.node)) {
+                auto provider = getFileProvider();
+                if (!provider) {
+                    provider = std::make_shared<LocalFileProvider>();
+                }
+                auto dash = DashboardLoader::parseFromFile(file, base_path, yaml, *provider);
+                for (const auto& conn_name : dash.connections) {
+                    if (connections.find(conn_name) == connections.end()) {
+                        addProblem(file, "Dashboard '" + dash.id + "' references unknown connection '" +
+                                             conn_name + "'");
+                    }
+                }
+                for (const auto& existing : *next_dashboards) {
+                    if (existing.id == dash.id) {
+                        addProblem(file, "Duplicate dashboard id '" + dash.id + "'");
+                    }
+                }
+                if (planner) {
+                    planner(dash);
+                }
+                next_dashboards->push_back(std::move(dash));
+                continue;
+            }
+        } catch (const std::exception& e) {
+            addProblem(file, e.what());
+            continue;
+        }
+        if (std::find(files.begin(), files.end(), file) == files.end()) {
+            continue;  // dashboard-only file outside template_path
+        }
+
         EndpointConfig endpoint;
         try {
             auto yaml = endpointYamlParser();
@@ -5455,6 +5726,7 @@ EndpointsReloadResult ConfigManager::reloadEndpoints(const EndpointAdmissionChec
         } else {
             previous = endpoints_snapshot;
             endpoints_snapshot = published;
+            dashboards_snapshot = std::shared_ptr<const std::vector<DashboardConfig>>(std::move(next_dashboards));
             listeners = endpoints_changed_listeners;
         }
     }

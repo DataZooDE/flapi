@@ -27,6 +27,8 @@
 #include "extended_yaml_parser.hpp"
 #include "path_utils.hpp"
 #include "endpoint_reload.hpp"
+#include "dashboard_config.hpp"
+#include "dashboard_loader.hpp"
 
 namespace flapi {
 
@@ -866,6 +868,13 @@ public:
     /// overlaps) and state shared across requests (the MCP list cache) use
     /// this: a write lands on the live table, so it must be judged against it.
     std::shared_ptr<const std::vector<EndpointConfig>> liveEndpointsSnapshot() const;
+
+    // Dashboards (#307/#308): copy-on-write snapshot mirroring endpoints.
+    std::shared_ptr<const std::vector<DashboardConfig>> getDashboards() const;
+    std::shared_ptr<const std::vector<DashboardConfig>> liveDashboardsSnapshot() const;
+    std::optional<DashboardConfig> getDashboardById(const std::string& id) const;
+    void setDashboardPlanner(std::function<void(DashboardConfig&)> planner);
+    std::vector<std::string> planLoadedDashboards(bool collect_errors = false);
     static const EndpointConfig* findEndpoint(const std::vector<EndpointConfig>& endpoints,
                                               const std::string& path);
     static const EndpointConfig* findEndpoint(const std::vector<EndpointConfig>& endpoints,
@@ -1170,6 +1179,10 @@ protected:
     // mutex and then need no lock at all. See endpointsSnapshot().
     std::shared_ptr<const std::vector<EndpointConfig>> endpoints_snapshot{
         std::make_shared<const std::vector<EndpointConfig>>()};
+    std::shared_ptr<const std::vector<DashboardConfig>> dashboards_snapshot{
+        std::make_shared<const std::vector<DashboardConfig>>()};
+    std::function<void(DashboardConfig&)> dashboard_planner_;
+    std::vector<std::string> dashboardFilesToScan() const;
     // std::mutex is not movable, but ConfigManager is (config_manager_test.cpp
     // move-assigns one). Moving must not carry lock state: a freshly constructed
     // mutex is the correct result, because moving an object other threads are
