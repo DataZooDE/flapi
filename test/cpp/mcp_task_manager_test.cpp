@@ -7,6 +7,7 @@
 #include <thread>
 
 #include "mcp_task_manager.hpp"
+#include "request_context.hpp"
 
 namespace flapi {
 namespace test {
@@ -205,6 +206,35 @@ TEST_CASE("MCPTaskManager: on_cancel is not asked for a queued task, nor by anot
     bool found = false;
     REQUIRE(m.get(queued, "alice", t, found));
     REQUIRE(t.status_message.empty());
+}
+
+TEST_CASE("MCPTaskManager: propagates RequestContext onto worker thread (#275)", "[mcp][tasks]") {
+    MCPTaskManager m(1, 16);
+
+    RequestContext origin;
+    const std::string expected_req_id = "req-0123456789abcdef";
+    std::copy(expected_req_id.begin(), expected_req_id.end(), origin.request_id.begin());
+    origin.setTraceId("4bf92f3577b34da6a3ce929d0e0e4736");
+    origin.setSpanId("00f067aa0ba902b7");
+    origin.sampled = true;
+
+    std::string observed_req_id;
+    std::string observed_trace_id;
+    std::string id;
+    {
+        RequestContextScope scope(&origin);
+        id = m.submit("tool", "alice", 60000, 100,
+                      [&](const std::atomic<bool>&, const MCPTaskManager::SetInterrupt&) {
+                          if (const auto* rc = RequestContextScope::current()) {
+                              observed_req_id = std::string(rc->requestIdView());
+                              observed_trace_id = std::string(rc->traceIdView());
+                          }
+                          return std::string("{}");
+                      });
+    }
+    REQUIRE(waitFor(m, id, "alice", Status::Completed));
+    CHECK(observed_req_id == expected_req_id);
+    CHECK(observed_trace_id == "4bf92f3577b34da6a3ce929d0e0e4736");
 }
 
 } // namespace test

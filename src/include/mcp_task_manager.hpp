@@ -8,10 +8,13 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include <vector>
+
+#include "request_context.hpp"
 
 namespace flapi {
 
@@ -115,6 +118,7 @@ private:
         // queued or already terminal.
         std::function<void()> interrupt;
         OnCancel on_cancel;
+        std::optional<RequestContext> request_context;
     };
 
     void workerLoop();

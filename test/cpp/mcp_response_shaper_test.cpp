@@ -165,5 +165,42 @@ TEST_CASE("MCPResponseShaper: redact-columns referring to absent column is a no-
     REQUIRE(parsed[0]["name"].s() == std::string("alice"));
 }
 
+TEST_CASE("MCPResponseShaper: preserves input JSON column order (#275)",
+          "[security][mcp][response_shape]") {
+    const std::string ordered_json = R"([
+        {"z_col": 1, "a_col": "alice", "m_col": 100, "b_secret": "s1"},
+        {"z_col": 2, "a_col": "bob", "m_col": 200, "b_secret": "s2"}
+    ])";
+    MCPResponseShaper shaper;
+
+    SECTION("with redact_columns") {
+        ResponseShape config;
+        config.redact_columns = {"b_secret"};
+        const std::string out = shaper.shape(ordered_json, config);
+        const auto pos_z = out.find("\"z_col\"");
+        const auto pos_a = out.find("\"a_col\"");
+        const auto pos_m = out.find("\"m_col\"");
+        const auto pos_b = out.find("\"b_secret\"");
+        REQUIRE(pos_z != std::string::npos);
+        REQUIRE(pos_z < pos_a);
+        REQUIRE(pos_a < pos_m);
+        REQUIRE(pos_m < pos_b);
+    }
+
+    SECTION("with max_rows only") {
+        ResponseShape config;
+        config.max_rows = 1;
+        const std::string out = shaper.shape(ordered_json, config);
+        const auto pos_z = out.find("\"z_col\"");
+        const auto pos_a = out.find("\"a_col\"");
+        const auto pos_m = out.find("\"m_col\"");
+        const auto pos_b = out.find("\"b_secret\"");
+        REQUIRE(pos_z != std::string::npos);
+        REQUIRE(pos_z < pos_a);
+        REQUIRE(pos_a < pos_m);
+        REQUIRE(pos_m < pos_b);
+    }
+}
+
 } // namespace test
 } // namespace flapi
