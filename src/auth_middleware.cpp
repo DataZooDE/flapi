@@ -439,6 +439,42 @@ void AwsHelper::loadUsers(const AuthFromSecretManagerConfig& config) {
     _dummy_hashes.emplace(config.secret_name, std::move(dummy));
 }
 
+bool AwsHelper::refreshUsers(const AuthFromSecretManagerConfig& config, bool* changed_out) {
+    if (changed_out != nullptr) {
+        *changed_out = false;
+    }
+    std::vector<SecretUser> users;
+    try {
+        users = parseUserList(getSecretJson(config));
+    } catch (const std::exception& e) {
+        CROW_LOG_WARNING << "Failed to refresh AWS Secrets Manager secret '" << config.secret_name
+                         << "' (keeping previous user list): " << sanitiseAwsErrorMessage(e.what());
+        return false;
+    }
+
+    auto dummy = PasswordHasher::dummyHashLike(users.empty() ? std::string() : users.front().password);
+    bool changed = false;
+    const std::size_t count = users.size();
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        const auto existing = _users.find(config.secret_name);
+        changed = (existing == _users.end() || existing->second != users);
+        _users[config.secret_name] = std::move(users);
+        _dummy_hashes[config.secret_name] = std::move(dummy);
+    }
+    if (changed) {
+        // Drop cached PBKDF2 verifications immediately so removed users or rotated
+        // passwords cannot succeed for the remaining 300s cache TTL (#257).
+        PasswordVerificationCache::instance().clear();
+    }
+    if (changed_out != nullptr) {
+        *changed_out = changed;
+    }
+    CROW_LOG_INFO << "Refreshed " << count << " user(s) from AWS Secrets Manager secret '"
+                  << config.secret_name << "'" << (changed ? " (updated)" : " (unchanged)");
+    return true;
+}
+
 std::string AwsHelper::dummyHashFor(const std::string& secret_name) const {
     {
         std::lock_guard<std::mutex> lock(_mutex);
@@ -469,13 +505,48 @@ std::optional<SecretUser> AwsHelper::findUser(const std::string& secret_name, co
 }
 
 // ------------------------------------------------------------------------------------------------
+AuthMiddleware::~AuthMiddleware() {
+    stop();
+}
+
+void AuthMiddleware::stop() {
+    alive_flag_->store(false, std::memory_order_release);
+    std::thread to_join;
+    {
+        std::lock_guard<std::mutex> lock(secrets_mutex_);
+        stop_requested_ = true;
+        refresh_cv_.notify_all();
+        if (refresh_thread_.joinable() && refresh_thread_.get_id() != std::this_thread::get_id()) {
+            to_join = std::move(refresh_thread_);
+        }
+    }
+    if (to_join.joinable()) {
+        to_join.join();
+    }
+}
+
 void AuthMiddleware::initialize(std::shared_ptr<ConfigManager> config_manager,
                                 std::shared_ptr<DatabaseManager> db_manager) {
     this->config_manager = config_manager;
     this->db_manager = std::move(db_manager);
     this->aws_helper = std::make_shared<AwsHelper>(this->db_manager);
+    {
+        std::lock_guard<std::mutex> lock(secrets_mutex_);
+        stop_requested_ = false;
+    }
+    alive_flag_->store(true, std::memory_order_release);
 
     initializeAwsSecretsManager();
+
+    if (this->config_manager) {
+        std::weak_ptr<std::atomic<bool>> weak_alive = alive_flag_;
+        this->config_manager->addEndpointsChangedListener([this, weak_alive]() {
+            auto guard = weak_alive.lock();
+            if (guard && guard->load(std::memory_order_acquire)) {
+                onEndpointsChanged();
+            }
+        });
+    }
 }
 
 namespace {
@@ -523,11 +594,14 @@ void AuthMiddleware::dropLegacyUserTables(const AuthFromSecretManagerConfig& con
     }
 }
 
-void AuthMiddleware::initializeAwsSecretsManager() {
-    // Once per secret-name: endpoints sharing one (or inheriting the top-level
-    // `auth:`) share its user list - so they must agree on where it comes from.
+bool AuthMiddleware::syncTrackedSecrets(bool throw_on_failure,
+                                        std::vector<TrackedSecret>* out_initial_loads,
+                                        std::vector<std::string>* out_new_secret_names) {
+    if (!config_manager) {
+        return true;
+    }
     std::unordered_map<std::string, SecretSource> sources;
-    std::vector<const EndpointConfig*> to_load;
+    std::unordered_map<std::string, TrackedSecret> next_tracked;
     const auto endpoints = config_manager->getEndpoints();
     for (const auto& endpoint : *endpoints) {
         if (!endpoint.auth.from_aws_secretmanager) {
@@ -541,7 +615,13 @@ void AuthMiddleware::initializeAwsSecretsManager() {
             continue;
         }
         if (aws_config.secret_name.empty()) {
-            throw std::runtime_error("AWS Secrets Manager secret name in endpoint " + endpoint.urlPath + " is not set");
+            const std::string msg =
+                "AWS Secrets Manager secret name in endpoint " + endpoint.urlPath + " is not set";
+            if (throw_on_failure) {
+                throw std::runtime_error(msg);
+            }
+            CROW_LOG_WARNING << msg;
+            continue;
         }
         SecretSource source;
         source.region = aws_config.region;
@@ -563,17 +643,229 @@ void AuthMiddleware::initializeAwsSecretsManager() {
                 differs += std::string(differs.empty() ? "" : ", ") + "init";
             }
             if (!differs.empty()) {
-                throw std::runtime_error(
+                const std::string msg =
                     "auth.from-aws-secretmanager: " + it->second.endpoint + " and " + source.endpoint +
                     " both name secret '" + aws_config.secret_name + "' but differ in " + differs +
-                    ". The secret is fetched once and shared, so the blocks must agree.");
+                    ". The secret is fetched once and shared, so the blocks must agree.";
+                if (throw_on_failure) {
+                    throw std::runtime_error(msg);
+                }
+                CROW_LOG_WARNING << msg;
+                continue;
             }
         }
-        to_load.push_back(&endpoint);
+
+        std::optional<std::chrono::seconds> interval;
+        if (aws_config.refresh && !aws_config.refresh->empty()) {
+            interval = TimeInterval::parseInterval(*aws_config.refresh);
+        }
+        auto tracked_it = next_tracked.find(aws_config.secret_name);
+        if (tracked_it == next_tracked.end()) {
+            TrackedSecret entry;
+            entry.config = aws_config;
+            entry.refresh_interval = interval;
+            next_tracked.emplace(aws_config.secret_name, std::move(entry));
+        } else if (interval && (!tracked_it->second.refresh_interval ||
+                                *interval < *tracked_it->second.refresh_interval)) {
+            tracked_it->second.refresh_interval = interval;
+            tracked_it->second.config.refresh = aws_config.refresh;
+        }
     }
-    for (const auto* endpoint : to_load) {
-        aws_helper->loadUsers(*endpoint->auth.from_aws_secretmanager);
+
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(secrets_mutex_);
+    for (auto& [name, entry] : next_tracked) {
+        auto prev_it = tracked_secrets_.find(name);
+        if (entry.refresh_interval) {
+            if (prev_it != tracked_secrets_.end() &&
+                prev_it->second.refresh_interval == entry.refresh_interval) {
+                entry.next_refresh = prev_it->second.next_refresh;
+            } else {
+                entry.next_refresh = now + *entry.refresh_interval;
+            }
+        }
+        if (aws_helper && !aws_helper->hasUsers(name)) {
+            if (out_initial_loads != nullptr) {
+                out_initial_loads->push_back(entry);
+            }
+            if (out_new_secret_names != nullptr) {
+                out_new_secret_names->push_back(name);
+            }
+        }
     }
+    tracked_secrets_ = std::move(next_tracked);
+    return true;
+}
+
+void AuthMiddleware::ensureRefreshThreadStartedLocked() {
+    if (!stop_requested_ && !refresh_thread_.joinable()) {
+        refresh_thread_ = std::thread([this]() { refreshWorkerLoop(); });
+    }
+}
+
+void AuthMiddleware::initializeAwsSecretsManager() {
+    std::vector<TrackedSecret> initial_loads;
+    syncTrackedSecrets(/*throw_on_failure=*/true, &initial_loads, nullptr);
+    for (const auto& entry : initial_loads) {
+        aws_helper->loadUsers(entry.config);
+    }
+
+    std::lock_guard<std::mutex> lock(secrets_mutex_);
+    bool has_scheduled = false;
+    for (const auto& [_, entry] : tracked_secrets_) {
+        if (entry.refresh_interval.has_value()) {
+            has_scheduled = true;
+            break;
+        }
+    }
+    if (has_scheduled) {
+        ensureRefreshThreadStartedLocked();
+        refresh_cv_.notify_all();
+    }
+}
+
+void AuthMiddleware::onEndpointsChanged() {
+    std::vector<std::string> new_secret_names;
+    syncTrackedSecrets(/*throw_on_failure=*/false, nullptr, &new_secret_names);
+
+    std::unique_lock<std::mutex> lock(secrets_mutex_);
+    if (stop_requested_) {
+        return;
+    }
+    bool has_scheduled = false;
+    for (const auto& [_, entry] : tracked_secrets_) {
+        if (entry.refresh_interval.has_value()) {
+            has_scheduled = true;
+            break;
+        }
+    }
+    if (!new_secret_names.empty() || has_scheduled) {
+        ensureRefreshThreadStartedLocked();
+    }
+    if (new_secret_names.empty()) {
+        refresh_cv_.notify_all();
+        return;
+    }
+    // Dispatch initial loads for newly added endpoints to the dedicated background
+    // worker (off any request handler path) and wait until this generation finishes so
+    // immediate subsequent logins work without restart.
+    for (const auto& name : new_secret_names) {
+        pending_initial_loads_.push_back(name);
+    }
+    const std::uint64_t target_gen = ++requested_sync_gen_;
+    refresh_cv_.notify_all();
+    refresh_cv_.wait(lock, [&]() {
+        return stop_requested_ || completed_sync_gen_ >= target_gen;
+    });
+}
+
+void AuthMiddleware::refreshWorkerLoop() {
+    while (true) {
+        std::vector<AuthFromSecretManagerConfig> due;
+        std::uint64_t batch_gen = 0;
+        {
+            std::unique_lock<std::mutex> lock(secrets_mutex_);
+            while (!stop_requested_) {
+                if (!pending_initial_loads_.empty() || requested_sync_gen_ > completed_sync_gen_) {
+                    break;
+                }
+                const auto now = std::chrono::steady_clock::now();
+                std::optional<std::chrono::steady_clock::time_point> earliest;
+                for (const auto& [_, entry] : tracked_secrets_) {
+                    if (!entry.refresh_interval) {
+                        continue;
+                    }
+                    if (now >= entry.next_refresh) {
+                        earliest = now;
+                        break;
+                    }
+                    if (!earliest || entry.next_refresh < *earliest) {
+                        earliest = entry.next_refresh;
+                    }
+                }
+                if (earliest && *earliest <= now) {
+                    break;
+                }
+                if (earliest) {
+                    refresh_cv_.wait_until(lock, *earliest);
+                } else {
+                    refresh_cv_.wait(lock);
+                }
+            }
+            if (stop_requested_) {
+                return;
+            }
+
+            const auto now = std::chrono::steady_clock::now();
+            batch_gen = requested_sync_gen_;
+            std::unordered_map<std::string, AuthFromSecretManagerConfig> dedup;
+            for (const auto& name : pending_initial_loads_) {
+                if (auto it = tracked_secrets_.find(name); it != tracked_secrets_.end()) {
+                    dedup.emplace(name, it->second.config);
+                    if (it->second.refresh_interval) {
+                        it->second.next_refresh = now + *it->second.refresh_interval;
+                    }
+                }
+            }
+            pending_initial_loads_.clear();
+            for (auto& [name, entry] : tracked_secrets_) {
+                if (entry.refresh_interval && now >= entry.next_refresh) {
+                    dedup.emplace(name, entry.config);
+                    entry.next_refresh = now + *entry.refresh_interval;
+                }
+            }
+            for (auto& [_, cfg] : dedup) {
+                due.push_back(std::move(cfg));
+            }
+        }
+
+        if (aws_helper) {
+            for (const auto& cfg : due) {
+                aws_helper->refreshUsers(cfg);
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(secrets_mutex_);
+            if (batch_gen > completed_sync_gen_) {
+                completed_sync_gen_ = batch_gen;
+            }
+            refresh_cv_.notify_all();
+        }
+    }
+}
+
+SecretsRefreshReport AuthMiddleware::refreshSecretsNow() {
+    syncTrackedSecrets(/*throw_on_failure=*/false);
+    std::vector<AuthFromSecretManagerConfig> snapshot;
+    {
+        std::lock_guard<std::mutex> lock(secrets_mutex_);
+        const auto now = std::chrono::steady_clock::now();
+        for (auto& [_, entry] : tracked_secrets_) {
+            snapshot.push_back(entry.config);
+            if (entry.refresh_interval) {
+                entry.next_refresh = now + *entry.refresh_interval;
+            }
+        }
+    }
+    SecretsRefreshReport report;
+    if (!aws_helper) {
+        return report;
+    }
+    for (const auto& cfg : snapshot) {
+        bool changed = false;
+        if (aws_helper->refreshUsers(cfg, &changed)) {
+            ++report.refreshed;
+            if (changed) {
+                ++report.updated;
+            }
+            report.secrets.push_back(cfg.secret_name);
+        } else {
+            ++report.failed;
+            report.failed_secrets.push_back(cfg.secret_name);
+        }
+    }
+    return report;
 }
 
 std::string AuthMiddleware::challengeFor(const std::string& auth_type, bool credentials_sent) {

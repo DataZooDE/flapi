@@ -620,5 +620,41 @@ mcp:
     }
 }
 
+TEST_CASE("AuthFromSecretManagerConfig invalid refresh duration is rejected at config load",
+          "[auth][secretsmanager][refresh]") {
+    for (const std::string bad_refresh : {"0s", "abc", "-5m"}) {
+        const std::string cfg_yaml =
+            "project-name: sm-bad-refresh\n"
+            "http-port: 8080\n"
+            "template:\n  path: ./sqls\n"
+            "connections:\n  inmem:\n    properties:\n      database: ':memory:'\n"
+            "auth:\n  enabled: true\n  type: basic\n  from-aws-secretmanager:\n"
+            "    secret-name: flapi/users\n"
+            "    region: eu-central-1\n"
+            "    refresh: '" + bad_refresh + "'\n";
+        TempTestConfig temp(cfg_yaml, "test_sm_bad_refresh");
+        auto cm = std::make_shared<ConfigManager>(temp.configPath());
+        REQUIRE_THROWS_AS(cm->loadConfig(), ConfigurationError);
+    }
+
+    const std::string valid_yaml =
+        "project-name: sm-valid-refresh\n"
+        "http-port: 8080\n"
+        "template:\n  path: ./sqls\n"
+        "connections:\n  inmem:\n    properties:\n      database: ':memory:'\n"
+        "auth:\n  enabled: true\n  type: basic\n  from-aws-secretmanager:\n"
+        "    secret-name: flapi/users\n"
+        "    region: eu-central-1\n"
+        "    refresh: 5m\n";
+    TempTestConfig valid_temp(valid_yaml, "test_sm_valid_refresh");
+    valid_temp.writeSqlTemplate("ok.sql", "SELECT 1");
+    valid_temp.writeEndpoint("ep.yaml", "url-path: /ok\nmethod: GET\ntemplate-source: ok.sql\nconnection: [inmem]\n");
+    auto cm = valid_temp.createConfigManager();
+    auto ep = cm->getEndpointForPathAndMethod("/ok", "GET");
+    REQUIRE(ep);
+    REQUIRE(ep->auth.from_aws_secretmanager.has_value());
+    REQUIRE(ep->auth.from_aws_secretmanager->refresh == std::optional<std::string>("5m"));
+}
+
 } // namespace test
 } // namespace flapi

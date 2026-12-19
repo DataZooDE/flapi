@@ -292,6 +292,10 @@ public:
 
     void registerRoutes(FlapiApp& app);
     void setDocGenerator(std::shared_ptr<OpenAPIDocGenerator> doc_gen);
+    using AuthSecretsRefreshCallback = std::function<crow::json::wvalue()>;
+    void setAuthSecretsRefreshCallback(AuthSecretsRefreshCallback cb) {
+        auth_secrets_refresh_cb_ = std::move(cb);
+    }
     
     bool isEnabled() const { return enabled_; }
     bool validateToken(const crow::request& req) const;
@@ -323,6 +327,7 @@ private:
     
     // OpenAPI documentation generator
     std::shared_ptr<OpenAPIDocGenerator> doc_generator_;
+    AuthSecretsRefreshCallback auth_secrets_refresh_cb_;
     
     // Authentication
     bool enabled_;

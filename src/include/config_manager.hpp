@@ -106,6 +106,8 @@ struct AuthFromSecretManagerConfig {
     // config has an `init:` key (init_declared), even an empty one.
     std::string init;
     bool init_declared = false;
+    // Optional background refresh interval (e.g. "5m", "30s") parsed via TimeInterval::parseInterval.
+    std::optional<std::string> refresh;
 
     const std::string& getInit() const { return init; }
     void setInit(const std::string& initSql) { init = initSql; }

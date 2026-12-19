@@ -1,5 +1,8 @@
 #pragma once
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <crow/http_request.h>
 #include <crow/http_response.h>
 #include <functional>
@@ -7,6 +10,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -31,6 +35,16 @@ struct SecretUser {
     std::string username;
     std::string password;   // as stored: plaintext, MD5 or $pbkdf2-sha256$...
     std::vector<std::string> roles;
+
+    bool operator==(const SecretUser& other) const = default;
+};
+
+struct SecretsRefreshReport {
+    std::size_t refreshed = 0;
+    std::size_t updated = 0;
+    std::size_t failed = 0;
+    std::vector<std::string> secrets;
+    std::vector<std::string> failed_secrets;
 };
 
 // Basic-auth users fetched from AWS Secrets Manager (`auth.from-aws-secretmanager`).
@@ -47,6 +61,9 @@ public:
 
     // Fetch the secret's user list unless it is already loaded. Throws on failure.
     void loadUsers(const AuthFromSecretManagerConfig& config);
+    // Re-fetch and atomically replace cached users for `config.secret_name`.
+    // Keeps prior users intact and logs a warning on failure. Returns true on fetch success.
+    bool refreshUsers(const AuthFromSecretManagerConfig& config, bool* changed_out = nullptr);
     bool hasUsers(const std::string& secret_name) const;
     // The first user of that name in the secret's list.
     std::optional<SecretUser> findUser(const std::string& secret_name, const std::string& username) const;
@@ -100,22 +117,51 @@ public:
         std::vector<std::string> roles;
     };
 
+    AuthMiddleware() = default;
+    ~AuthMiddleware();
+    AuthMiddleware(const AuthMiddleware&) = delete;
+    AuthMiddleware& operator=(const AuthMiddleware&) = delete;
+
     /// `db_manager` may be null or not yet initialised: only the legacy AWS
     /// Secrets Manager `init:` path reads the database.
     void initialize(std::shared_ptr<ConfigManager> config_manager, std::shared_ptr<DatabaseManager> db_manager);
+    void stop();
+    SecretsRefreshReport refreshSecretsNow();
     void setRateLimiter(RateLimitMiddleware* rate_limiter) { rate_limiter_ = rate_limiter; }
     void before_handle(crow::request& req, crow::response& res, context& ctx);
     void after_handle(crow::request& req, crow::response& res, context& ctx);
 
 private:
+    struct TrackedSecret {
+        AuthFromSecretManagerConfig config;
+        std::optional<std::chrono::seconds> refresh_interval;
+        std::chrono::steady_clock::time_point next_refresh{};
+    };
+
     std::shared_ptr<ConfigManager> config_manager;
     std::shared_ptr<DatabaseManager> db_manager;
     RateLimitMiddleware* rate_limiter_ = nullptr;
     std::shared_ptr<AwsHelper> aws_helper;
     OIDCHandlerRegistry oidc_handlers;  // one handler per issuer, shared by request threads
 
-    // Initalize AWS secrets
+    std::shared_ptr<std::atomic<bool>> alive_flag_ = std::make_shared<std::atomic<bool>>(true);
+    std::mutex secrets_mutex_;
+    std::condition_variable refresh_cv_;
+    std::thread refresh_thread_;
+    bool stop_requested_ = false;
+    std::unordered_map<std::string, TrackedSecret> tracked_secrets_;
+    std::vector<std::string> pending_initial_loads_;
+    std::uint64_t requested_sync_gen_ = 0;
+    std::uint64_t completed_sync_gen_ = 0;
+
+    // Initialize AWS secrets at startup or sync after endpoint/config reloads.
     void initializeAwsSecretsManager();
+    void onEndpointsChanged();
+    bool syncTrackedSecrets(bool throw_on_failure,
+                            std::vector<TrackedSecret>* out_initial_loads = nullptr,
+                            std::vector<std::string>* out_new_secret_names = nullptr);
+    void ensureRefreshThreadStartedLocked();
+    void refreshWorkerLoop();
     // Drop the user-list tables older versions left in the main database.
     void dropLegacyUserTables(const AuthFromSecretManagerConfig& config);
 

@@ -260,9 +260,9 @@ public:
     ///
     /// Not reloaded: flapi.yaml itself (connections, auth, mcp settings), and
     /// state flAPI derives from the endpoints once at startup - CORS's "some
-    /// endpoint authenticates" switch, the AWS Secrets Manager credentials of
-    /// endpoint `auth.from-aws-secretmanager` blocks (a new one answers 401
-    /// until a restart) and the startup security audit.
+    /// endpoint authenticates" switch and the startup security audit. Endpoint
+    /// `auth.from-aws-secretmanager` blocks are synced on reload so new secrets
+    /// are fetched off the request path without a restart.
     EndpointsReloadResult reloadEndpoints();
 
 private:

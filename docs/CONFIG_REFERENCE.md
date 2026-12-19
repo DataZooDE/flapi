@@ -2300,14 +2300,13 @@ The secret's `SecretString` is `{"auth": [{"username": "...", "password": "...",
 |-----------|------|-------------|
 | `auth.from-aws-secretmanager.secret-name` | string | AWS secret name or ARN (required) |
 | `auth.from-aws-secretmanager.region` | string | AWS region; else `AWS_REGION`, else `AWS_DEFAULT_REGION`, else the active AWS profile's region, else a startup error |
-| `auth.from-aws-secretmanager.secret-id` | string | AWS access key ID. Set together with `secret-key`, or neither (the AWS SDK's default credential chain) |
-| `auth.from-aws-secretmanager.secret-key` | string | AWS secret access key |
+| `auth.from-aws-secretmanager.secret-id` | string | AWS access key ID. Set together with `secret-key`, or neither (the AWS SDK's default credential chain). Over Config Service, only `'{{env.VAR}}'` references are accepted; raw plaintext keys are rejected (`400`) |
+| `auth.from-aws-secretmanager.secret-key` | string | AWS secret access key (Config Service accepts `'{{env.VAR}}'` references only) |
+| `auth.from-aws-secretmanager.refresh` | string | Optional background refresh interval (e.g. `'30s'`, `'5m'`, `'1h'`). Re-fetches the secret on schedule, invalidates the PBKDF2 cache when users change, and retains prior users on transient AWS failures |
 | `auth.from-aws-secretmanager.secret-table` | string | **Ignored** (a startup warning says so). The user list is held in flAPI's memory, not in a table |
 | `auth.from-aws-secretmanager.init` | string | Deprecated: SQL creating a DuckDB S3 secret named after `secret-name` (non-alphanumerics → `_`). Runs in a private DuckDB, never the one templates use, so it has no side effects there |
 
-- Read by `type: basic` blocks only. The secret is fetched **once, at startup**, per `secret-name`, however many
-  endpoints share it; blocks sharing a name must agree on region, credentials and `init`. To rotate users, update
-  the secret and restart flAPI.
+- Read by `type: basic` blocks only. Fetched at startup per `secret-name`, and synced off the request path on endpoint reloads or Config Service endpoint creation/updates; blocks sharing a name must agree on region, credentials and `init`. Rotate users immediately with `POST /api/v1/_config/auth/secrets/refresh` or automatically via `refresh:`.
 - `AWS_ENDPOINT_URL_SECRETS_MANAGER` replaces AWS's endpoint unless `AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=true`
   (startup warns while it is active). `AWS_ENDPOINT_URL` is not used for it. Plain `http://` only to a loopback
   host, or with `FLAPI_ALLOW_INSECURE_SECRETS_ENDPOINT=1`.

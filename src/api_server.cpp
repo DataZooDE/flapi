@@ -153,6 +153,27 @@ void APIServer::createApp()
     app.get_middleware<RateLimitMiddleware>().setConfig(configManager);
     app.get_middleware<AuthMiddleware>().initialize(configManager, dbManager);
     app.get_middleware<AuthMiddleware>().setRateLimiter(&app.get_middleware<RateLimitMiddleware>());
+    if (configService) {
+        configService->setAuthSecretsRefreshCallback([this]() {
+            const SecretsRefreshReport report = app.get_middleware<AuthMiddleware>().refreshSecretsNow();
+            crow::json::wvalue body;
+            body["success"] = (report.failed == 0);
+            body["refreshed"] = static_cast<std::uint64_t>(report.refreshed);
+            body["updated"] = static_cast<std::uint64_t>(report.updated);
+            body["failed"] = static_cast<std::uint64_t>(report.failed);
+            auto secrets_list = crow::json::wvalue::list();
+            for (const auto& s : report.secrets) {
+                secrets_list.push_back(s);
+            }
+            body["secrets"] = std::move(secrets_list);
+            auto failed_list = crow::json::wvalue::list();
+            for (const auto& s : report.failed_secrets) {
+                failed_list.push_back(s);
+            }
+            body["failed_secrets"] = std::move(failed_list);
+            return body;
+        });
+    }
 }
 
 void APIServer::setupRoutes(const std::function<void(FlapiApp&)>& host_routes, bool service_routes) {
@@ -1191,6 +1212,7 @@ void APIServer::stop() {
         if (mcpRouteHandlers) {
             mcpRouteHandlers->shutdown();
         }
+        app.get_middleware<AuthMiddleware>().stop();
 
     // Before app.stop(), not after. The pool's shutdown drains rather than
     // drops, and that promise is only worth anything while the io_services

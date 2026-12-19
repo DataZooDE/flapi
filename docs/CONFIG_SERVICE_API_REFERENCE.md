@@ -1511,6 +1511,30 @@ Content-Type: application/json
 
 > **Implementation:** `src/config_service.cpp` | **Tests:** `test/integration/test_mcp_methods.py` (GET only), PUT: `test/integration/test_config_service_followups.py`
 
+#### POST /api/v1/_config/auth/secrets/refresh
+
+Immediately re-fetch all active `auth.from-aws-secretmanager` user lists without waiting for a `refresh:` schedule or restarting flAPI. Any secret whose user list changed clears cached PBKDF2 password verifications so removed users or updated passwords take effect immediately; transient fetch errors keep the prior user list intact and report the secret under `failed_secrets`.
+
+**Request:**
+```http
+POST /api/v1/_config/auth/secrets/refresh HTTP/1.1
+X-Config-Token: your-token
+```
+
+**Response (200):**
+```json
+{
+  "success": true,
+  "refreshed": 1,
+  "updated": 1,
+  "failed": 0,
+  "secrets": ["prod/flapi/users"],
+  "failed_secrets": []
+}
+```
+
+> **Implementation:** `src/config_service.cpp`, `src/auth_middleware.cpp` | **Tests:** `test/integration/test_auth_secretsmanager.py`
+
 ---
 
 ### 2.7 Filesystem Operations
