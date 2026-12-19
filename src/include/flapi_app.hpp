@@ -31,9 +31,11 @@ namespace flapi {
 // before Crow's handler, which could not undo the `Access-Control-Allow-Origin: *`
 // it then added - so a non-allowlisted origin was still granted access, #189.)
 // RequestContextMiddleware is FIRST, deliberately: Crow runs before_handle in
-// declaration order, so only first position brackets rate limiting and auth and
-// therefore sees the 401/403/429 rejections an operator most often asks about.
-using FlapiApp = crow::App<RequestContextMiddleware, FlapiCorsMiddleware, crow::CORSHandler, RateLimitMiddleware, AuthMiddleware>;
+// declaration order, so first position brackets auth and rate limiting and
+// therefore sees every 401/403/429 rejection. AuthMiddleware runs BEFORE
+// RateLimitMiddleware so `key: user` / `user-or-ip` buckets key on verified
+// authenticated principals rather than forged or rotated raw Authorization headers (#281).
+using FlapiApp = crow::App<RequestContextMiddleware, FlapiCorsMiddleware, crow::CORSHandler, AuthMiddleware, RateLimitMiddleware>;
 
 }  // namespace flapi
 

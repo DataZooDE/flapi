@@ -4,14 +4,12 @@
 
 namespace flapi {
 
-// W1.4: How the rate-limit middleware groups requests into buckets.
+// How the rate-limit middleware groups requests into buckets.
 // `Ip` is the historic default (per-client-ip + per-path).
-// `User` keys on the caller's `Authorization` header (hashed); all
-// requests carrying the same Authorization land in the same bucket
-// regardless of IP. Anonymous requests share one anonymous bucket.
-// `UserOrIp` uses the user identifier when an Authorization header is
-// present and falls back to the IP otherwise — useful when a deployment
-// mixes authenticated and anonymous traffic.
+// `User` keys on the verified authenticated principal (empty -> shared
+// anonymous bucket) regardless of IP.
+// `UserOrIp` uses the verified principal when authenticated and falls back
+// to the client IP otherwise.
 enum class RateLimitKeyStrategy {
     Ip,
     User,
@@ -27,14 +25,12 @@ public:
 };
 
 // Pure helper: build the bucket key used by RateLimitMiddleware.
-// The output is deterministic, never contains the raw Authorization
-// value (it is hashed), and always includes the path so that two
-// endpoints stay in separate buckets even for the same caller.
+// Always includes the route so two endpoints stay in separate buckets for the same caller.
 class RateLimitKeyBuilder {
 public:
     std::string buildKey(RateLimitKeyStrategy strategy,
                          const std::string& client_ip,
-                         const std::string& authorization_header,
+                         const std::string& verified_principal,
                          const std::string& path) const;
 };
 

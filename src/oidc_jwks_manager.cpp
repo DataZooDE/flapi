@@ -369,39 +369,81 @@ OIDCJWKSManager::KeyLookup OIDCJWKSManager::getKey(
     JwsAlgorithm alg,
     const std::string& jwks_url) {
 
-    KeyLookup lookup;
-    bool cached = false;
-    {
-        std::lock_guard<std::mutex> lock(cache_mutex_);
-        auto it = jwks_cache_.find(jwks_url);
-        if (it != jwks_cache_.end() &&
-            std::chrono::steady_clock::now() - it->second.refreshed_at < std::chrono::hours(cache_ttl_hours_)) {
-            lookup = SelectKey(it->second.keys, kid, alg);
-            cached = true;
-        }
-    }
-    // Found, or two fitting keys (a refetch would not make that less
-    // ambiguous): answer from the cache.
-    if (cached && (lookup.status == KeyLookup::Status::Found ||
-                   lookup.status == KeyLookup::Status::Ambiguous)) {
-        return lookup;
+    const auto check_cache_or_cooldown =
+        [&](bool& out_in_cooldown, std::chrono::steady_clock::time_point now) -> std::optional<KeyLookup> {
+            std::lock_guard<std::mutex> lock(cache_mutex_);
+            auto it = jwks_cache_.find(jwks_url);
+            if (it != jwks_cache_.end() &&
+                now - it->second.refreshed_at < std::chrono::hours(cache_ttl_hours_)) {
+                KeyLookup lookup = SelectKey(it->second.keys, kid, alg);
+                if (lookup.status == KeyLookup::Status::Found ||
+                    lookup.status == KeyLookup::Status::Ambiguous) {
+                    return lookup;
+                }
+            }
+            if (miss_cooldown_ > std::chrono::milliseconds::zero()) {
+                auto cd_it = miss_cooldown_until_.find(jwks_url);
+                if (cd_it != miss_cooldown_until_.end() && now < cd_it->second) {
+                    out_in_cooldown = true;
+                    KeyLookup throttled;
+                    throttled.problem =
+                        "Key not found in JWKS: '" + kid + "' (miss cooldown active)";
+                    return throttled;
+                }
+            }
+            out_in_cooldown = false;
+            return std::nullopt;
+        };
+
+    bool in_cooldown = false;
+    if (auto fast = check_cache_or_cooldown(in_cooldown, std::chrono::steady_clock::now())) {
+        return *fast;
     }
 
-    // No fitting key cached: refetch once (key rotation), then decide.
-    CROW_LOG_DEBUG << "No cached JWKS key fits kid '" << kid << "', refreshing";
-    if (!refreshJWKS(jwks_url)) {
-        KeyLookup failed;
-        failed.problem = "Key not found in JWKS: '" + kid + "'; the JWKS could not be fetched from " + jwks_url;
-        return failed;
+    // Serialize refreshes per JWKS URL so concurrent unknown-kid requests coalesce into one fetch.
+    std::shared_ptr<std::mutex> url_mutex;
+    {
+        std::lock_guard<std::mutex> map_lock(refresh_map_mutex_);
+        auto& slot = refresh_mutexes_[jwks_url];
+        if (!slot) {
+            slot = std::make_shared<std::mutex>();
+        }
+        url_mutex = slot;
     }
+    std::lock_guard<std::mutex> refresh_lock(*url_mutex);
+
+    if (auto second = check_cache_or_cooldown(in_cooldown, std::chrono::steady_clock::now())) {
+        return *second;
+    }
+
+    // No fitting key cached and cooldown expired/absent: refetch once (key rotation).
+    CROW_LOG_DEBUG << "No cached JWKS key fits kid '" << kid << "', refreshing";
+    const bool refreshed = refreshJWKS(jwks_url);
+
     std::lock_guard<std::mutex> lock(cache_mutex_);
     auto it = jwks_cache_.find(jwks_url);
-    if (it == jwks_cache_.end()) {
+    if (!refreshed || it == jwks_cache_.end()) {
+        if (miss_cooldown_ > std::chrono::milliseconds::zero()) {
+            miss_cooldown_until_[jwks_url] = std::chrono::steady_clock::now() + miss_cooldown_;
+        }
         KeyLookup failed;
-        failed.problem = "Key not found in JWKS: '" + kid + "'";
+        failed.problem = refreshed
+            ? ("Key not found in JWKS: '" + kid + "'")
+            : ("Key not found in JWKS: '" + kid + "'; the JWKS could not be fetched from " + jwks_url);
         return failed;
     }
-    return SelectKey(it->second.keys, kid, alg);
+
+    KeyLookup lookup = SelectKey(it->second.keys, kid, alg);
+    if (lookup.status == KeyLookup::Status::Found) {
+        // Key rotation resolved cleanly: do not penalize subsequent lookups.
+        miss_cooldown_until_.erase(jwks_url);
+    } else if (lookup.status == KeyLookup::Status::NotFound ||
+               lookup.status == KeyLookup::Status::Mismatch) {
+        if (miss_cooldown_ > std::chrono::milliseconds::zero()) {
+            miss_cooldown_until_[jwks_url] = std::chrono::steady_clock::now() + miss_cooldown_;
+        }
+    }
+    return lookup;
 }
 
 bool OIDCJWKSManager::needsRefresh(const std::string& jwks_url) const {

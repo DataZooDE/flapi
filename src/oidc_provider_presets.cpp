@@ -75,7 +75,8 @@ void OIDCProviderPresets::applyGooglePreset(OIDCConfig& config) {
     }
 
     // Default claim mappings for Google
-    if (config.username_claim.empty() || config.username_claim == "sub") {
+    if (!config.username_claim_explicit &&
+        (config.username_claim.empty() || config.username_claim == "sub")) {
         config.username_claim = "email";  // Google: use email as username
     }
 
@@ -112,7 +113,8 @@ void OIDCProviderPresets::applyMicrosoftPreset(OIDCConfig& config) {
     }
 
     // Microsoft claim mappings
-    if (config.username_claim.empty() || config.username_claim == "sub") {
+    if (!config.username_claim_explicit &&
+        (config.username_claim.empty() || config.username_claim == "sub")) {
         config.username_claim = "preferred_username";  // Azure AD: use preferred_username
     }
 
@@ -148,7 +150,8 @@ void OIDCProviderPresets::applyKeycloakPreset(OIDCConfig& config) {
     }
 
     // Keycloak claim mappings
-    if (config.username_claim.empty() || config.username_claim == "sub") {
+    if (!config.username_claim_explicit &&
+        (config.username_claim.empty() || config.username_claim == "sub")) {
         config.username_claim = "preferred_username";  // Keycloak: use preferred_username
     }
 
@@ -157,7 +160,7 @@ void OIDCProviderPresets::applyKeycloakPreset(OIDCConfig& config) {
     }
 
     // Keycloak stores roles in nested claims: realm_access.roles and client_access.{client}.roles
-    if (config.role_claim_path.empty()) {
+    if (config.role_claim_path.empty() && !config.roles_claim_explicit) {
         config.role_claim_path = "realm_access.roles";  // Default to realm roles
     }
 
@@ -186,14 +189,15 @@ void OIDCProviderPresets::applyAuth0Preset(OIDCConfig& config) {
     // Example: https://your-domain.auth0.com
     if (config.issuer_url.empty() || config.issuer_url.find("{") != std::string::npos) {
         if (config.issuer_url.empty()) {
-            config.issuer_url = "https://{domain}.auth0.com";
+            config.issuer_url = "https://{domain}.auth0.com/";
         }
         CROW_LOG_DEBUG << "Auth0 preset requires domain substitution in issuer_url: "
                       << config.issuer_url;
     }
 
     // Auth0 claim mappings
-    if (config.username_claim.empty() || config.username_claim == "sub") {
+    if (!config.username_claim_explicit &&
+        (config.username_claim.empty() || config.username_claim == "sub")) {
         config.username_claim = "email";  // Auth0: typically use email
     }
 
@@ -203,7 +207,7 @@ void OIDCProviderPresets::applyAuth0Preset(OIDCConfig& config) {
 
     // Auth0 supports custom claims with namespace prefix
     // Default path for roles: https://your-namespace/roles
-    if (config.role_claim_path.empty() && config.roles_claim.empty()) {
+    if (config.role_claim_path.empty() && !config.roles_claim_explicit && config.roles_claim.empty()) {
         config.role_claim_path = "https://your-namespace/roles";
         CROW_LOG_DEBUG << "Auth0 preset: Configure role_claim_path for custom roles claim";
     }
@@ -231,7 +235,8 @@ void OIDCProviderPresets::applyOktaPreset(OIDCConfig& config) {
     }
 
     // Okta claim mappings
-    if (config.username_claim.empty() || config.username_claim == "sub") {
+    if (!config.username_claim_explicit &&
+        (config.username_claim.empty() || config.username_claim == "sub")) {
         config.username_claim = "preferred_username";  // Okta: use preferred_username
     }
 
@@ -287,7 +292,9 @@ void OIDCProviderPresets::applyGitHubPreset(OIDCConfig& config) {
         config.scopes = {"read:user", "user:email"};
     }
 
-    CROW_LOG_WARNING << "GitHub is OAuth 2.0 (not full OIDC) - Token validation requires custom handling";
+    CROW_LOG_WARNING << "OIDC provider-type 'github' is deprecated: GitHub issues opaque OAuth 2.0 "
+                        "access tokens, not OIDC JWTs, so bearer JWT validation will reject "
+                        "GitHub OAuth tokens unless pointed at an OIDC issuer.";
     CROW_LOG_DEBUG << "GitHub preset: issuer=" << config.issuer_url
                    << ", username_claim=" << config.username_claim;
 }

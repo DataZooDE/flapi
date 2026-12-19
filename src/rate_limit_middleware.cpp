@@ -3,6 +3,7 @@
 #include <algorithm>
 
 #include "rate_limit_key_builder.hpp"
+#include "request_context.hpp"
 
 namespace flapi {
 
@@ -17,6 +18,9 @@ void RateLimitMiddleware::setConfig(std::shared_ptr<ConfigManager> config_manage
 
 void RateLimitMiddleware::before_handle(crow::request& req, crow::response& res, context& ctx) {
     if (!config_manager) return;
+
+    // AuthMiddleware runs before RateLimitMiddleware in FlapiApp; skip if already rejected/completed.
+    if (res.is_completed()) return;
 
     // By path AND method, as auth and request handling do: looking up by path alone made
     // `GET /items` (no limit) decide for `POST /items` (limited) - a bypass (#198).
@@ -54,19 +58,18 @@ void RateLimitMiddleware::before_handle(crow::request& req, crow::response& res,
         return;
     }
 
-    // W1.4: pick the bucket key based on the endpoint's `rate-limit.key`
-    // strategy (defaults to "ip" for backward compat).
+    // Key `user` and `user-or-ip` ONLY by verified authenticated principal (#281),
+    // never by raw unverified Authorization headers.
     std::string client_ip = req.remote_ip_address;
-    std::string auth_header;
-    auto it = req.headers.find("Authorization");
-    if (it != req.headers.end()) {
-        auth_header = it->second;
+    std::string verified_principal;
+    if (const auto* rc = RequestContextScope::current(); rc != nullptr && rc->authenticated) {
+        verified_principal = rc->principal;
     }
     const auto strategy = RateLimitKeyStrategyUtils::parse(limit.key_strategy);
     RateLimitKeyBuilder key_builder;
     // The ROUTE, not the literal request path: `/items/:id` is one bucket, not one per id.
     const std::string route = endpoint->urlPath.empty() ? req.url : endpoint->urlPath;
-    std::string rate_key = key_builder.buildKey(strategy, client_ip, auth_header, route + "|" + endpoint->method);
+    std::string rate_key = key_builder.buildKey(strategy, client_ip, verified_principal, route + "|" + endpoint->method);
 
     bool backstop_exceeded = false;
     {

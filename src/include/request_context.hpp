@@ -62,6 +62,7 @@ struct RequestContext {
     const char* http_method = "";        // crow::method_name() - static storage
     const char* auth_kind = "none";      // bounded enumeration
     std::string principal = "anonymous";
+    bool authenticated = false;          // true only after AuthMiddleware verifies credentials
     std::string mcp_method, mcp_tool, mcp_session_id;
     std::int64_t row_count = -1;
     int status_code = 0;
