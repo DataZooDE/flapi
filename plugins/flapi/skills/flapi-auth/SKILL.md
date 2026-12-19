@@ -202,13 +202,16 @@ auth:
   from-aws-secretmanager:
     secret-name: prod/flapi/users      # SecretString: {"auth":[{"username","password","roles":[...]}]}
     region: eu-central-1               # else AWS_REGION, else AWS_DEFAULT_REGION
+    refresh: 5m                        # optional rotation interval (s|m|h|d); clears PBKDF2 cache on change
     # secret-id / secret-key: both or neither; neither = the AWS SDK default credential chain
 ```
 
 - Passwords in the secret take the `users:` formats (PBKDF2 preferred); `roles` gives 403s as usual.
-- Fetched **once at startup** per `secret-name` (shared by every endpoint naming it). Rotate = update the
-  secret and restart. Blocks sharing a `secret-name` must agree (region, credentials, init). Region falls back to
-  `AWS_REGION`, `AWS_DEFAULT_REGION`, then the AWS profile.
+- Fetched at startup per `secret-name`, synced off the request path on reloads / Config Service writes
+  (Config Service accepts IAM roles or verbatim `'{{env.*}}'` only, rejecting plaintext `secret-id`/`secret-key`
+  with `400`). Rotate without restart via `refresh:` or `POST /api/v1/_config/auth/secrets/refresh`; failed
+  refreshes keep the prior user list. Blocks sharing a `secret-name` must agree (region, credentials, init).
+  Region falls back to `AWS_REGION`, `AWS_DEFAULT_REGION`, then the AWS profile.
 - Endpoint override: only `AWS_ENDPOINT_URL_SECRETS_MANAGER` (not `AWS_ENDPOINT_URL`); plain `http://` only to
   loopback unless `FLAPI_ALLOW_INSECURE_SECRETS_ENDPOINT=1`; startup warns while it is set.
 - The users and the AWS credentials never reach the DuckDB templates run on: a template cannot read them.

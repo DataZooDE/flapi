@@ -2053,6 +2053,17 @@ AuthFromSecretManagerConfig ConfigManager::parseAwsSecretManagerNode(const YAML:
         aws_config.init = safeGet<std::string>(aws_node, "init", "auth.from-aws-secretmanager.init");
         aws_config.init_declared = true;
     }
+    if (aws_node["refresh"]) {
+        const std::string refresh_str = safeGet<std::string>(
+            aws_node, "refresh", "auth.from-aws-secretmanager.refresh");
+        if (!TimeInterval::parseInterval(refresh_str)) {
+            throw ConfigurationError(
+                "auth.from-aws-secretmanager.refresh: invalid duration '" + refresh_str +
+                "'; expected a positive duration such as '30s', '5m', '1h', or '1d'",
+                "auth.from-aws-secretmanager.refresh");
+        }
+        aws_config.refresh = refresh_str;
+    }
     // Never the init SQL or a credential itself: both are secrets.
     CROW_LOG_DEBUG << "\t\tAWS Secrets Manager configuration: secret " << aws_config.secret_name
                    << ", region " << (aws_config.region.empty() ? std::string("(from the environment)") : aws_config.region)
@@ -3260,6 +3271,9 @@ crow::json::wvalue ConfigManager::serializeEndpointConfig(const EndpointConfig& 
         crow::json::wvalue awsJson;
         awsJson[(style == EndpointJsonStyle::HyphenCase) ? "secret-name" : "secretName"] = config.auth.from_aws_secretmanager->secret_name;
         awsJson[(style == EndpointJsonStyle::HyphenCase) ? "region" : "region"] = config.auth.from_aws_secretmanager->region;
+        if (config.auth.from_aws_secretmanager->refresh) {
+            awsJson["refresh"] = *config.auth.from_aws_secretmanager->refresh;
+        }
         authJson[(style == EndpointJsonStyle::HyphenCase) ? "from-aws-secretmanager" : "fromAwsSecretmanager"] = std::move(awsJson);
     }
     json["auth"] = std::move(authJson);
@@ -3613,13 +3627,57 @@ EndpointConfig ConfigManager::deserializeEndpointConfig(const crow::json::rvalue
                 config.auth.roles.push_back(role.s());
             }
         }
+        auto awsKey = firstExistingKey(authJson, {"from-aws-secretmanager", "fromAwsSecretmanager"});
+        if (!awsKey.empty()) {
+            const auto& awsJson = authJson[awsKey];
+            AuthFromSecretManagerConfig aws_cfg;
+            if (auto snKey = firstExistingKey(awsJson, {"secret-name", "secretName"}); !snKey.empty()) {
+                aws_cfg.secret_name = awsJson[snKey].s();
+            }
+            if (aws_cfg.secret_name.empty()) {
+                throw std::invalid_argument("auth.from-aws-secretmanager.secret-name is required");
+            }
+            if (awsJson.has("region")) {
+                aws_cfg.region = awsJson["region"].s();
+            }
+            if (awsJson.has("refresh")) {
+                const std::string refresh_str = awsJson["refresh"].s();
+                if (!TimeInterval::parseInterval(refresh_str)) {
+                    throw std::invalid_argument(
+                        "auth.from-aws-secretmanager.refresh: invalid duration '" + refresh_str + "'");
+                }
+                aws_cfg.refresh = refresh_str;
+            }
+            static const std::regex env_ref_only(
+                R"(^[ \t]*\{\{[ \t]*env\.[A-Za-z_][A-Za-z0-9_]*[ \t]*\}\}[ \t]*$)");
+            for (const auto& cred_keys : {
+                     std::pair<const char*, const char*>{"secret-id", "secretId"},
+                     std::pair<const char*, const char*>{"secret-key", "secretKey"},
+                 }) {
+                if (auto k = firstExistingKey(awsJson, {cred_keys.first, cred_keys.second}); !k.empty()) {
+                    const std::string val = awsJson[k].s();
+                    if (!val.empty() && !std::regex_match(val, env_ref_only)) {
+                        throw std::invalid_argument(
+                            "Refusing plaintext credentials in auth.from-aws-secretmanager over the API; "
+                            "use IAM roles or '{{env.VAR_NAME}}' references.");
+                    }
+                    if (cred_keys.first == std::string("secret-id")) {
+                        aws_cfg.secret_id = val;
+                    } else {
+                        aws_cfg.secret_key = val;
+                    }
+                }
+            }
+            config.auth.from_aws_secretmanager = std::move(aws_cfg);
+        }
         // Same rule as YAML (inheritGlobalCredentials): a block without a type
         // takes the top-level credentials. A GET-then-PUT of such an endpoint
         // sends the inherited type back; that keeps inheriting too.
         const bool resends_inherited_type = base && base->auth.credentials_inherited &&
                                             config.auth.type == base->auth.type;
         config.auth.credentials_inherited = false;
-        if (config.auth.enabled && (config.auth.type.empty() || resends_inherited_type)) {
+        const bool has_own_aws = config.auth.from_aws_secretmanager.has_value();
+        if (config.auth.enabled && !has_own_aws && (config.auth.type.empty() || resends_inherited_type)) {
             inheritGlobalCredentials(config.auth, /*declares_credentials=*/false,
                                      authJson.has("roles") || resends_inherited_type,
                                      "Endpoint " + config.method + " " + config.urlPath);
@@ -4341,6 +4399,27 @@ std::string ConfigManager::serializeEndpointConfigToYaml(const EndpointConfig& c
             }
             if (!config.auth.roles.empty()) {
                 out << YAML::Key << "roles" << YAML::Value << YAML::Flow << config.auth.roles;
+            }
+            if (!config.auth.credentials_inherited && config.auth.from_aws_secretmanager) {
+                const auto& aws = *config.auth.from_aws_secretmanager;
+                out << YAML::Key << "from-aws-secretmanager" << YAML::Value << YAML::BeginMap;
+                out << YAML::Key << "secret-name" << YAML::Value << aws.secret_name;
+                if (!aws.region.empty()) {
+                    out << YAML::Key << "region" << YAML::Value << aws.region;
+                }
+                if (aws.refresh) {
+                    out << YAML::Key << "refresh" << YAML::Value << *aws.refresh;
+                }
+                // Never write resolved plaintext credentials to disk; only {{env.*}} refs pass.
+                static const std::regex env_ref_only(
+                    R"(^[ \t]*\{\{[ \t]*env\.[A-Za-z_][A-Za-z0-9_]*[ \t]*\}\}[ \t]*$)");
+                if (!aws.secret_id.empty() && std::regex_match(aws.secret_id, env_ref_only)) {
+                    out << YAML::Key << "secret-id" << YAML::Value << aws.secret_id;
+                }
+                if (!aws.secret_key.empty() && std::regex_match(aws.secret_key, env_ref_only)) {
+                    out << YAML::Key << "secret-key" << YAML::Value << aws.secret_key;
+                }
+                out << YAML::EndMap;
             }
         }
         out << YAML::EndMap;

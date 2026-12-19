@@ -1380,6 +1380,24 @@ CROW_ROUTE(app, "/api/v1/_config/cache/audit")
                 return crow::response(500, std::string("Error generating documentation: ") + e.what());
             }
         });
+
+    // Manual AWS Secrets Manager auth refresh endpoint (#257)
+    CROW_ROUTE(app, "/api/v1/_config/auth/secrets/refresh")
+        .methods("POST"_method)
+        ([this](const crow::request& req) {
+            if (!validateToken(req)) {
+                return unauthorizedResponse();
+            }
+            if (DatabaseHealth::IsFatal()) {
+                return databaseFatalResponse();
+            }
+            if (!auth_secrets_refresh_cb_) {
+                crow::json::wvalue err;
+                err["error"] = "Auth secrets refresh is not available";
+                return crow::response(503, err);
+            }
+            return crow::response(200, auth_secrets_refresh_cb_());
+        });
 }
 
 // ============================================================================
@@ -2204,6 +2222,39 @@ std::optional<YAML::Node> bodyAsDocument(const std::string& body) {
 
 }  // namespace
 
+namespace {
+
+std::string AwsSecretsCredentialPolicyProblem(const YAML::Node& doc) {
+    if (!doc || !doc.IsMap() || !doc["auth"] || !doc["auth"].IsMap()) {
+        return {};
+    }
+    const YAML::Node auth = doc["auth"];
+    for (const char* aws_key : {"from-aws-secretmanager", "fromAwsSecretmanager"}) {
+        const YAML::Node aws = auth[aws_key];
+        if (!aws || !aws.IsMap()) {
+            continue;
+        }
+        static const std::regex env_ref_only(
+            R"(^[ \t]*\{\{[ \t]*env\.[A-Za-z_][A-Za-z0-9_]*[ \t]*\}\}[ \t]*$)");
+        for (const char* cred_key : {"secret-id", "secretId", "secret-key", "secretKey"}) {
+            const YAML::Node cred = aws[cred_key];
+            if (!cred || !cred.IsScalar()) {
+                continue;
+            }
+            const std::string value = cred.as<std::string>("");
+            if (!value.empty() && !std::regex_match(value, env_ref_only)) {
+                return "Refusing plaintext " + std::string(cred_key) +
+                       " in auth.from-aws-secretmanager over the Config Service API; "
+                       "use IAM roles / ambient credentials or pass a verbatim "
+                       "'{{env.VAR_NAME}}' reference instead.";
+            }
+        }
+    }
+    return {};
+}
+
+}  // namespace
+
 crow::response EndpointConfigHandler::createEndpoint(const crow::request& req) {
     if (const auto remote = config_manager_->RemoteTemplateStorageProblem(); !remote.empty()) {
         return jsonError(501, remote);
@@ -2212,6 +2263,9 @@ crow::response EndpointConfigHandler::createEndpoint(const crow::request& req) {
         auto doc = bodyAsDocument(req.body);
         if (!doc) {
             return jsonError(400, "Invalid JSON");
+        }
+        if (const auto cred_problem = AwsSecretsCredentialPolicyProblem(*doc); !cred_problem.empty()) {
+            return jsonError(400, cred_problem);
         }
 
         // A body with the legacy camelCase keys (urlPath, templateSource) is
@@ -2285,6 +2339,9 @@ crow::response EndpointConfigHandler::updateExisting(const crow::request& req, c
     auto doc = bodyAsDocument(req.body);
     if (!json || !doc) {
         return jsonError(400, "Invalid JSON");
+    }
+    if (const auto cred_problem = AwsSecretsCredentialPolicyProblem(*doc); !cred_problem.empty()) {
+        return jsonError(400, cred_problem);
     }
 
     // A partial body in the YAML (hyphenated) spelling - `{"template-source":

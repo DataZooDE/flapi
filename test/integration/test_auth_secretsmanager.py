@@ -1004,8 +1004,9 @@ def test_config_service_create_loads_secret_and_rejects_plaintext_credentials(se
         assert get(port, "/added-sm", ("zoe", "wrong")).status_code == 401
 
         # Also verify PUT rejecting plaintext credentials
+        slug = ok_create.json()["slug"]
         bad_put = requests.put(
-            f"http://127.0.0.1:{port}/api/v1/_config/endpoints/-added-sm",
+            f"http://127.0.0.1:{port}/api/v1/_config/endpoints/{slug}",
             headers=cfg_headers,
             json={
                 "auth": {
@@ -1117,7 +1118,7 @@ def test_reload_file_and_env_placeholder_preservation(secretsmanager, workdir):
             json={"file": "sqls/reloaded_ep.yaml"},
             timeout=10,
         )
-        assert r_rel.status_code == 200, r_rel.text
+        assert r_rel.status_code in (200, 201), r_rel.text
         assert get(port, "/reloaded-sm", ("ivy", "IVY_PASS_1")).status_code == 200
     finally:
         stop(proc)

@@ -927,13 +927,16 @@ that key.
   (environment, `AWS_PROFILE`, SSO, web identity, container or instance role).
   The deprecated `init:` creates a DuckDB S3 secret named after `secret-name`
   (`prod/flapi/users` becomes `prod_flapi_users`) in a private DuckDB.
-- **When it is read:** once at startup per `secret-name`, however many
-  endpoints share it, for every `basic` block that names it. A failure stops
-  startup.
-- **Rotating users:** write the new list and restart flAPI; there is no
-  periodic refresh. flAPI reads the version labelled `AWSCURRENT`, so the
-  previous list stays available as `AWSPREVIOUS` should you need to roll back.
-  Restart replicas one by one behind a load balancer to avoid downtime.
+- **When it is read:** at startup per `secret-name`, however many endpoints
+  share it, for every `basic` block that names it (a failure stops startup),
+  and synced off the request path when endpoints are created/updated or
+  reloaded.
+- **Rotating users:** set `refresh: 5m` under `from-aws-secretmanager` for
+  automatic rotation (preserving the existing user list on transient AWS
+  errors and invalidating cached PBKDF2 entries as soon as the list changes), or
+  call `POST /api/v1/_config/auth/secrets/refresh` (with the config-service
+  token) to apply an updated secret immediately without a restart. flAPI reads
+  `AWSCURRENT`, so `AWSPREVIOUS` remains available for rollback.
 
   ```bash
   aws secretsmanager update-secret --secret-id prod/flapi/users --region eu-central-1 \
