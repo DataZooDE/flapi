@@ -410,7 +410,7 @@ const std::vector<std::string>& ConfigManager::KnownTopLevelKeys() {
     static const std::vector<std::string> keys = {
         "project-name", "project-description", "server-name", "http-port", "http-host",
         "log-level", "stall-timeout-s", "log-format", "log-http-requests", "cache-schema", "telemetry",
-        "template", "duckdb", "ducklake", "audit", "tracing", "storage", "mcp",
+        "template", "duckdb", "ducklake", "audit", "tracing", "storage", "mcp", "http",
         "heartbeat", "connections", "rate_limit", "cors", "enforce-https", "auth",
         "cli", "version", "environment-whitelist", "server", "duckdb-hardening",
         "max-request-body-bytes"};
@@ -575,6 +575,7 @@ void ConfigManager::parseMainConfig() {
 
         parseHttpsConfig();
         parseCorsConfig();
+        parseHttpConfig();
         parseConnections();
         parseRateLimitConfig();
         parseAuthConfig();
@@ -1017,9 +1018,75 @@ void ConfigManager::parseAuditConfig() {
         CROW_LOG_DEBUG << "Audit path: " << audit_config.path;
     }
 
+    if (audit_config.enabled) {
+        if (audit_config.sink != "stdout" && audit_config.sink != "file" && audit_config.sink != "null") {
+            throw std::runtime_error("audit log: unknown sink '" + audit_config.sink + "'");
+        }
+        if (audit_config.sink == "file" && audit_config.path.empty()) {
+            throw std::runtime_error("audit log: cannot open ");
+        }
+    }
+
     // Construct here, on the single-threaded configuration path, so that
-    // getAuditLogger() is a plain read for every request thread.
-    audit_logger_ = std::make_shared<AuditLogger>(audit_config);
+    // getAuditLogger() is a plain read for every request thread. Skipped
+    // during --validate-config / pack validation so no audit file is created.
+    if (open_audit_sink_) {
+        audit_logger_ = std::make_shared<AuditLogger>(audit_config);
+    } else {
+        audit_logger_.reset();
+    }
+}
+
+void ConfigManager::parseHttpConfig() {
+    http_config = HttpConfig{};
+    if (!config["http"]) {
+        return;
+    }
+    const auto& http_node = config["http"];
+    if (!http_node.IsMap()) {
+        throw ConfigurationError("'http' must be a YAML map", "http");
+    }
+    for (const auto& kv : http_node) {
+        if (!kv.first.IsScalar()) {
+            continue;
+        }
+        const std::string key = kv.first.Scalar();
+        if (key != "trusted-proxies") {
+            CROW_LOG_WARNING << "Unknown configuration key `http." << key << "` is ignored; nothing reads it.";
+        }
+    }
+    if (const auto proxies = http_node["trusted-proxies"]) {
+        if (!proxies.IsSequence()) {
+            throw ConfigurationError("'http.trusted-proxies' must be a list of IP addresses or CIDRs",
+                                     "http.trusted-proxies");
+        }
+        for (const auto& item : proxies) {
+            if (!item.IsScalar()) {
+                throw ConfigurationError("'http.trusted-proxies' entries must be strings",
+                                         "http.trusted-proxies");
+            }
+            const std::string cidr = item.as<std::string>();
+            TrustedProxyRule rule;
+            std::string err;
+            if (!ParseTrustedProxyRule(cidr, rule, &err)) {
+                throw ConfigurationError(err, "http.trusted-proxies");
+            }
+            http_config.trusted_proxies.push_back(cidr);
+            http_config.trusted_proxy_rules.push_back(rule);
+        }
+    }
+}
+
+std::string ConfigManager::resolveClientIp(const crow::request& req) const {
+    if (http_config.trusted_proxy_rules.empty()) {
+        return ResolveClientIp(req.remote_ip_address, {}, http_config.trusted_proxy_rules);
+    }
+    std::vector<std::string_view> xff_headers;
+    auto range = req.headers.equal_range("X-Forwarded-For");
+    for (auto it = range.first; it != range.second; ++it) {
+        xff_headers.emplace_back(it->second);
+    }
+    return ResolveClientIp(req.remote_ip_address, xff_headers, http_config.trusted_proxy_rules);
 }
 
 const CapturePolicy& ConfigManager::getCapturePolicy() const {

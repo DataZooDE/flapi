@@ -20,6 +20,7 @@
 #include <yaml-cpp/yaml.h>
 
 #include "audit_logger.hpp"
+#include "request_context.hpp"
 #include "trace_capture_policy.hpp"
 #include "tracing_config.hpp"
 #include "route_translator.hpp"
@@ -70,6 +71,11 @@ struct ConnectionConfig {
 struct HeartbeatConfig {
     bool enabled = false;
     std::unordered_map<std::string, std::string> params;
+};
+
+struct HttpConfig {
+    std::vector<std::string> trusted_proxies;
+    std::vector<TrustedProxyRule> trusted_proxy_rules;
 };
 
 struct RateLimitConfig {
@@ -746,6 +752,7 @@ public:
     // failure aborting loadConfig(). Off by default - a server must not start with
     // a file it could not load. Set before loadConfig().
     void setCollectLoadErrors(bool collect) { collect_load_errors_ = collect; }
+    void setOpenAuditSink(bool open) { open_audit_sink_ = open; }
     const std::vector<std::string>& getLoadErrors() const { return load_errors_; }
     const std::vector<std::string>& getLoadWarnings() const { return load_warnings_; }
 
@@ -773,6 +780,8 @@ public:
     const DuckDBConfig& getDuckDBConfig() const;
     const HttpsConfig& getHttpsConfig() const;
     const CorsConfig& getCorsConfig() const { return cors_config; }
+    const HttpConfig& getHttpConfig() const { return http_config; }
+    std::string resolveClientIp(const crow::request& req) const;
     bool isHttpsEnforced() const;
     bool isAuthEnabled() const;
     std::optional<OIDCConfig> getGlobalOIDCConfig() const;
@@ -880,6 +889,7 @@ public:
     // silently diverge.
     const CapturePolicy& getCapturePolicy() const;
     const std::string& getLogLevel() const { return log_level; }
+    void setLogLevel(const std::string& level) { log_level = level; }
     int getStallTimeoutSeconds() const { return stall_timeout_s; }
     /// `max-request-body-bytes`: a request with a larger body is refused with 413
     /// while it is read, before any middleware or route. 0: no limit.
@@ -1244,7 +1254,9 @@ protected:
     MCPConfig mcp_config;
     StorageConfig storage_config;
     AuditConfig audit_config;
+    HttpConfig http_config;
     std::shared_ptr<AuditLogger> audit_logger_;   // built in parseAuditConfig()
+    bool open_audit_sink_ = true;
     bool telemetry_enabled = true;
     double telemetry_sample_rate = 1.0;
     ExtendedYamlParser yaml_parser;
@@ -1267,6 +1279,7 @@ protected:
     void parseDuckDBConfig();
     void parseHttpsConfig();
     void parseCorsConfig();
+    void parseHttpConfig();
     void parseTemplateConfig();
     void parseDuckLakeConfig();
     void parseDuckDBHardeningConfig();

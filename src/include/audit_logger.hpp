@@ -24,6 +24,7 @@ struct AuditEvent {
     std::string trace_id;                 // 32 hex chars
     std::string span_id;                  // 16 hex chars
     std::string principal = "anonymous";  // username, or "anonymous" when unauthenticated
+    std::string client_ip;                // resolved client IP (peer or trusted XFF)
     std::string method;                   // "GET", "POST", "tools/call", etc.
     std::string target;                   // url path or tool name
     std::string status;                   // "success", "denied", "error:<code>" — free-form

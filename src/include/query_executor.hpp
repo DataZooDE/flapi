@@ -95,13 +95,18 @@ public:
     // `max_rows`; finding out reads at most one more chunk. A streaming result's error (which
     // DuckDB reports only when a fetch fails) is thrown.
     static crow::json::wvalue convertResultToJson(const duckdb_result& result,
-                                                  idx_t max_rows = static_cast<idx_t>(-1), bool* more = nullptr);
+                                                  idx_t max_rows = static_cast<idx_t>(-1),
+                                                  bool* more = nullptr,
+                                                  idx_t exclude_trailing_cols = 0,
+                                                  std::optional<int64_t>* captured_trailing_int64 = nullptr);
     // Converts row by row into `sink`; returns the number of rows delivered.
     static idx_t streamResult(const duckdb_result& result, idx_t max_rows, const ResultSink& sink,
-                              bool* more = nullptr);
+                              bool* more = nullptr, idx_t exclude_trailing_cols = 0,
+                              std::optional<int64_t>* captured_trailing_int64 = nullptr);
     // ResultSink::json_rows: rows written from the vectors into `out`, no wvalue per row.
     static idx_t streamResultAsJsonText(const duckdb_result& result, const std::vector<std::string>& names,
-                                        idx_t max_rows, std::string& out, bool* more = nullptr);
+                                        idx_t max_rows, std::string& out, bool* more = nullptr,
+                                        std::optional<int64_t>* captured_trailing_int64 = nullptr);
     // One row as dumpData() prints it inside the list (columns in SELECT order).
     static void appendRow(const crow::json::wvalue& row, const std::vector<std::string>& columns, std::string& out);
 
@@ -125,7 +130,8 @@ public:
     static std::string normaliseNumberText(const std::string& text);
     
 private:
-    static std::tuple<std::vector<std::string>, std::vector<duckdb_type>> extractNamesAndTypes(duckdb_result& result);
+    static std::tuple<std::vector<std::string>, std::vector<duckdb_type>> extractNamesAndTypes(
+        duckdb_result& result, idx_t exclude_trailing_cols = 0);
     static std::vector<crow::json::wvalue> convertChunkToJson(const std::vector<std::string> &names, duckdb_data_chunk chunk);
 
     
@@ -230,16 +236,20 @@ public:
     // Not valid on a streaming result (DuckDB does not know the count until the end).
     idx_t rowCount() const { return has_result ? duckdb_row_count(&result) : 0; }
     idx_t columnCount() const { return has_result ? duckdb_column_count(&result) : 0; }
-    std::vector<std::string> columnNames() const {
+    std::vector<std::string> columnNames(idx_t exclude_trailing_cols = 0) const {
         std::vector<std::string> names;
-        for (idx_t i = 0; i < columnCount(); i++) {
+        const idx_t total = columnCount();
+        const idx_t count = total > exclude_trailing_cols ? total - exclude_trailing_cols : 0;
+        for (idx_t i = 0; i < count; i++) {
             names.emplace_back(duckdb_column_name(const_cast<duckdb_result*>(&result), i));
         }
         return names;
     }
-    VaryingJsonTypes varyingJsonTypes() const;
+    VaryingJsonTypes varyingJsonTypes(idx_t exclude_trailing_cols = 0) const;
     
-    crow::json::wvalue toJson(idx_t max_rows = static_cast<idx_t>(-1), bool* more = nullptr) const;
+    crow::json::wvalue toJson(idx_t max_rows = static_cast<idx_t>(-1), bool* more = nullptr,
+                              idx_t exclude_trailing_cols = 0,
+                              std::optional<int64_t>* captured_trailing_int64 = nullptr) const;
 
     // Interrupt an in-flight query on this executor's connection from another
     // thread. Used by the MCP Tasks extension (issue #111) to make tasks/cancel

@@ -201,6 +201,10 @@ void RequestHandler::handleWriteRequest(const crow::request& req, crow::response
         
         // Handle cache operations after successful write
         handleCacheAfterWrite(db_manager, endpoint);
+
+        if (auto* rc = RequestContextScope::current()) {
+            rc->row_count = static_cast<std::int64_t>(writeResult.rows_affected);
+        }
         
         res.write(formatWriteResultJson(writeResult, endpoint.operation.returns_data));
         res.end();
@@ -376,6 +380,9 @@ void RequestHandler::handleGetRequest(const crow::request& req, crow::response& 
 
             res.set_header("Content-Type", "application/vnd.apache.arrow.stream");
             res.set_header("X-Arrow-Rows", std::to_string(arrowResult.rowCount));
+            if (auto* rc = RequestContextScope::current()) {
+                rc->row_count = static_cast<std::int64_t>(arrowResult.rowCount);
+            }
             res.set_header("X-Arrow-Batches", std::to_string(arrowResult.batchCount));
             res.set_header("X-Arrow-Bytes", std::to_string(arrowResult.bytesWritten));
             if (!arrowConfig.codec.empty()) {
@@ -427,6 +434,12 @@ void RequestHandler::handleGetRequest(const crow::request& req, crow::response& 
             endpoint, params, endpoint.with_pagination,
             endpoint.total_count ? DatabaseManager::TotalCount::Exact : DatabaseManager::TotalCount::Skip,
             &sink);
+        if (auto* rc = RequestContextScope::current()) {
+            const idx_t returned = queryResult.streamed
+                                       ? queryResult.streamed_rows
+                                       : static_cast<idx_t>(queryResult.data.size());
+            rc->row_count = static_cast<std::int64_t>(returned);
+        }
         if (!csv) {
             rows_text += ']';
         }

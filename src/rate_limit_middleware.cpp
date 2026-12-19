@@ -67,7 +67,11 @@ bool RateLimitMiddleware::checkPreAuth(const crow::request& req,
         return true;
     }
 
-    const std::string& client_ip = req.remote_ip_address;
+    auto* rc_pre = RequestContextScope::current();
+    const std::string client_ip =
+        (rc_pre != nullptr && !rc_pre->client_ip.empty())
+            ? rc_pre->client_ip
+            : config_manager->resolveClientIp(req);
     const std::string route = endpoint.urlPath.empty() ? req.url : endpoint.urlPath;
     const auto strategy = RateLimitKeyStrategyUtils::parse(limit.key_strategy);
 
@@ -132,7 +136,10 @@ void RateLimitMiddleware::before_handle(crow::request& req, crow::response& res,
 
     // Key `user` and `user-or-ip` ONLY by verified authenticated principal (#281),
     // never by raw unverified Authorization headers.
-    std::string client_ip = req.remote_ip_address;
+    std::string client_ip =
+        (rc != nullptr && !rc->client_ip.empty())
+            ? rc->client_ip
+            : config_manager->resolveClientIp(req);
     std::string verified_principal;
     if (rc != nullptr && rc->authenticated) {
         verified_principal = rc->principal;

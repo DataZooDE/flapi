@@ -292,6 +292,7 @@ public:
 
     void registerRoutes(FlapiApp& app);
     void setDocGenerator(std::shared_ptr<OpenAPIDocGenerator> doc_gen);
+    const std::string& currentLogLevel() const { return current_log_level_; }
     
     bool isEnabled() const { return enabled_; }
     bool validateToken(const crow::request& req) const;

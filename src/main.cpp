@@ -126,9 +126,12 @@ void set_log_level(const std::string& log_level) {
 
 // `collect_load_errors`: --validate-config mode - an endpoint file that fails to load is
 // recorded (ConfigManager::getLoadErrors) instead of aborting, so every one is reported.
-std::shared_ptr<ConfigManager> initializeConfig(const std::string& config_file, bool collect_load_errors = false) {
+std::shared_ptr<ConfigManager> initializeConfig(const std::string& config_file,
+                                              bool collect_load_errors = false,
+                                              bool open_audit_sink = true) {
     std::shared_ptr<ConfigManager> config_manager = std::make_shared<ConfigManager>(std::filesystem::path(config_file));
     config_manager->setCollectLoadErrors(collect_load_errors);
+    config_manager->setOpenAuditSink(open_audit_sink);
     try {
         config_manager->loadConfig();
     } catch (const std::exception& e) {
@@ -840,7 +843,7 @@ int main(int argc, char* argv[])
                 } else {
                     int rc = 0;
                     try {
-                        auto cm = initializeConfig(main_config.string(), /*collect_load_errors=*/true);
+                        auto cm = initializeConfig(main_config.string(), /*collect_load_errors=*/true, /*open_audit_sink=*/false);
                         if (flapi::PathSchemeUtils::IsRemotePath(cm->getTemplatePath())) {
                             std::cerr << "flapi pack: warning: template.path is remote ("
                                       << flapi::PathSchemeUtils::RedactUrl(cm->getTemplatePath())
@@ -1254,7 +1257,9 @@ int main(int argc, char* argv[])
     startup_read_memo.emplace();
     std::shared_ptr<ConfigManager> config_manager;
     try {
-        config_manager = initializeConfig(config_file, /*collect_load_errors=*/validate_config);
+        config_manager = initializeConfig(config_file,
+                                          /*collect_load_errors=*/validate_config,
+                                          /*open_audit_sink=*/!validate_config);
     } catch (const std::exception& e) {
         CROW_LOG_ERROR << "Configuration error: " << e.what();
         CROW_LOG_ERROR << "flAPI cannot start until the configuration is valid.";
@@ -1276,6 +1281,9 @@ int main(int argc, char* argv[])
             log_level = configured;
             set_log_level(log_level);
         }
+    }
+    if (config_manager) {
+        config_manager->setLogLevel(log_level);
     }
 
     // Tracing lifecycle. configure() is a no-op unless an operator explicitly
