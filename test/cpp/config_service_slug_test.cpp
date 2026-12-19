@@ -721,3 +721,105 @@ TEST_CASE("RemoveEndpointFile preserves .sql referenced by unloaded on-disk YAML
     REQUIRE_FALSE(fs::exists(active_yaml));
     REQUIRE(fs::exists(shared_sql));
 }
+
+TEST_CASE("RemoveEndpointFile deletes unreferenced .sql, handles refs, and reports errors",
+          "[config_service][remove_endpoint]") {
+    SlugTestFixture fixture;
+    const std::string config_file = fixture.createMainConfig();
+    auto cm = std::make_shared<ConfigManager>(fs::path(config_file));
+
+    SECTION("unreferenced template is removed along with the YAML") {
+        const std::string solo_sql = fixture.createSqlTemplate("solo_q");
+        const std::string solo_yaml = fixture.createRestEndpoint("solo", "/solo", "solo_q.sql");
+        cm->loadConfig();
+        auto ep = cm->getEndpointForPathAndMethod("/solo", "GET");
+        REQUIRE(ep);
+        cm->removeEndpoint(*ep);
+
+        const std::string warning = endpoint_files::RemoveEndpointFile(*cm, solo_yaml, "solo_q.sql");
+        REQUIRE(warning.empty());
+        REQUIRE_FALSE(fs::exists(solo_yaml));
+        REQUIRE_FALSE(fs::exists(solo_sql));
+    }
+
+    SECTION("template referenced by another loaded endpoint is preserved") {
+        const std::string shared_sql = fixture.createSqlTemplate("loaded_shared");
+        const std::string ep1_yaml = fixture.createRestEndpoint("ep1", "/ep1", "loaded_shared.sql");
+        fixture.createRestEndpoint("ep2", "/ep2", "loaded_shared.sql");
+        cm->loadConfig();
+        auto ep1 = cm->getEndpointForPathAndMethod("/ep1", "GET");
+        REQUIRE(ep1);
+        cm->removeEndpoint(*ep1);
+
+        const std::string warning = endpoint_files::RemoveEndpointFile(*cm, ep1_yaml, "loaded_shared.sql");
+        REQUIRE(warning.empty());
+        REQUIRE_FALSE(fs::exists(ep1_yaml));
+        REQUIRE(fs::exists(shared_sql));
+    }
+
+    SECTION("template referenced by unloaded YAML cache.template-file is preserved") {
+        const std::string cache_sql = fixture.createSqlTemplate("cache_ref_q");
+        const std::string ep_yaml = fixture.createRestEndpoint("cache_ep", "/cache-ep", "cache_ref_q.sql");
+        cm->loadConfig();
+        {
+            std::ofstream unloaded(fixture.temp_dir_ / "other_cache.yaml");
+            unloaded << "url-path: /other-cache\n"
+                     << "method: GET\n"
+                     << "template-source: dummy.sql\n"
+                     << "cache:\n"
+                     << "  enabled: true\n"
+                     << "  table: t\n"
+                     << "  template-file: cache_ref_q.sql\n";
+        }
+        auto ep = cm->getEndpointForPathAndMethod("/cache-ep", "GET");
+        REQUIRE(ep);
+        cm->removeEndpoint(*ep);
+
+        const std::string warning = endpoint_files::RemoveEndpointFile(*cm, ep_yaml, "cache_ref_q.sql");
+        REQUIRE(warning.empty());
+        REQUIRE_FALSE(fs::exists(ep_yaml));
+        REQUIRE(fs::exists(cache_sql));
+    }
+
+    SECTION("template filename appearing in malformed YAML on disk is preserved") {
+        const std::string fragile_sql = fixture.createSqlTemplate("fragile_q");
+        const std::string ep_yaml = fixture.createRestEndpoint("fragile_ep", "/fragile", "fragile_q.sql");
+        cm->loadConfig();
+        {
+            std::ofstream broken(fixture.temp_dir_ / "broken.yaml");
+            broken << "url-path: [unclosed\ntemplate-source: fragile_q.sql\n";
+        }
+        auto ep = cm->getEndpointForPathAndMethod("/fragile", "GET");
+        REQUIRE(ep);
+        cm->removeEndpoint(*ep);
+
+        const std::string warning = endpoint_files::RemoveEndpointFile(*cm, ep_yaml, "fragile_q.sql");
+        REQUIRE(warning.empty());
+        REQUIRE_FALSE(fs::exists(ep_yaml));
+        REQUIRE(fs::exists(fragile_sql));
+    }
+
+    SECTION("empty path or path outside template directory is a no-op") {
+        cm->loadConfig();
+        REQUIRE(endpoint_files::RemoveEndpointFile(*cm, "", "x.sql").empty());
+
+        const fs::path outside_dir = fs::temp_directory_path() / "flapi_outside_remove_test";
+        fs::create_directories(outside_dir);
+        const fs::path outside_yaml = outside_dir / "outside.yaml";
+        std::ofstream(outside_yaml) << "url-path: /outside\n";
+        REQUIRE(endpoint_files::RemoveEndpointFile(*cm, outside_yaml.string(), "").empty());
+        REQUIRE(fs::exists(outside_yaml));
+        fs::remove_all(outside_dir);
+    }
+
+    SECTION("remove failure on non-empty directory returns warning") {
+        cm->loadConfig();
+        const fs::path non_empty_dir = fixture.temp_dir_ / "not_a_file.yaml";
+        fs::create_directories(non_empty_dir);
+        std::ofstream(non_empty_dir / "child.txt") << "x";
+
+        const std::string warning = endpoint_files::RemoveEndpointFile(*cm, non_empty_dir.string(), "");
+        REQUIRE_FALSE(warning.empty());
+        REQUIRE(warning.find("could not delete") != std::string::npos);
+    }
+}

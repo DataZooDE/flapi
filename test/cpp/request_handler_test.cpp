@@ -495,3 +495,194 @@ TEST_CASE("RequestHandler POST Read next link excludes undeclared body/header pa
 
     db_manager->reset();
 }
+
+TEST_CASE("RequestHandler: jsonRvalueToWvalue and jsonFieldToString preserve all JSON value types",
+          "[request_handler][json]") {
+    TempTestConfig temp("request_handler_all_json_types");
+    auto config_manager = temp.createConfigManager();
+    RequestHandler handler(nullptr, config_manager);
+
+    EndpointConfig endpoint;
+    endpoint.urlPath = "/items";
+    endpoint.method = "PUT";
+    endpoint.operation.type = OperationConfig::Write;
+
+    crow::request req;
+    req.method = crow::HTTPMethod::Put;
+    req.body = R"({
+        "str_val": "hello",
+        "pos_int": 42,
+        "neg_int": -7,
+        "float_val": 9.99,
+        "sci_val": 1.25e2,
+        "bool_true": true,
+        "bool_false": false,
+        "null_val": null,
+        "nested_obj": {
+            "inner_obj": {"k": "v"},
+            "inner_arr": [1, -2, 3.5, true, false, null, "x"],
+            "inner_null": null
+        },
+        "arr_val": [{"a": 1.25, "b": false}, [null, 99]]
+    })";
+
+    std::map<std::string, std::string> pathParams;
+    auto params = handler.combineWriteParameters(req, pathParams, endpoint);
+
+    REQUIRE(params.at("str_val") == "hello");
+    REQUIRE(params.at("pos_int") == "42");
+    REQUIRE(params.at("neg_int") == "-7");
+    REQUIRE(params.at("float_val") == "9.99");
+    REQUIRE(params.at("sci_val") == "1.25e2");
+    REQUIRE(params.at("bool_true") == "true");
+    REQUIRE(params.at("bool_false") == "false");
+    REQUIRE(params.at("null_val") == "");
+
+    auto nested = crow::json::load(params.at("nested_obj"));
+    REQUIRE(nested);
+    REQUIRE(std::string(nested["inner_obj"]["k"].s()) == "v");
+    REQUIRE(nested["inner_null"].t() == crow::json::type::Null);
+    REQUIRE(nested["inner_arr"].size() == 7);
+    REQUIRE(nested["inner_arr"][0].i() == 1);
+    REQUIRE(nested["inner_arr"][1].i() == -2);
+    REQUIRE(nested["inner_arr"][2].d() == 3.5);
+    REQUIRE(nested["inner_arr"][3].b() == true);
+    REQUIRE(nested["inner_arr"][4].b() == false);
+    REQUIRE(nested["inner_arr"][5].t() == crow::json::type::Null);
+    REQUIRE(std::string(nested["inner_arr"][6].s()) == "x");
+
+    auto arr = crow::json::load(params.at("arr_val"));
+    REQUIRE(arr);
+    REQUIRE(arr.size() == 2);
+    REQUIRE(arr[0]["a"].d() == 1.25);
+    REQUIRE(arr[0]["b"].b() == false);
+    REQUIRE(arr[1][0].t() == crow::json::type::Null);
+    REQUIRE(arr[1][1].i() == 99);
+}
+
+TEST_CASE("RequestHandler: extractBodyParameters method, whitespace, auth, and field-in rules",
+          "[request_handler][json]") {
+    TempTestConfig temp("request_handler_extract_body_rules");
+    auto config_manager = temp.createConfigManager();
+    RequestHandler handler(nullptr, config_manager);
+
+    EndpointConfig endpoint;
+    endpoint.urlPath = "/items/{id}";
+    endpoint.method = "POST";
+
+    RequestFieldConfig queryField;
+    queryField.fieldName = "q_only";
+    queryField.fieldIn = "query";
+    endpoint.request_fields.push_back(queryField);
+
+    RequestFieldConfig headerField;
+    headerField.fieldName = "x-tenant";
+    headerField.fieldIn = "header";
+    endpoint.request_fields.push_back(headerField);
+
+    RequestFieldConfig bodyField;
+    bodyField.fieldName = "filter";
+    bodyField.fieldIn = "body";
+    endpoint.request_fields.push_back(bodyField);
+
+    SECTION("GET ignores body even when malformed") {
+        crow::request req;
+        req.method = crow::HTTPMethod::Get;
+        req.body = "{not valid json";
+        auto params = handler.combineParameters(req, {}, {{"id", "1"}}, endpoint);
+        REQUIRE(params.at("id") == "1");
+    }
+
+    SECTION("Whitespace-only body is ignored on POST/PUT/PATCH/DELETE") {
+        for (auto m : {crow::HTTPMethod::Post, crow::HTTPMethod::Put, crow::HTTPMethod::Patch, crow::HTTPMethod::Delete}) {
+            crow::request req;
+            req.method = m;
+            req.body = "   \t\r\n  ";
+            auto params = handler.combineParameters(req, {}, {}, endpoint);
+            REQUIRE(params.empty());
+        }
+    }
+
+    SECTION("PATCH and DELETE parse JSON bodies and enforce reserved/source guards") {
+        for (auto m : {crow::HTTPMethod::Patch, crow::HTTPMethod::Delete}) {
+            crow::request req;
+            req.method = m;
+            req.url_params = crow::query_string("?limit=5&offset=10");
+            req.body = R"({
+                "filter": "active",
+                "undeclared": "ok",
+                "q_only": "spoofed_query",
+                "x-tenant": "spoofed_header",
+                "id": "spoofed_path",
+                "__auth_username": "admin",
+                "limit": 999,
+                "offset": 999
+            })";
+            auto params = handler.combineParameters(req, {}, {{"id", "42"}}, endpoint);
+            REQUIRE(params.at("filter") == "active");
+            REQUIRE(params.at("undeclared") == "ok");
+            REQUIRE(params.find("q_only") == params.end());
+            REQUIRE(params.find("x-tenant") == params.end());
+            REQUIRE(params.at("id") == "42");
+            REQUIRE(params.find("__auth_username") == params.end());
+            // Explicit ?limit=/?offset= wins when preserve_query_pagination is true.
+            REQUIRE(params.at("limit") == "5");
+            REQUIRE(params.at("offset") == "10");
+        }
+    }
+
+    SECTION("non-object and malformed JSON bodies throw BadRequestError") {
+        for (const std::string& bad : {std::string("{"), std::string("[]"), std::string("true"), std::string("null"), std::string("42")}) {
+            crow::request req;
+            req.method = crow::HTTPMethod::Put;
+            req.body = bad;
+            INFO("body: " << bad);
+            REQUIRE_THROWS_AS(handler.combineParameters(req, {}, {}, endpoint), BadRequestError);
+        }
+    }
+}
+
+TEST_CASE("RequestHandler: filterNextQuery decodes percent-encoded keys and keeps '+' literal",
+          "[request_handler][post_read][url_decode]") {
+    TempTestConfig temp(
+        "project-name: test\nproject-description: test\ntemplate:\n  path: ./sqls\n"
+        "connections:\n  test:\n    properties:\n      database: ':memory:'\n",
+        "req_handler_url_decode");
+    auto tpl_path = temp.writeSqlTemplate("q.sql", "SELECT range AS id FROM range(5) ORDER BY id");
+    auto config_manager = temp.createConfigManager();
+    auto db_manager = std::make_shared<DatabaseManager>();
+    db_manager->initializeDBManagerFromConfig(config_manager);
+
+    EndpointConfig endpoint;
+    endpoint.urlPath = "/search";
+    endpoint.method = "POST";
+    endpoint.operation.type = OperationConfig::Read;
+    endpoint.with_pagination = true;
+    endpoint.templateSource = tpl_path.string();
+    endpoint.connection.push_back("test");
+
+    RequestHandler handler(db_manager, config_manager);
+    crow::request req;
+    req.method = crow::HTTPMethod::Post;
+    req.url = "/search";
+    // Include spaces (%20), slash (%2F), literal '+', UTF-8 (café), and literal '%' (%25).
+    req.url_params = crow::query_string("?limit=2&offset=0&keep%20me=yes&a+b=plus");
+    req.body = std::string("{\"a/b\":\"drop\",\"a b\":\"drop\",\"caf\xC3\xA9\":\"drop\",\"pct%2\":\"drop\"}");
+    crow::response res;
+
+    handler.handleRequest(req, res, endpoint, {}, {});
+    REQUIRE(res.code == 200);
+    auto body = crow::json::load(res.body);
+    REQUIRE(body);
+    const std::string next_url = body["next"].s();
+    INFO("next_url: " << next_url);
+    CHECK(next_url.find("offset=2") != std::string::npos);
+    CHECK(next_url.find("keep%2520me=yes") != std::string::npos);
+    CHECK(next_url.find("a%2Bb=plus") != std::string::npos);
+    CHECK(next_url.find("a%2Fb") == std::string::npos);
+    CHECK(next_url.find("a%20b") == std::string::npos);
+    CHECK(next_url.find("caf%C3%A9") == std::string::npos);
+    CHECK(next_url.find("pct%252") == std::string::npos);
+
+    db_manager->reset();
+}

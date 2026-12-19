@@ -480,3 +480,118 @@ TEST_CASE_METHOD(SchemaTestFixture, "SchemaHandler: ?tables=false returns full s
     REQUIRE(r_res.code == 404);
 }
 
+TEST_CASE_METHOD(SchemaTestFixture, "SchemaHandler: database, connection, and table filters",
+                 "[schema][config_service][filters]") {
+    createTestTables();
+
+    SECTION("?connection= matches configured connection and unknown connection yields empty tables") {
+        crow::request req_ok;
+        req_ok.url_params = crow::query_string("?tables=true&connection=memory");
+        auto res_ok = schema_handler->getSchema(req_ok);
+        REQUIRE(res_ok.code == 200);
+        auto json_ok = crow::json::load(res_ok.body);
+        REQUIRE(json_ok);
+        REQUIRE(json_ok.has("tables"));
+
+        crow::request req_missing;
+        req_missing.url_params = crow::query_string("?tables=true&connection=does_not_exist");
+        auto res_missing = schema_handler->getSchema(req_missing);
+        REQUIRE(res_missing.code == 200);
+        auto json_missing = crow::json::load(res_missing.body);
+        REQUIRE(json_missing);
+        REQUIRE(json_missing.has("tables"));
+        REQUIRE(json_missing["tables"].size() == 0);
+
+        // Configured connection name ("default") executes the ATTACH-alias regex path.
+        crow::request req_conn;
+        req_conn.url_params = crow::query_string("?tables=true&connection=default");
+        auto res_conn = schema_handler->getSchema(req_conn);
+        REQUIRE(res_conn.code == 200);
+    }
+
+    SECTION("?database= filters by database_name and unknown database yields empty result") {
+        crow::request req_missing;
+        req_missing.url_params = crow::query_string("?tables=true&database=nonexistent_db");
+        auto res_missing = schema_handler->getSchema(req_missing);
+        REQUIRE(res_missing.code == 200);
+        auto json_missing = crow::json::load(res_missing.body);
+        REQUIRE(json_missing);
+        REQUIRE(json_missing.has("tables"));
+        REQUIRE(json_missing["tables"].size() == 0);
+
+        crow::request req_full;
+        req_full.url_params = crow::query_string("?database=nonexistent_db");
+        auto res_full = schema_handler->getSchema(req_full);
+        REQUIRE(res_full.code == 200);
+        auto json_full = crow::json::load(res_full.body);
+        REQUIRE(json_full);
+        REQUIRE(json_full.size() == 0);
+    }
+
+    SECTION("?table= supports unqualified, qualified, nonexistent, and quote-escaped names") {
+        crow::request req_unqual;
+        req_unqual.url_params = crow::query_string("?tables=true&table=test_users");
+        auto res_unqual = schema_handler->getSchema(req_unqual);
+        REQUIRE(res_unqual.code == 200);
+        auto json_unqual = crow::json::load(res_unqual.body);
+        REQUIRE(json_unqual["tables"].size() == 1);
+        REQUIRE(std::string(json_unqual["tables"][0]["name"].s()) == "test_users");
+
+        crow::request req_qual;
+        req_qual.url_params = crow::query_string("?tables=true&table=main.test_products");
+        auto res_qual = schema_handler->getSchema(req_qual);
+        REQUIRE(res_qual.code == 200);
+        auto json_qual = crow::json::load(res_qual.body);
+        REQUIRE(json_qual["tables"].size() == 1);
+        REQUIRE(std::string(json_qual["tables"][0]["name"].s()) == "test_products");
+
+        crow::request req_missing;
+        req_missing.url_params = crow::query_string("?tables=true&table=no_such_table");
+        auto res_missing = schema_handler->getSchema(req_missing);
+        REQUIRE(res_missing.code == 200);
+        auto json_missing = crow::json::load(res_missing.body);
+        REQUIRE(json_missing["tables"].size() == 0);
+
+        crow::request req_quote;
+        req_quote.url_params = crow::query_string("?tables=true&table=foo'bar");
+        auto res_quote = schema_handler->getSchema(req_quote);
+        REQUIRE(res_quote.code == 200);
+        auto json_quote = crow::json::load(res_quote.body);
+        REQUIRE(json_quote["tables"].size() == 0);
+    }
+
+    SECTION("?format=completion with ?table= filter narrows tables and columns") {
+        crow::request req;
+        req.url_params = crow::query_string("?format=completion&table=test_users");
+        auto res = schema_handler->getSchema(req);
+        REQUIRE(res.code == 200);
+        auto json = crow::json::load(res.body);
+        REQUIRE(json);
+        REQUIRE(json.has("tables"));
+        REQUIRE(json.has("columns"));
+        REQUIRE(json["tables"].size() == 1);
+        REQUIRE(std::string(json["tables"][0]["name"].s()) == "test_users");
+        REQUIRE(json["columns"].size() == 5);
+    }
+
+    SECTION("?connections=true returns configured connection metadata") {
+        crow::request req;
+        req.url_params = crow::query_string("?connections=true");
+        auto res = schema_handler->getSchema(req);
+        REQUIRE(res.code == 200);
+        auto json = crow::json::load(res.body);
+        REQUIRE(json);
+        REQUIRE(json.has("connections"));
+        REQUIRE(json["connections"].size() == 1);
+        REQUIRE(std::string(json["connections"][0]["name"].s()) == "default");
+        REQUIRE(std::string(json["connections"][0]["status"].s()) == "configured");
+    }
+
+    SECTION("null DatabaseManager returns 500") {
+        SchemaHandler bad_handler(config_manager, nullptr);
+        crow::request req;
+        auto res = bad_handler.getSchema(req);
+        REQUIRE(res.code == 500);
+    }
+}
+
