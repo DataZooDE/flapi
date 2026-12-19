@@ -296,12 +296,34 @@ def _assert_mcp_app_flow(base_url: str) -> None:
     assert csp["resourceDomains"] == [base_url]
     assert csp["connectDomains"] == [base_url]
 
-    # 4. /ui-assets/<version>/... serves MIME types + Cache-Control + rejects traversal
+    # 4. /ui-assets/<version>/... serves MIME types + Cache-Control + strict CSP + rejects traversal
     js_res = requests.get(f"{base_url}/ui-assets/0.4.2/app.js", timeout=5)
     assert js_res.status_code == 200
     assert "javascript" in js_res.headers.get("Content-Type", "")
     assert "immutable" in js_res.headers.get("Cache-Control", "")
+    assert js_res.headers.get("X-Content-Type-Options") == "nosniff"
+    assert "default-src 'none'" in js_res.headers.get("Content-Security-Policy", "")
+    assert "sandbox" in js_res.headers.get("Content-Security-Policy", "")
     assert "__anofoxRendererBooted" in js_res.text
+
+    # 5. Spoofed Host / X-Forwarded-Proto from untrusted peer cannot inject attacker origin into ui:// shell or CSP
+    spoof_res = requests.post(
+        f"{base_url}/mcp/jsonrpc",
+        headers={
+            "Content-Type": "application/json",
+            "Mcp-Session-Id": app_sid,
+            "Authorization": f"Bearer {planner_token}",
+            "Host": "evil.example:9999",
+            "X-Forwarded-Proto": "https",
+        },
+        json={"jsonrpc": "2.0", "id": 99, "method": "resources/read", "params": {"uri": "ui://flapi/dashboards/carrier-decision"}},
+        timeout=10,
+    )
+    assert spoof_res.status_code == 200
+    spoof_item = spoof_res.json()["result"]["contents"][0]
+    assert "evil.example" not in spoof_item["text"]
+    assert "https://evil.example" not in json.dumps(spoof_item["_meta"])
+    assert spoof_item["_meta"]["ui"]["csp"]["resourceDomains"] == [base_url]
 
     wasm_res = requests.get(f"{base_url}/ui-assets/0.4.2/renderer.wasm", timeout=5)
     assert wasm_res.status_code == 200

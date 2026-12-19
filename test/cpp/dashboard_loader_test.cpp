@@ -1,10 +1,12 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <random>
+#include <thread>
 
 #include "dashboard_config.hpp"
 #include "dashboard_loader.hpp"
@@ -134,6 +136,76 @@ TEST_CASE("DashboardLoader: planAndLint enforces contract, fails on lint errors,
         REQUIRE(res_json.find("CREATE TEMP TABLE") == std::string::npos);
         REQUIRE(res_json.find("getvariable") == std::string::npos);
     }
+
+    SECTION("V-12: planAndLint rejects empty/duplicate tab ids, duplicate panel names, unknown var types, and non-scalar defaults") {
+        auto run_plan = [&](const std::string& plan_json) {
+            DashboardConfig d;
+            d.id = "bad-plan";
+            d.script_sql = "-- dummy";
+            auto qfn = [&](const std::string& sql, const std::string&) -> std::string {
+                if (sql.find("anofox_lint_dashboard") != std::string::npos) {
+                    return "[]";
+                }
+                return plan_json;
+            };
+            DashboardLoader::planAndLint(d, qfn);
+        };
+
+        REQUIRE_THROWS(run_plan(R"({"version":"1.0","tabs":[{"id":"","panels":[{"name":"p1","sql":"SELECT 1"}]}]})"));
+        REQUIRE_THROWS(run_plan(R"({"version":"1.0","tabs":[{"id":"t1","panels":[{"name":"p1","sql":"SELECT 1"}]},{"id":"t1","panels":[{"name":"p2","sql":"SELECT 2"}]}]})"));
+        REQUIRE_THROWS(run_plan(R"({"version":"1.0","tabs":[{"id":"t1","panels":[{"name":"dup","sql":"SELECT 1"}]},{"id":"t2","panels":[{"name":"dup","sql":"SELECT 2"}]}]})"));
+        REQUIRE_THROWS(run_plan(R"({"version":"1.0","tabs":[{"id":"t1","panels":[{"name":"p1","sql":"SELECT 1"}]}],"vars":[{"name":"x","type":"float64"}]})"));
+        REQUIRE_THROWS(run_plan(R"({"version":"1.0","tabs":[{"id":"t1","panels":[{"name":"p1","sql":"SELECT 1"}]}],"vars":[{"name":"x","type":"string","default":{"nested":1}}]})"));
+    }
+
+    SECTION("V-20: max-rows conversion error names dashboard id and tool schemas set additionalProperties: false") {
+        TempDashboardDir tmp("dash_bad_maxrows");
+        tmp.writeFile("dashboards/x.sql", "SELECT 1;\n");
+        tmp.writeFile("dashboards/x.yaml", R"(
+dashboard:
+  id: bad-rows-dash
+  source: x.sql
+  connection: [ncr]
+  max-rows: not_a_number
+)");
+        LocalFileProvider provider;
+        ExtendedYamlParser parser;
+        REQUIRE_THROWS_WITH(
+            DashboardLoader::parseFromFile((tmp.dir / "dashboards/x.yaml").string(), tmp.dir, parser, provider),
+            ContainsSubstring("bad-rows-dash") && ContainsSubstring("max-rows"));
+
+        for (const auto& schema : {
+                 buildDashboardPanelInputSchema(),
+                 buildOpenDashboardInputSchema(),
+                 buildSetDashboardViewInputSchema(),
+                 buildRenderDashboardViewInputSchema(),
+             }) {
+            auto parsed = crow::json::load(schema.dump());
+            REQUIRE(parsed);
+            REQUIRE(parsed.has("additionalProperties"));
+            REQUIRE(parsed["additionalProperties"].b() == false);
+        }
+    }
+
+    SECTION("symlink containment: parseFromFile rejects source symlink escaping project_base_dir") {
+        TempDashboardDir outside("dash_outside");
+        outside.writeFile("secret.sql", "SELECT 'secret';\n");
+        TempDashboardDir tmp("dash_sym");
+        std::error_code ec;
+        std::filesystem::create_symlink(outside.dir / "secret.sql", tmp.dir / "dashboards/leak.sql", ec);
+        if (!ec) {
+            tmp.writeFile("dashboards/leak.yaml", R"(
+dashboard:
+  id: sym-dash
+  source: leak.sql
+  connection: [ncr]
+)");
+            LocalFileProvider provider;
+            ExtendedYamlParser parser;
+            REQUIRE_THROWS(
+                DashboardLoader::parseFromFile((tmp.dir / "dashboards/leak.yaml").string(), tmp.dir, parser, provider));
+        }
+    }
 }
 
 TEST_CASE("DashboardExecutor: validates vars/roles and executes isolated connection-scoped queries (#308)",
@@ -257,7 +329,225 @@ connections:
         REQUIRE(res_panel.error_message.find("CREATE SECRET") != std::string::npos);
     }
 
+    SECTION("V-16: rejects fractional and exponent page.limit / page.offset") {
+        for (const char* payload : {
+                 R"({"dashboard":"carrier-decision","panel":"carrier_perf","page":{"limit":1.5}})",
+                 R"({"dashboard":"carrier-decision","panel":"carrier_perf","page":{"limit":1e2}})",
+                 R"({"dashboard":"carrier-decision","panel":"carrier_perf","page":{"offset":1.5}})",
+             }) {
+            auto bad_page = crow::json::load(payload);
+            auto r = DashboardExecutor::execute(dash, bad_page, {"planner"}, true, *db);
+            REQUIRE_FALSE(r.success);
+            REQUIRE(r.error_code == -32602);
+            REQUIRE(r.http_status == 400);
+        }
+    }
+
+    SECTION("V-09: sanitizes raw DuckDB execution errors instead of exposing table/column names") {
+        DashboardConfig err_dash = dash;
+        err_dash.plan.tabs[0].panels[0].sql = "SELECT private_col_secret FROM missing_internal_tbl_abc";
+        auto args = crow::json::load(R"({"dashboard":"carrier-decision","panel":"carrier_perf"})");
+        auto r = DashboardExecutor::execute(err_dash, args, {"planner"}, true, *db);
+        REQUIRE_FALSE(r.success);
+        REQUIRE(r.error_message.find("missing_internal_tbl_abc") == std::string::npos);
+        REQUIRE(r.error_message.find("private_col_secret") == std::string::npos);
+    }
+
     db->shutdown();
+}
+
+TEST_CASE("DashboardExecutor: V-11 holds serialised access on serialize-access connections",
+          "[dashboards][executor]") {
+    TempDashboardDir tmp("dash_serial");
+    tmp.writeFile("flapi.yaml", R"(
+project-name: dash-serial-test
+template:
+  path: ./sqls
+connections:
+  ser:
+    serialize-access: true
+    init: |
+      CREATE TABLE _serial_probe (id INT PRIMARY KEY, v INT);
+      INSERT INTO _serial_probe VALUES (1, 0);
+    properties:
+      database: ':memory:'
+)");
+    auto cm = std::make_shared<ConfigManager>(tmp.dir / "flapi.yaml");
+    cm->loadConfig();
+    auto db = std::make_shared<DatabaseManager>();
+    db->initializeDBManagerFromConfig(cm);
+
+    DashboardConfig dash;
+    dash.id = "serial-dash";
+    dash.connections = {"ser"};
+    dash.planned = true;
+    dash.plan.version = "1.0";
+    dash.plan.setup_sql = "UPDATE _serial_probe SET v = v + 1 WHERE id = 1;";
+    DashboardTabDef tab;
+    tab.id = "main";
+    DashboardPanelDef p;
+    p.name = "p1";
+    p.sql = "SELECT v FROM _serial_probe WHERE id = 1";
+    tab.panels.push_back(p);
+    dash.plan.tabs.push_back(tab);
+
+    std::atomic<int> failures{0};
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 8; ++t) {
+        workers.emplace_back([&]() {
+            for (int i = 0; i < 5; ++i) {
+                auto args = crow::json::load(R"({"dashboard":"serial-dash","panel":"p1"})");
+                auto r = DashboardExecutor::execute(dash, args, {}, false, *db);
+                if (!r.success) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    for (auto& w : workers) {
+        w.join();
+    }
+    REQUIRE(failures.load() == 0);
+    db->shutdown();
+}
+
+TEST_CASE("ConfigManager: V-06 reload CAS race, cross-type cleanup, asset version check, and ui-assets-dir '..' rejection",
+          "[dashboards][loader]") {
+    SECTION("rejects '..' in dashboards.ui-assets-dir") {
+        TempDashboardDir tmp("dash_ui_dotdot");
+        tmp.writeFile("flapi.yaml", R"(
+project-name: dash-dotdot
+template:
+  path: ./sqls
+dashboards:
+  ui-assets-dir: ../outside
+connections:
+  inmem:
+    properties:
+      database: ':memory:'
+)");
+        auto cm = std::make_shared<ConfigManager>(tmp.dir / "flapi.yaml");
+        REQUIRE_THROWS_AS(cm->loadConfig(), ConfigurationError);
+    }
+
+    SECTION("reloadEndpointFile cleans up stale entries on dashboard <-> endpoint switch and checks asset version") {
+        TempDashboardDir tmp("dash_reload_switch");
+        tmp.writeFile("ui-assets/manifest.json", R"({"version":"1.0","entry":"app.js"})");
+        tmp.writeFile("ui-assets/app.js", "console.log(1);");
+        tmp.writeFile("sqls/morph.sql", "SELECT 1 AS ok;\n");
+        tmp.writeFile("sqls/morph.yaml", R"(
+url-path: /morph
+method: GET
+template-source: morph.sql
+connection: [inmem]
+)");
+        tmp.writeFile("flapi.yaml", R"(
+project-name: dash-morph
+template:
+  path: ./sqls
+dashboards:
+  ui-assets-dir: ./ui-assets
+connections:
+  inmem:
+    properties:
+      database: ':memory:'
+)");
+        auto cm = std::make_shared<ConfigManager>(tmp.dir / "flapi.yaml");
+        cm->loadConfig();
+        cm->setDashboardPlanner([](DashboardConfig& d) {
+            d.planned = true;
+            d.plan.version = d.script_sql.find("VER_1_1") != std::string::npos ? "1.1" : "1.0";
+            DashboardTabDef t;
+            t.id = "main";
+            DashboardPanelDef p;
+            p.name = "p1";
+            p.sql = "SELECT 1";
+            t.panels.push_back(p);
+            d.plan.tabs.push_back(t);
+        });
+        REQUIRE(cm->endpointsSnapshot()->size() == 1);
+        REQUIRE(cm->liveDashboardsSnapshot()->empty());
+
+        // Switch endpoint -> dashboard via reloadEndpointFile
+        tmp.writeFile("sqls/morph.yaml", R"(
+dashboard:
+  id: morphed-dash
+  source: morph.sql
+  connection: [inmem]
+)");
+        auto r1 = cm->reloadEndpointFile(tmp.dir / "sqls/morph.yaml");
+        REQUIRE(r1.ok);
+        REQUIRE(cm->endpointsSnapshot()->empty());
+        REQUIRE(cm->liveDashboardsSnapshot()->size() == 1);
+
+        // Reloading with mismatched plan version (1.1 vs manifest 1.0) must be rejected
+        tmp.writeFile("sqls/morph.sql", "-- VER_1_1\nSELECT 1 AS ok;\n");
+        auto r_bad_ver = cm->reloadEndpointFile(tmp.dir / "sqls/morph.yaml");
+        REQUIRE_FALSE(r_bad_ver.ok);
+        REQUIRE(cm->getDashboardById("morphed-dash").has_value());
+
+        // Switch dashboard -> endpoint via reloadEndpointFile
+        tmp.writeFile("sqls/morph.yaml", R"(
+url-path: /morph2
+method: GET
+template-source: morph.sql
+connection: [inmem]
+)");
+        auto r2 = cm->reloadEndpointFile(tmp.dir / "sqls/morph.yaml");
+        REQUIRE(r2.ok);
+        REQUIRE(cm->endpointsSnapshot()->size() == 1);
+        REQUIRE(cm->liveDashboardsSnapshot()->empty());
+    }
+
+    SECTION("reloadEndpoints refuses swap when dashboards_snapshot changed concurrently") {
+        TempDashboardDir tmp("dash_reload_cas");
+        tmp.writeFile("sqls/d1.sql", "SELECT 1 AS ok;\n");
+        tmp.writeFile("sqls/d1.yaml", R"(
+dashboard:
+  id: d1
+  source: d1.sql
+  connection: [inmem]
+)");
+        tmp.writeFile("sqls/d2.sql", "SELECT 2 AS ok;\n");
+        tmp.writeFile("flapi.yaml", R"(
+project-name: dash-cas
+template:
+  path: ./sqls
+connections:
+  inmem:
+    properties:
+      database: ':memory:'
+)");
+        auto cm = std::make_shared<ConfigManager>(tmp.dir / "flapi.yaml");
+        cm->loadConfig();
+        std::atomic<bool> injected{false};
+        cm->setDashboardPlanner([&](DashboardConfig& d) {
+            d.planned = true;
+            d.plan.version = "1.0";
+            DashboardTabDef t;
+            t.id = "main";
+            DashboardPanelDef p;
+            p.name = "p1";
+            p.sql = "SELECT 1";
+            t.panels.push_back(p);
+            d.plan.tabs.push_back(t);
+            if (!injected.exchange(true)) {
+                tmp.writeFile("sqls/d2.yaml", R"(
+dashboard:
+  id: d2
+  source: d2.sql
+  connection: [inmem]
+)");
+                auto concurrent = cm->reloadEndpointFile(tmp.dir / "sqls/d2.yaml");
+                REQUIRE(concurrent.ok);
+            }
+        });
+
+        auto res = cm->reloadEndpoints();
+        REQUIRE(res.outcome == EndpointsReloadResult::Outcome::Conflict);
+        // Concurrent dashboard d2 must still be preserved!
+        REQUIRE(cm->getDashboardById("d2").has_value());
+    }
 }
 
 }  // namespace test

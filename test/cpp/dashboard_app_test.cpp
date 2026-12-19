@@ -159,6 +159,60 @@ TEST_CASE("DashboardViewValidator validates and normalizes stateless view state"
         REQUIRE(res.error_code == -32602);
         REQUIRE(res.error_message.find("selection") != std::string::npos);
     }
+
+    SECTION("V-08: oversized view.vars string returns -32602 / 400 naming the variable") {
+        DashboardConfig dash_free = dash;
+        dash_free.plan.vars.push_back({"search_text", "string", "", true, {}});
+        dash_free.vars_allowlist.push_back("search_text");
+
+        const std::string big_val(2048, 'x');
+        auto view_json = crow::json::load(R"({"vars":{"search_text":")" + big_val + R"("}})");
+        auto res = DashboardViewValidator::validateAndNormalize(dash_free, &view_json, /*require_view=*/true);
+        REQUIRE_FALSE(res.valid);
+        REQUIRE(res.http_status == 400);
+        REQUIRE(res.error_code == -32602);
+        REQUIRE(res.error_message.find("search_text") != std::string::npos);
+    }
+
+    SECTION("V-10: typed vars serialize with JSON types matching view_schema, and selection.range schema allows object or array") {
+        DashboardConfig typed_dash = dash;
+        typed_dash.plan.vars.push_back({"top_n", "integer", "5", true, {}});
+        typed_dash.plan.vars.push_back({"ratio", "number", "2.5", true, {}});
+        typed_dash.plan.vars.push_back({"active", "boolean", "true", true, {}});
+        typed_dash.vars_allowlist.push_back("top_n");
+        typed_dash.vars_allowlist.push_back("ratio");
+        typed_dash.vars_allowlist.push_back("active");
+
+        auto view_json = crow::json::load(R"({"vars":{"top_n":10,"ratio":1.25,"active":false}})");
+        auto res = DashboardViewValidator::validateAndNormalize(typed_dash, &view_json, /*require_view=*/true);
+        REQUIRE(res.valid);
+
+        auto dumped = crow::json::load(res.view.toJson().dump());
+        REQUIRE(dumped);
+        REQUIRE(dumped["vars"]["top_n"].t() == crow::json::type::Number);
+        REQUIRE(dumped["vars"]["top_n"].i() == 10);
+        REQUIRE(dumped["vars"]["ratio"].t() == crow::json::type::Number);
+        REQUIRE(dumped["vars"]["active"].t() == crow::json::type::False);
+
+        auto schema = crow::json::load(buildDashboardViewSchema(typed_dash).dump());
+        REQUIRE(schema);
+        const auto& range_schema = schema["properties"]["selection"]["properties"]["range"];
+        REQUIRE(range_schema.has("oneOf"));
+        REQUIRE(range_schema["oneOf"].size() == 2);
+    }
+
+    SECTION("V-12: rejects hex-float literals like 0x1p3 for number variables") {
+        DashboardConfig num_dash = dash;
+        num_dash.plan.vars.push_back({"threshold", "number", "1.0", true, {}});
+        num_dash.vars_allowlist.push_back("threshold");
+
+        auto view_json = crow::json::load(R"({"vars":{"threshold":"0x1p3"}})");
+        auto res = DashboardViewValidator::validateAndNormalize(num_dash, &view_json, /*require_view=*/true);
+        REQUIRE_FALSE(res.valid);
+        REQUIRE(res.error_code == -32602);
+        REQUIRE(res.http_status == 400);
+        REQUIRE(res.error_message.find("threshold") != std::string::npos);
+    }
 }
 
 TEST_CASE("MCPClientCapabilitiesDetector negotiates io.modelcontextprotocol/ui ext-apps", "[dashboards][mcp-app]") {
@@ -281,5 +335,29 @@ TEST_CASE("DashboardAppHandler enforces strict origin CSP, asset traversal prote
         REQUIRE(parsed["model_context_schema"]["properties"].has("dashboard"));
         REQUIRE(parsed["model_context_schema"]["properties"].has("view"));
         REQUIRE(parsed["model_context_schema"]["properties"].has("visible_panels"));
+    }
+
+    SECTION("V-02 / V-13 / V-14 / V-17: shell enforces postMessage auth, UTF-8 model context cap, renderSeq, and optional assets") {
+        const DashboardConfig dash = makeSampleDashboard();
+        const std::string origin = "http://127.0.0.1:18080";
+        const std::string html = DashboardAppHandler::renderUiShellHtml(dash, origin, "0.4.2");
+        REQUIRE(html.find("ev.source !== window.parent") != std::string::npos);
+        REQUIRE(html.find("hostOrigin") != std::string::npos);
+        REQUIRE(html.find("msg.jsonrpc !== '2.0'") != std::string::npos);
+        REQUIRE(html.find("nextRpcId: 1") == std::string::npos);
+        REQUIRE(html.find("renderSeq") != std::string::npos);
+        REQUIRE(html.find("utf8ByteLength") != std::string::npos);
+
+        // V-17: when assets_version is empty (no ui-assets-dir configured), do not emit 404 /ui-assets URLs
+        const std::string no_assets_html = DashboardAppHandler::renderUiShellHtml(dash, origin, "");
+        REQUIRE(no_assets_html.find("/ui-assets/") == std::string::npos);
+    }
+
+    SECTION("V-03: buildSelfOriginFromRequest rejects spoofed Host and X-Forwarded-Proto from untrusted peers") {
+        crow::request req;
+        req.remote_ip_address = "203.0.113.50";
+        req.headers.emplace("Host", "evil.example:9999");
+        req.headers.emplace("X-Forwarded-Proto", "https");
+        REQUIRE(DashboardAppHandler::buildSelfOriginFromRequest(req, 8080, false) == "http://127.0.0.1:8080");
     }
 }

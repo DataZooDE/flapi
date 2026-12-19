@@ -154,6 +154,54 @@ TEST_CASE("DashboardFallback: sanitizeSvg strips XSS vectors while keeping safe 
         REQUIRE(style_clean.find("expression(") == std::string::npos);
         REQUIRE(style_clean.find("avascript:") == std::string::npos);
     }
+
+    SECTION("V-01: blocks HTML5 foreign-content breakout inside <style> and <x:style>") {
+        const std::string style_breakout =
+            "<svg xmlns=\"http://www.w3.org/2000/svg\">"
+            "<style><img src=x onerror=alert(1)></style>"
+            "<x:style><img src=y onerror=alert(2)></x:style>"
+            "<text>SafeAfterStyle</text>"
+            "</svg>";
+        const std::string clean_out = DashboardFallback::sanitizeSvg(style_breakout);
+        REQUIRE(clean_out.find("SafeAfterStyle") != std::string::npos);
+        REQUIRE(clean_out.find("<img") == std::string::npos);
+        REQUIRE(clean_out.find("onerror") == std::string::npos);
+    }
+
+    SECTION("V-01: decodes numeric XML entities with >16 leading zeros") {
+        const std::string lz_xss =
+            "<svg xmlns=\"http://www.w3.org/2000/svg\">"
+            "<a href=\"&#x00000000000000006a;avascript:alert(1)\"><text>LinkText</text></a>"
+            "<set attributeName=\"&#x000000000000000068;ref\" to=\"javascript:alert(2)\"/>"
+            "</svg>";
+        const std::string lz_clean = DashboardFallback::sanitizeSvg(lz_xss);
+        REQUIRE(lz_clean.find("LinkText") != std::string::npos);
+        REQUIRE(lz_clean.find("href=") == std::string::npos);
+        REQUIRE(lz_clean.find("attributeName") == std::string::npos);
+    }
+
+    SECTION("V-01: rejects dangerous data: MIME types while allowing safe raster image data URIs") {
+        const std::string data_xss =
+            "<svg xmlns=\"http://www.w3.org/2000/svg\">"
+            "<a href=\"data:application/xhtml+xml,<script>alert(1)</script>\"><text>X1</text></a>"
+            "<a href=\"data:text/xml,<script>alert(2)</script>\"><text>X2</text></a>"
+            "<a href=\"data:application/xml,<svg/>\"><text>X3</text></a>"
+            "<style>.x{background:url(data:application/xhtml+xml,evil)}</style>"
+            "<image href=\"data:image/png;base64,AAAA\"/>"
+            "</svg>";
+        const std::string data_clean = DashboardFallback::sanitizeSvg(data_xss);
+        REQUIRE(data_clean.find("X1") != std::string::npos);
+        REQUIRE(data_clean.find("data:application/xhtml+xml") == std::string::npos);
+        REQUIRE(data_clean.find("data:text/xml") == std::string::npos);
+        REQUIRE(data_clean.find("data:application/xml") == std::string::npos);
+        REQUIRE(data_clean.find("data:image/png;base64,AAAA") != std::string::npos);
+    }
+
+    SECTION("V-07: rejects oversized SVG inputs before multi-pass copies") {
+        const std::string huge_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\">" +
+                                     std::string(3 * 1024 * 1024, 'a') + "</svg>";
+        REQUIRE(DashboardFallback::sanitizeSvg(huge_svg).empty());
+    }
 }
 
 TEST_CASE("DashboardFallback: renderView enforces RBAC, view validation, and restricted SQL policy",
@@ -233,7 +281,75 @@ TEST_CASE("DashboardFallback: renderView enforces RBAC, view validation, and res
         auto r = DashboardFallback::renderView(
             restricted_cfg, args, {"planner"}, /*mcp_auth_enabled=*/true, db_mgr);
         REQUIRE_FALSE(r.success);
-        REQUIRE(r.http_status == 403);
+        REQUIRE(r.error_code == -32603);
+        REQUIRE(r.http_status == 500);
+    }
+
+    SECTION("V-04: refuses panel SQL and script_sql violating restricted external-access policy") {
+        struct PolicyReset {
+            bool prev;
+            PolicyReset() : prev(ExternalAccessRestricted()) {}
+            ~PolicyReset() { SetExternalAccessRestricted(prev); }
+        } guard;
+        SetExternalAccessRestricted(true);
+
+        auto bad_panel_cfg = cfg;
+        bad_panel_cfg.plan.tabs[0].panels[0].sql = "CREATE SECRET s (TYPE s3); SELECT 1";
+        auto args = crow::json::load(R"({"dashboard":"carrier-decision","view":{"tab":"overview"}})");
+        auto r1 = DashboardFallback::renderView(
+            bad_panel_cfg, args, {"planner"}, /*mcp_auth_enabled=*/true, db_mgr);
+        REQUIRE_FALSE(r1.success);
+        REQUIRE(r1.error_code == -32603);
+        REQUIRE(r1.http_status == 500);
+
+        auto bad_script_cfg = cfg;
+        bad_script_cfg.script_sql = "INSTALL httpfs; SELECT 1;";
+        auto r2 = DashboardFallback::renderView(
+            bad_script_cfg, args, {"planner"}, /*mcp_auth_enabled=*/true, db_mgr);
+        REQUIRE_FALSE(r2.success);
+        REQUIRE(r2.error_code == -32603);
+        REQUIRE(r2.http_status == 500);
+    }
+
+    SECTION("V-07: reuses a single configured connection and setup_sql across SVG and table panels") {
+        {
+            auto conn = db_mgr.getConnection();
+            duckdb_result res;
+            REQUIRE(duckdb_query(conn, "CREATE OR REPLACE SEQUENCE _fb_setup_seq START 1;", &res) == DuckDBSuccess);
+            duckdb_destroy_result(&res);
+            duckdb_disconnect(&conn);
+        }
+        auto single_conn_cfg = cfg;
+        single_conn_cfg.plan.setup_sql =
+            cfg.plan.setup_sql + " CREATE OR REPLACE TEMP TABLE _seq_tick AS SELECT nextval('_fb_setup_seq') AS tick;";
+        // Add a second table panel on the same tab so 3 total queries execute (1 SVG + 2 tables)
+        DashboardPanelDef table2 = single_conn_cfg.plan.tabs[0].panels[1];
+        table2.name = "carrier_table_2";
+        single_conn_cfg.plan.tabs[0].panels.push_back(table2);
+
+        auto args = crow::json::load(R"({"dashboard":"carrier-decision","view":{"tab":"overview"}})");
+        auto r = DashboardFallback::renderView(
+            single_conn_cfg, args, {"planner"}, /*mcp_auth_enabled=*/true, db_mgr);
+        REQUIRE(r.success);
+
+        auto conn = db_mgr.getConnection();
+        duckdb_result res;
+        REQUIRE(duckdb_query(conn, "SELECT currval('_fb_setup_seq');", &res) == DuckDBSuccess);
+        const int64_t ticks = duckdb_value_int64(&res, 0, 0);
+        duckdb_destroy_result(&res);
+        duckdb_disconnect(&conn);
+        REQUIRE(ticks == 1);
+    }
+
+    SECTION("V-09: sanitizes raw DuckDB runtime errors instead of leaking internal table/column names") {
+        auto err_cfg = cfg;
+        err_cfg.plan.tabs[0].panels[1].sql = "SELECT secret_internal_col FROM missing_private_tbl_xyz";
+        auto args = crow::json::load(R"({"dashboard":"carrier-decision","view":{"tab":"overview"}})");
+        auto r = DashboardFallback::renderView(
+            err_cfg, args, {"planner"}, /*mcp_auth_enabled=*/true, db_mgr);
+        REQUIRE_FALSE(r.success);
+        REQUIRE(r.error_message.find("missing_private_tbl_xyz") == std::string::npos);
+        REQUIRE(r.error_message.find("secret_internal_col") == std::string::npos);
     }
 
     SECTION("returns sanitized SVG and redacted table_panels") {

@@ -108,7 +108,8 @@ const vm = require('vm');
 const fs = require('fs');
 
 const input = JSON.parse(fs.readFileSync(0, 'utf8'));
-const { baseUrl, sessionId, token, html, forceWasmBlocked } = input;
+const { baseUrl, sessionId, token, html, forceWasmBlocked, mode } = input;
+const { webcrypto } = require('crypto');
 
 async function mcpCall(method, params) {
   const res = await fetch(`${baseUrl}/mcp/jsonrpc`, {
@@ -213,27 +214,33 @@ const sandboxWindow = {
   },
   addEventListener(type, fn) { if (type === 'message') messageListeners.push(fn); },
   parent: {
-    postMessage(msg) {
+    postMessage(msg, targetOrigin) {
       if (msg && msg.method === 'ui/initialize') {
         setTimeout(() => {
           for (const fn of messageListeners) {
-            fn({ data: { jsonrpc: '2.0', id: msg.id, result: { hostInfo: { name: 'conformance-host' } } } });
+            fn({ source: sandboxWindow.parent, origin: baseUrl, data: { jsonrpc: '2.0', id: msg.id, result: { hostInfo: { name: 'conformance-host' } } } });
           }
         }, 0);
         return;
       }
       if (msg && msg.method === 'ui/update-model-context') {
-        modelContexts.push(msg.params);
+        modelContexts.push({ targetOrigin, params: msg.params });
         return;
       }
       if (msg && msg.method === 'tools/call') {
-        toolCallsFromFrame.push(msg.params.name);
+        toolCallsFromFrame.push({ name: msg.params.name, id: msg.id, targetOrigin });
+        if (sandboxWindow.__flapiHoldNextToolCall) {
+          const resolver = sandboxWindow.__flapiHoldNextToolCall;
+          sandboxWindow.__flapiHoldNextToolCall = null;
+          resolver(msg);
+          return;
+        }
         mcpCall('tools/call', msg.params).then(({ json }) => {
           if (json.error) toolErrorsFromFrame.push(json.error);
           const payload = json.error
             ? { jsonrpc: '2.0', id: msg.id, error: json.error }
             : { jsonrpc: '2.0', id: msg.id, result: json.result };
-          for (const fn of messageListeners) fn({ data: payload });
+          for (const fn of messageListeners) fn({ source: sandboxWindow.parent, origin: baseUrl, data: payload });
         });
       }
     },
@@ -253,12 +260,16 @@ const sandbox = {
   WebAssembly: forceWasmBlocked
     ? { compile: async () => { throw new Error('EvalError: WebAssembly.compile blocked by CSP'); } }
     : WebAssembly,
+  crypto: webcrypto,
   Uint8Array,
   Map,
   Set,
   JSON,
   Promise,
   setTimeout,
+  clearTimeout,
+  Error,
+  TextEncoder,
   console,
   __flapiForceWasmBlocked: !!forceWasmBlocked,
 };
@@ -268,6 +279,92 @@ vm.runInNewContext(inlineAppScript[1], sandbox);
 (async () => {
   const app = sandboxWindow.__flapiDashboardApp;
   if (app.bootPromise) await app.bootPromise;
+
+  if (mode === 'adversarial') {
+    await new Promise(r => setTimeout(r, 150));
+    const svgEl = byId.get('flapi-fallback-svg');
+    const svgBeforeAttack = svgEl ? svgEl.innerHTML : '';
+
+    // V-02 Attack 1: Foreign source tries to spoof ui/notifications/tool-result
+    for (const fn of messageListeners) {
+      fn({
+        source: { evil: true },
+        origin: baseUrl,
+        data: { jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: { structuredContent: { view: { tab: 'trends', vars: { route: 'APAC-EU', strategy: 'economy' }, selection: {} } } } },
+      });
+    }
+    // V-02 Attack 2: Spoofed origin even with parent source
+    for (const fn of messageListeners) {
+      fn({
+        source: sandboxWindow.parent,
+        origin: 'https://attacker.example',
+        data: { jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: { structuredContent: { view: { tab: 'trends', vars: { route: 'APAC-EU', strategy: 'economy' }, selection: {} } } } },
+      });
+    }
+    await new Promise(r => setTimeout(r, 50));
+    const viewAfterSpoofedNotification = JSON.parse(JSON.stringify(app.state.view));
+
+    // V-02 Attack 3: Foreign source tries to resolve a pending render_dashboard_view with <img onerror=...>
+    let heldMsg = null;
+    sandboxWindow.__flapiHoldNextToolCall = (msg) => { heldMsg = msg; };
+    const pendingRefresh = app.refreshVisiblePanels();
+    await new Promise(r => setTimeout(r, 10));
+    // Predictable id: 1 or foreign source with real id
+    for (const fn of messageListeners) {
+      fn({
+        source: { evil: true },
+        origin: baseUrl,
+        data: { jsonrpc: '2.0', id: heldMsg ? heldMsg.id : 1, result: { structuredContent: { svg: '<img src=x onerror=alert(1)>', table_panels: [] } } },
+      });
+      fn({
+        source: sandboxWindow.parent,
+        origin: 'https://attacker.example',
+        data: { jsonrpc: '2.0', id: heldMsg ? heldMsg.id : 1, result: { structuredContent: { svg: '<img src=x onerror=alert(2)>', table_panels: [] } } },
+      });
+    }
+    const svgAfterSpoofedRpc = svgEl ? svgEl.innerHTML : '';
+    // Now resolve legitimately so pendingRefresh completes
+    if (heldMsg) {
+      const realRes = await mcpCall('tools/call', heldMsg.params);
+      for (const fn of messageListeners) {
+        fn({ source: sandboxWindow.parent, origin: baseUrl, data: { jsonrpc: '2.0', id: heldMsg.id, result: realRes.json.result } });
+      }
+    }
+    await pendingRefresh;
+
+    // V-14: Out-of-order async applyView: slow older request must NOT overwrite fast newer request
+    let slowApplyMsg = null;
+    sandboxWindow.__flapiHoldNextToolCall = (msg) => { slowApplyMsg = msg; };
+    const slowPromise = app.applyView({ tab: 'trends', vars: { route: 'APAC-EU', strategy: 'economy' } });
+    await new Promise(r => setTimeout(r, 10));
+    // Newer applyView completes immediately
+    await app.applyView({ tab: 'decision', vars: { route: 'EU-US', strategy: 'express' } });
+    // Now resolve the older slow set_dashboard_view late
+    if (slowApplyMsg) {
+      const slowSetRes = await mcpCall('tools/call', slowApplyMsg.params);
+      for (const fn of messageListeners) {
+        fn({ source: sandboxWindow.parent, origin: baseUrl, data: { jsonrpc: '2.0', id: slowApplyMsg.id, result: slowSetRes.json.result } });
+      }
+    }
+    await slowPromise;
+    const viewAfterOutOfOrder = JSON.parse(JSON.stringify(app.state.view));
+
+    // V-13: UTF-8 multibyte > 4096 bytes (with < 4096 UTF-16 code units) must stay <= 4096 UTF-8 bytes
+    const countBeforeCtx = modelContexts.length;
+    app.emitModelContext([{ name: 'p1', title: '🚀'.repeat(1200) }]);
+    const multibyteCtxBytes = Buffer.byteLength(JSON.stringify(modelContexts[countBeforeCtx].params), 'utf8');
+
+    console.log(JSON.stringify({
+      rpcIds: toolCallsFromFrame.map(c => c.id),
+      targetOrigins: toolCallsFromFrame.map(c => c.targetOrigin),
+      svgBeforeAttack,
+      svgAfterSpoofedRpc,
+      viewAfterSpoofedNotification,
+      viewAfterOutOfOrder,
+      multibyteCtxBytes,
+    }));
+    return;
+  }
 
   if (!forceWasmBlocked) {
     // Normal Wasm-allowed host flow:
@@ -280,7 +377,7 @@ vm.runInNewContext(inlineAppScript[1], sandbox);
       arguments: { dashboard: 'carrier-decision', view: { tab: 'trends', vars: { route: 'APAC-EU' } } },
     });
     for (const fn of messageListeners) {
-      fn({ data: { jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: chatSet.json.result } });
+      fn({ source: sandboxWindow.parent, origin: baseUrl, data: { jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: chatSet.json.result } });
     }
     await new Promise(r => setTimeout(r, 350));
 
@@ -290,9 +387,9 @@ vm.runInNewContext(inlineAppScript[1], sandbox);
 
     console.log(JSON.stringify({
       wasmBlocked: app.state.wasmBlocked,
-      toolCallsFromFrame,
+      toolCallsFromFrame: toolCallsFromFrame.map(c => c.name),
       renderedPanels,
-      modelContexts,
+      modelContexts: modelContexts.map(m => m.params),
       finalView: app.state.view,
     }));
   } else {
@@ -333,7 +430,7 @@ vm.runInNewContext(inlineAppScript[1], sandbox);
       arguments: { dashboard: 'carrier-decision', view: { tab: 'trends', vars: { route: 'EU-US', strategy: 'express' } } },
     });
     for (const fn of messageListeners) {
-      fn({ data: { jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: chatSet.json.result } });
+      fn({ source: sandboxWindow.parent, origin: baseUrl, data: { jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: chatSet.json.result } });
     }
     await new Promise(r => setTimeout(r, 300));
     const afterChatSvg = svgEl ? svgEl.innerHTML : '';
@@ -342,7 +439,7 @@ vm.runInNewContext(inlineAppScript[1], sandbox);
       wasmBlocked: app.state.wasmBlocked,
       tabButtons: tabBtns.map(b => b.dataset.tabId),
       varSelectNames: varSelects.map(s => s.dataset.varName),
-      toolCallsFromFrame,
+      toolCallsFromFrame: toolCallsFromFrame.map(c => c.name),
       toolErrorsFromFrame,
       selectionAfterRowClick,
       initialSvg,
@@ -351,7 +448,7 @@ vm.runInNewContext(inlineAppScript[1], sandbox);
       tableCountBefore: tablesBefore.length,
       tableCountAfterControl: tablesAfterControl.length,
       tableHtmlAfterControl: tablesAfterControl.map(t => t.innerHTML),
-      modelContexts,
+      modelContexts: modelContexts.map(m => m.params),
       finalView: app.state.view,
     }));
   }
@@ -466,7 +563,7 @@ def _stop_binary(proc):
             pass
 
 
-def _run_node_harness(base_url: str, session_id: str, token: str, html: str, force_wasm_blocked: bool) -> dict:
+def _run_node_harness(base_url: str, session_id: str, token: str, html: str, force_wasm_blocked: bool, mode: str = "") -> dict:
     res = subprocess.run(
         ["node", "-e", NODE_CONFORMANCE_HARNESS],
         input=json.dumps(
@@ -476,6 +573,7 @@ def _run_node_harness(base_url: str, session_id: str, token: str, html: str, for
                 "token": token,
                 "html": html,
                 "forceWasmBlocked": force_wasm_blocked,
+                "mode": mode,
             }
         ),
         capture_output=True,
@@ -609,6 +707,15 @@ def _assert_conformance_and_security(base_url: str):
     )
     assert sql_inject.status_code == 400
     assert sql_inject.json()["error"]["code"] == -32602
+
+    # D. Adversarial postMessage bridge, out-of-order async responses, and UTF-8 model context cap
+    adv = _run_node_harness(base_url, sid, planner_tok, html, force_wasm_blocked=True, mode="adversarial")
+    assert all(isinstance(rid, str) and not rid.isdigit() for rid in adv["rpcIds"]), adv["rpcIds"]
+    assert all(orig == base_url for orig in adv["targetOrigins"]), adv["targetOrigins"]
+    assert "<img" not in adv["svgAfterSpoofedRpc"].lower(), adv["svgAfterSpoofedRpc"]
+    assert adv["viewAfterSpoofedNotification"]["tab"] == "decision", adv["viewAfterSpoofedNotification"]
+    assert adv["viewAfterOutOfOrder"]["tab"] == "decision", adv["viewAfterOutOfOrder"]
+    assert adv["multibyteCtxBytes"] <= max_ctx_bytes, adv["multibyteCtxBytes"]
 
 
 def test_mcp_app_conformance_unpacked_and_packed():
