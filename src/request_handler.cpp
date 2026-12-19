@@ -60,6 +60,58 @@ bool isSchemaBeforeSnapshotMessage(const std::string& message, const EndpointCon
     return message.find("does not exist because schema \"" + schema + "\" does not exist") != std::string::npos;
 }
 
+std::string urlDecodeComponent(const std::string& input) {
+    std::string out;
+    out.reserve(input.size());
+    auto hexVal = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    for (std::size_t i = 0; i < input.size(); ++i) {
+        if (input[i] == '%' && i + 2 < input.size()) {
+            const int hi = hexVal(input[i + 1]);
+            const int lo = hexVal(input[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+        }
+        out.push_back(input[i]);
+    }
+    return out;
+}
+
+std::string filterNextQuery(const std::string& next_query, const std::set<std::string>& excluded_keys) {
+    if (next_query.empty() || excluded_keys.empty()) {
+        return next_query;
+    }
+    const std::string raw = next_query.front() == '?' ? next_query.substr(1) : next_query;
+    std::string out;
+    std::size_t pos = 0;
+    while (pos <= raw.size()) {
+        const auto amp = raw.find('&', pos);
+        const std::string part = (amp == std::string::npos) ? raw.substr(pos) : raw.substr(pos, amp - pos);
+        if (!part.empty()) {
+            const auto eq = part.find('=');
+            const std::string encoded_key = (eq == std::string::npos) ? part : part.substr(0, eq);
+            const std::string decoded_key = urlDecodeComponent(encoded_key);
+            if (excluded_keys.find(encoded_key) == excluded_keys.end() &&
+                excluded_keys.find(decoded_key) == excluded_keys.end()) {
+                out += out.empty() ? '?' : '&';
+                out += part;
+            }
+        }
+        if (amp == std::string::npos) {
+            break;
+        }
+        pos = amp + 1;
+    }
+    return out;
+}
+
 void writeInternalError(crow::response& res) {
     crow::json::wvalue body;
     body["error"] = "Internal Server Error";
@@ -448,6 +500,22 @@ void RequestHandler::handleGetRequest(const crow::request& req, crow::response& 
         // following it looped forever.
         if (limit == 0) {
             queryResult.next.clear();
+        } else if (!queryResult.next.empty() && req.method != crow::HTTPMethod::Get && !req.body.empty()) {
+            std::set<std::string> body_excluded;
+            try {
+                auto parsed_body = crow::json::load(req.body);
+                if (parsed_body && parsed_body.t() == crow::json::type::Object) {
+                    for (const auto& k : parsed_body.keys()) {
+                        const std::string name = k;
+                        if ((name == "limit" || name == "offset") && req.url_params.get(name) != nullptr) {
+                            continue;
+                        }
+                        body_excluded.insert(name);
+                    }
+                }
+            } catch (const std::exception&) {
+            }
+            queryResult.next = filterNextQuery(queryResult.next, body_excluded);
         }
 
         // Handle CSV format
@@ -691,31 +759,33 @@ void extractBodyParameters(const crow::request& req, const EndpointConfig& endpo
         req.method != crow::HTTPMethod::Delete) {
         return;
     }
-    if (req.body.empty()) {
+    if (req.body.find_first_not_of(" \t\r\n") == std::string::npos) {
         return;
     }
+    crow::json::rvalue bodyJson;
     try {
-        auto bodyJson = crow::json::load(req.body);
-        if (!bodyJson || bodyJson.t() != crow::json::type::Object) {
-            return;
-        }
-        for (const auto& key : bodyJson.keys()) {
-            std::string fieldName = key;
-            if (isReservedAuthKey(fieldName)) {
-                continue;   // identity comes from the middleware, not the body
-            }
-            if (pathParams.find(fieldName) != pathParams.end() || !mayComeFrom(endpoint, fieldName, "body")) {
-                continue;   // a path value is not overridable; a query/header field is not a body value
-            }
-            if (preserve_query_pagination &&
-                (fieldName == "limit" || fieldName == "offset") &&
-                req.url_params.get(fieldName) != nullptr) {
-                continue;   // explicit ?limit=/?offset= wins on paginated read URLs (e.g. `next` links)
-            }
-            params[fieldName] = jsonFieldToString(bodyJson[fieldName]);
-        }
+        bodyJson = crow::json::load(req.body);
     } catch (const std::exception& e) {
         CROW_LOG_WARNING << "Failed to parse JSON body: " << e.what();
+        throw BadRequestError("Invalid JSON request body: expected a JSON object");
+    }
+    if (!bodyJson || bodyJson.t() != crow::json::type::Object) {
+        throw BadRequestError("Invalid JSON request body: expected a JSON object");
+    }
+    for (const auto& key : bodyJson.keys()) {
+        std::string fieldName = key;
+        if (isReservedAuthKey(fieldName)) {
+            continue;   // identity comes from the middleware, not the body
+        }
+        if (pathParams.find(fieldName) != pathParams.end() || !mayComeFrom(endpoint, fieldName, "body")) {
+            continue;   // a path value is not overridable; a query/header field is not a body value
+        }
+        if (preserve_query_pagination &&
+            (fieldName == "limit" || fieldName == "offset") &&
+            req.url_params.get(fieldName) != nullptr) {
+            continue;   // explicit ?limit=/?offset= wins on paginated read URLs (e.g. `next` links)
+        }
+        params[fieldName] = jsonFieldToString(bodyJson[fieldName]);
     }
 }
 

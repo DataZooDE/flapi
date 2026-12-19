@@ -50,6 +50,15 @@ export function registerSchemaCommands(program: Command, ctx: CliContext) {
           spinner.succeed(chalk.green('✓ Schema information retrieved'));
         }
         const schemaData = response.data;
+        if (schemaData && typeof schemaData === 'object' && schemaData.error) {
+          if (ctx.config.output === 'json') {
+            renderJson(schemaData);
+          } else {
+            Console.error(String(schemaData.error));
+          }
+          process.exitCode = 1;
+          return;
+        }
 
         if (ctx.config.output === 'json') {
           renderJson(schemaData);
@@ -197,6 +206,15 @@ export function registerSchemaCommands(program: Command, ctx: CliContext) {
           spinner.succeed(chalk.green('✓ Connection information retrieved'));
         }
         const schemaData = response.data;
+        if (schemaData && typeof schemaData === 'object' && schemaData.error) {
+          if (ctx.config.output === 'json') {
+            renderJson(schemaData);
+          } else {
+            Console.error(String(schemaData.error));
+          }
+          process.exitCode = 1;
+          return;
+        }
 
         if (ctx.config.output === 'json') {
           renderJson(schemaData);
@@ -249,6 +267,15 @@ export function registerSchemaCommands(program: Command, ctx: CliContext) {
           spinner.succeed(chalk.green('✓ Table information retrieved'));
         }
         const schemaData = response.data;
+        if (schemaData && typeof schemaData === 'object' && schemaData.error) {
+          if (ctx.config.output === 'json') {
+            renderJson(schemaData);
+          } else {
+            Console.error(String(schemaData.error));
+          }
+          process.exitCode = 1;
+          return;
+        }
 
         if (ctx.config.output === 'json') {
           renderJson(schemaData);
@@ -260,8 +287,8 @@ export function registerSchemaCommands(program: Command, ctx: CliContext) {
             schemaData.tables.forEach((table: any) => {
               Console.info(chalk.bold.blue(`${table.name}`));
               Console.info(chalk.gray(`  Connection: ${table.connection}`));
-              Console.info(chalk.gray(`  Columns: ${table.columns?.length || 0}`));
-              if (table.columns) {
+              if (Array.isArray(table.columns)) {
+                Console.info(chalk.gray(`  Columns: ${table.columns.length}`));
                 table.columns.forEach((col: any) => {
                   Console.info(chalk.gray(`    - ${col.name}: ${col.type}`));
                 });

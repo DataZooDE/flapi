@@ -4,6 +4,7 @@
 #include "crow/middlewares/cors.h"
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 
@@ -296,7 +297,7 @@ public:
     void setAuthSecretsRefreshCallback(AuthSecretsRefreshCallback cb) {
         auth_secrets_refresh_cb_ = std::move(cb);
     }
-    const std::string& currentLogLevel() const { return current_log_level_; }
+    std::string currentLogLevel() const;
     
     bool isEnabled() const { return enabled_; }
     bool validateToken(const crow::request& req) const;
@@ -335,7 +336,9 @@ private:
     std::string auth_token_;
     
     // Runtime configuration
-    std::string current_log_level_ = "info";
+    mutable std::mutex log_level_mutex_;
+    mutable crow::LogLevel last_crow_log_level_ = crow::LogLevel::Info;
+    mutable std::string current_log_level_ = "info";
 };
 
 } // namespace flapi

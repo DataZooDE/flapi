@@ -19,9 +19,11 @@
 #include "duckdb/parser/statement/insert_statement.hpp"
 #include "duckdb/parser/statement/update_statement.hpp"
 #include "duckdb/parser/statement/delete_statement.hpp"
+#include "duckdb/parser/statement/merge_into_statement.hpp"
 #include "duckdb/parser/query_node/insert_query_node.hpp"
 #include "duckdb/parser/query_node/update_query_node.hpp"
 #include "duckdb/parser/query_node/delete_query_node.hpp"
+#include "duckdb/parser/query_node/merge_query_node.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/parsed_data/attach_info.hpp"
 #include "duckdb/parser/parsed_data/detach_info.hpp"
@@ -1198,11 +1200,24 @@ void ValidateSqliteAttachmentsExist(const std::string& init_sql) {
         return;  // Parse errors are surfaced with redaction by executeInitStatement
     }
 
-    const bool creates_schema = std::any_of(stmts.begin(), stmts.end(), [](const auto& s) {
-        return s && s->type == duckdb::StatementType::CREATE_STATEMENT;
-    });
-    if (creates_schema) {
-        return;
+    // Collect the catalog/schema aliases explicitly targeted by CREATE statements
+    // (e.g. `CREATE TABLE shop.items ...`), so an unrelated CREATE TABLE /
+    // CREATE SECRET in another database does not exempt a missing SQLite file.
+    std::set<std::string> created_targets;
+    for (const auto& s : stmts) {
+        if (!s || s->type != duckdb::StatementType::CREATE_STATEMENT) {
+            continue;
+        }
+        const auto& create_stmt = s->Cast<duckdb::CreateStatement>();
+        if (!create_stmt.info) {
+            continue;
+        }
+        const auto& qn = create_stmt.info->GetQualifiedName();
+        if (!qn.Catalog().empty()) {
+            created_targets.insert(LowerSqlAscii(qn.Catalog().GetIdentifierName()));
+        } else if (!qn.Schema().empty()) {
+            created_targets.insert(LowerSqlAscii(qn.Schema().GetIdentifierName()));
+        }
     }
 
     for (const auto& stmt : stmts) {
@@ -1243,14 +1258,47 @@ void ValidateSqliteAttachmentsExist(const std::string& init_sql) {
         for (const auto& [opt_name, opt_val] : info->options) {
             inspect_option(opt_name, opt_val.ToString());
         }
+        if (LowerSqlAscii(raw_path).rfind("sqlite:", 0) == 0) {
+            is_sqlite = true;
+            raw_path = raw_path.substr(7);
+        }
         if (!is_sqlite || explicit_read_write) {
             continue;
         }
-        if (raw_path.rfind("sqlite:", 0) == 0) {
-            raw_path = raw_path.substr(7);
+        // Strip SQLite file: URI scheme and query/fragment parameters.
+        if (LowerSqlAscii(raw_path).rfind("file:", 0) == 0) {
+            const auto qpos = raw_path.find('?');
+            if (qpos != std::string::npos) {
+                const std::string query = LowerSqlAscii(raw_path.substr(qpos + 1));
+                if (query.find("mode=memory") != std::string::npos) {
+                    continue;
+                }
+                raw_path.erase(qpos);
+            }
+            const auto fpos = raw_path.find('#');
+            if (fpos != std::string::npos) {
+                raw_path.erase(fpos);
+            }
+            const std::string low_uri = LowerSqlAscii(raw_path);
+            if (low_uri.rfind("file:///", 0) == 0) {
+                raw_path = raw_path.substr(7);
+            } else if (low_uri.rfind("file://localhost/", 0) == 0) {
+                raw_path = raw_path.substr(16);
+            } else if (low_uri.rfind("file://", 0) == 0) {
+                raw_path = raw_path.substr(7);
+            } else {
+                raw_path = raw_path.substr(5);
+            }
         }
         if (raw_path.empty() || raw_path == ":memory:" ||
             PathSchemeUtils::IsRemotePath(raw_path) || raw_path.find("://") != std::string::npos) {
+            continue;
+        }
+        std::string alias = info->name.GetIdentifierName();
+        if (alias.empty()) {
+            alias = std::filesystem::path(raw_path).stem().string();
+        }
+        if (!alias.empty() && created_targets.count(LowerSqlAscii(alias)) > 0) {
             continue;
         }
         std::error_code ec;
@@ -1282,6 +1330,10 @@ bool HasReturningClause(const std::string& sql) {
             }
             case duckdb::StatementType::DELETE_STATEMENT: {
                 const auto& node = statement.Cast<duckdb::DeleteStatement>().node;
+                return node && !node->returning_list.empty();
+            }
+            case duckdb::StatementType::MERGE_INTO_STATEMENT: {
+                const auto& node = statement.Cast<duckdb::MergeIntoStatement>().node;
                 return node && !node->returning_list.empty();
             }
             default:
@@ -1550,10 +1602,10 @@ QueryResult DatabaseManager::executeQueryOnce(const EndpointConfig& endpoint, st
     // Endpoint reads reuse this thread's connection and its prepared statements.
     QueryExecutor::ReuseConnectionScope reuse;
     if (prepared.bindings.empty()) {
-        return executeQueryText(prepared.sql, params, with_pagination, total, sink, count_cache, row_cap);
+        return executeQueryText(prepared.sql, params, with_pagination, total, sink, count_cache, row_cap, &endpoint);
     }
     return executeQueryWithBindings(prepared.sql, prepared.bindings, bind_values, params, with_pagination, total,
-                                    sink, count_cache, row_cap);
+                                    sink, count_cache, row_cap, &endpoint);
 }
 
 QueryResult DatabaseManager::executeCacheQuery(const EndpointConfig& endpoint, const CacheConfig& cacheConfig, std::map<std::string, std::string>& params) 
@@ -2369,12 +2421,50 @@ PageWindow ReadPageWindow(bool with_pagination, const std::map<std::string, std:
     return window;
 }
 
-std::string NextLink(const PageWindow& window, const std::map<std::string, std::string>& params) {
+std::string UrlEncodeComponent(std::string_view input) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(input.size());
+    for (const unsigned char c : input) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '_' || c == '.' || c == '~') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('%');
+            out.push_back(kHex[(c >> 4) & 0x0F]);
+            out.push_back(kHex[c & 0x0F]);
+        }
+    }
+    return out;
+}
+
+bool ShouldIncludeInNextLink(const std::string& key, const EndpointConfig* endpoint) {
+    if (key == "offset") {
+        return false;
+    }
+    if (key.rfind("__auth_", 0) == 0) {
+        return false;
+    }
+    if (endpoint != nullptr) {
+        for (const auto& field : endpoint->request_fields) {
+            if (field.fieldName == key) {
+                if (field.fieldIn == "body" || field.fieldIn == "header" || field.fieldIn == "path") {
+                    return false;
+                }
+                break;
+            }
+        }
+    }
+    return true;
+}
+
+std::string NextLink(const PageWindow& window, const std::map<std::string, std::string>& params,
+                     const EndpointConfig* endpoint = nullptr) {
     std::stringstream next_ss;
     next_ss << "?offset=" << (window.offset + window.limit);
     for (const auto& [key, value] : params) {
-        if (key != "offset") {
-            next_ss << "&" << key << "=" << value;
+        if (ShouldIncludeInNextLink(key, endpoint)) {
+            next_ss << "&" << UrlEncodeComponent(key) << "=" << UrlEncodeComponent(value);
         }
     }
     return next_ss.str();
@@ -2547,7 +2637,8 @@ template <class Run>
 static QueryResult RunPaginated(QueryExecutor& executor, const std::string& sql,
                                 const std::map<std::string, std::string>& params, bool with_pagination,
                                 DatabaseManager::TotalCount total, const ResultSink* sink,
-                                const CountCacheUse* count_cache, std::optional<idx_t> row_cap, Run&& run) {
+                                const CountCacheUse* count_cache, std::optional<idx_t> row_cap,
+                                const EndpointConfig* endpoint, Run&& run) {
     const PageWindow window = ReadPageWindow(with_pagination, params);
     const bool skip = total == DatabaseManager::TotalCount::Skip;
     const bool use_window_count =
@@ -2609,7 +2700,7 @@ static QueryResult RunPaginated(QueryExecutor& executor, const std::string& sql,
         if (more && (!window.paged || static_cast<int64_t>(*row_cap) < window.limit)) {
             result.truncated = true;
             if (window.paged) {
-                result.next = NextLink(PageWindow{true, static_cast<int64_t>(*row_cap), window.offset}, params);
+                result.next = NextLink(PageWindow{true, static_cast<int64_t>(*row_cap), window.offset}, params, endpoint);
             }
             return result;
         }
@@ -2639,7 +2730,7 @@ static QueryResult RunPaginated(QueryExecutor& executor, const std::string& sql,
     const bool short_page = rows < window.limit && (rows > 0 || window.offset == 0);
     if (skip) {
         if (rows > window.limit) {
-            result.next = NextLink(window, params);
+            result.next = NextLink(window, params, endpoint);
         } else if (short_page) {
             result.total_count = window.offset + rows;
         }
@@ -2683,7 +2774,7 @@ static QueryResult RunPaginated(QueryExecutor& executor, const std::string& sql,
         }
     }
     if (window.offset + window.limit < result.total_count) {
-        result.next = NextLink(window, params);
+        result.next = NextLink(window, params, endpoint);
     }
     return result;
 }
@@ -2694,10 +2785,11 @@ QueryResult DatabaseManager::executeQueryWithBindings(
     const std::map<std::string, std::string>& bind_values,
     const std::map<std::string, std::string>& for_template_params,
     bool with_pagination, TotalCount total, const ResultSink* sink, const CountCacheUse* count_cache,
-    std::optional<idx_t> row_cap)
+    std::optional<idx_t> row_cap, const EndpointConfig* endpoint)
 {
     auto executor = createQueryExecutor();
     return RunPaginated(executor, sql, for_template_params, with_pagination, total, sink, count_cache, row_cap,
+                        endpoint,
                         [&](const std::string& query, const char* what, bool streaming) {
                             executor.executeWithBindings(query, bindings, bind_values, what, streaming);
                         });
@@ -2712,36 +2804,36 @@ QueryResult DatabaseManager::executeQuery(const std::string& query,
 QueryResult DatabaseManager::executeQueryText(const std::string& query,
                                               const std::map<std::string, std::string>& params,
                                               bool with_pagination, TotalCount total, const ResultSink* sink,
-                                              const CountCacheUse* count_cache, std::optional<idx_t> row_cap) {
-    if (params.find("1") != params.end()) {
-        const std::size_t placeholder_count = countSqlPlaceholders(query);
-        if (placeholder_count > 0) {
-            std::vector<PreparedBindingSpec> bindings;
-            bindings.reserve(placeholder_count);
-            for (std::size_t i = 0; i < placeholder_count; ++i) {
-                const std::string key = std::to_string(i + 1);
-                if (params.find(key) == params.end()) {
-                    bindings.clear();
-                    break;
-                }
-                PreparedBindingSpec spec;
-                spec.field_name = key;
-                spec.type = SqlParameterType::Varchar;
-                spec.position = i;
-                spec.absent_as_empty = false;
-                bindings.push_back(std::move(spec));
-            }
-            if (!bindings.empty()) {
-                return executeQueryWithBindings(query, bindings, params, params, with_pagination, total, sink,
-                                                count_cache, row_cap);
-            }
-        }
-    }
+                                              const CountCacheUse* count_cache, std::optional<idx_t> row_cap,
+                                              const EndpointConfig* endpoint) {
     auto executor = createQueryExecutor();
-    return RunPaginated(executor, query, params, with_pagination, total, sink, count_cache, row_cap,
+    return RunPaginated(executor, query, params, with_pagination, total, sink, count_cache, row_cap, endpoint,
                         [&](const std::string& sql, const char* what, bool streaming) {
                             executor.execute(sql, what, streaming);
                         });
+}
+
+QueryResult DatabaseManager::executeQueryPositional(const std::string& query,
+                                                    const std::vector<std::string>& positional_values,
+                                                    bool with_pagination, TotalCount total,
+                                                    const ResultSink* sink) {
+    if (positional_values.empty()) {
+        return executeQueryText(query, {}, with_pagination, total, sink, nullptr);
+    }
+    std::vector<PreparedBindingSpec> bindings;
+    bindings.reserve(positional_values.size());
+    std::map<std::string, std::string> bind_values;
+    for (std::size_t i = 0; i < positional_values.size(); ++i) {
+        const std::string key = std::to_string(i + 1);
+        PreparedBindingSpec spec;
+        spec.field_name = key;
+        spec.type = SqlParameterType::Varchar;
+        spec.position = i;
+        spec.absent_as_empty = false;
+        bindings.push_back(std::move(spec));
+        bind_values.emplace(key, positional_values[i]);
+    }
+    return executeQueryWithBindings(query, bindings, bind_values, {}, with_pagination, total, sink, nullptr);
 }
 
 WriteResult DatabaseManager::executeWrite(const EndpointConfig& endpoint, std::map<std::string, std::string>& params) {
@@ -2985,12 +3077,7 @@ std::vector<ColumnInfo> DatabaseManager::getTableColumns(const std::string& sche
                     "WHERE table_schema = ? AND table_name = ? "
                     "ORDER BY ordinal_position";
         
-        // Create parameter map with numbered placeholders
-        std::map<std::string, std::string> params;
-        params["1"] = schema;
-        params["2"] = table;
-        
-        auto result = executeQuery(query, params, false);
+        auto result = executeQueryPositional(query, {schema, table}, false);
         
         if (result.data.t() == crow::json::type::Null || result.data.size() == 0) {
             return columns;

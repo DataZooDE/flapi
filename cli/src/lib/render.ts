@@ -183,7 +183,10 @@ export function renderEndpointTable(endpoint: Record<string, unknown>) {
     if (value && typeof value === 'object') {
       return JSON.stringify(value, null, 2);
     }
-    return String(value || 'N/A');
+    if (value === null || value === undefined || value === '') {
+      return 'N/A';
+    }
+    return String(value);
   };
 
   // Show operation configuration prominently if present

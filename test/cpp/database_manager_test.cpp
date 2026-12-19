@@ -432,13 +432,9 @@ TEST_CASE_METHOD(TestFixture, "DatabaseManager executeWrite reports DuckDB's cha
     CHECK(write("DELETE FROM test_count WHERE id = 4; INSERT INTO test_count VALUES (10, 'a'), (11, 'b')").rows_affected == 3);
 }
 
-TEST_CASE_METHOD(TestFixture, "DatabaseManager executeQuery binds positional parameters (#264)", "[database_manager]") {
-    std::map<std::string, std::string> params = {
-        {"1", "alpha"},
-        {"2", "beta"}
-    };
-    auto result = db_manager->executeQuery(
-        "SELECT ? AS first_col, ? AS second_col", params, false);
+TEST_CASE_METHOD(TestFixture, "DatabaseManager executeQueryPositional binds positional parameters (#264)", "[database_manager]") {
+    auto result = db_manager->executeQueryPositional(
+        "SELECT ? AS first_col, ? AS second_col", {"alpha", "beta"}, false);
 
     REQUIRE(result.data.size() == 1);
     auto row = crow::json::load(result.data[0].dump());
@@ -741,9 +737,16 @@ TEST_CASE("ValidateSqliteAttachmentsExist catches bypasses and URI forms (CC-11)
         auto cm = std::make_shared<ConfigManager>(base / "flapi.yaml");
         cm->loadConfig();
         auto db = flapi::test::SharedDatabaseManager();
+        struct ResetGuard {
+            std::shared_ptr<DatabaseManager> ptr;
+            ~ResetGuard() {
+                if (ptr) {
+                    ptr->reset();
+                }
+            }
+        } guard{db};
         db->reset();
         db->initializeDBManagerFromConfig(cm);
-        db->reset();
     };
 
     SECTION("unrelated CREATE statement does not bypass missing SQLite ATTACH") {

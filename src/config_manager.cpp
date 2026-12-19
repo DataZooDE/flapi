@@ -1936,6 +1936,9 @@ namespace {
 // endpoint OPEN - and, under a global auth block, counted it as an opt-out.
 // Only an explicit `enabled: false` turns authentication off.
 bool DeclaresAuthentication(const YAML::Node& auth_node) {
+    if (!auth_node || !auth_node.IsMap()) {
+        return false;
+    }
     for (const char* key : {"type", "roles", "users", "jwt-secret", "jwt-issuer",
                             "allowed-audiences", "require-exp", "oidc",
                             "from-aws-secretmanager"}) {
@@ -1950,6 +1953,9 @@ bool DeclaresAuthentication(const YAML::Node& auth_node) {
 // any of them (`roles:` only, or just `enabled: true`) has nothing to check a
 // request against on its own.
 bool DeclaresCredentials(const YAML::Node& auth_node) {
+    if (!auth_node || !auth_node.IsMap()) {
+        return false;
+    }
     for (const char* key : {"type", "users", "jwt-secret", "jwt-issuer",
                             "allowed-audiences", "require-exp", "oidc",
                             "from-aws-secretmanager"}) {
@@ -2052,7 +2058,7 @@ void ConfigManager::applyGlobalAuthDefault(EndpointConfig& endpoint) const {
 
 void ConfigManager::parseEndpointAuth(const YAML::Node& endpoint_config, EndpointConfig& endpoint) {
     CROW_LOG_DEBUG << "\tParsing endpoint auth configuration";
-    if (!endpoint_config["auth"]) {
+    if (!endpoint_config["auth"] || endpoint_config["auth"].IsNull()) {
         applyGlobalAuthDefault(endpoint);
         return;
     }
