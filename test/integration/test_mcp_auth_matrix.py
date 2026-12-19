@@ -324,3 +324,69 @@ class TestMcpAuthMatrix:
         # protected-resource metadata document is not served.
         r = requests.get(f"{auth_server}/.well-known/oauth-protected-resource", timeout=10)
         assert r.status_code == 404
+
+
+@pytest.mark.standalone_server
+class TestMcpBasicAuthWwwAuthenticate:
+    """mcp.auth.type: basic must challenge with Basic realm=\"flAPI\" (#275)."""
+
+    def test_basic_auth_401_sends_basic_www_authenticate(self, tmp_path):
+        sqls = tmp_path / "sqls"
+        sqls.mkdir()
+        (sqls / "t.sql").write_text("SELECT 1 AS ok\n")
+        (sqls / "t.yaml").write_text(
+            "template-source: t.sql\n"
+            "connection: [inmem]\n"
+            "mcp-tool:\n"
+            "  name: ping_tool\n"
+            "  description: Ping\n"
+            "  allowed-roles: [user]\n"
+        )
+        port = _free_port()
+        cfg = tmp_path / "flapi.yaml"
+        cfg.write_text(f"""\
+project-name: mcp-basic-challenge
+project-description: Basic auth WWW-Authenticate test
+http-port: {port}
+template:
+  path: ./sqls
+connections:
+  inmem:
+    properties:
+      database: ':memory:'
+mcp:
+  enabled: true
+  auth:
+    enabled: true
+    type: basic
+    users:
+      - username: alice
+        password: $pbkdf2-sha256$1000$c2FsdHNhbHRzYWx0c2FsdA$2X/c5x2d0d4y5bN6v7c8z9a0b1c2d3e4f5g6h7i8j9k
+        roles: [user]
+""")
+        log_path = tmp_path / "server.log"
+        log_f = open(log_path, "w")
+        proc = subprocess.Popen(
+            [_flapi_binary(), "-c", str(cfg), "--no-telemetry"],
+            cwd=str(tmp_path),
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+        )
+        base = f"http://127.0.0.1:{port}"
+        try:
+            for _ in range(60):
+                if proc.poll() is not None:
+                    pytest.fail(f"flapi exited early: {log_path.read_text()}")
+                try:
+                    if requests.get(f"{base}/mcp/health", timeout=1).status_code < 500:
+                        break
+                except requests.RequestException:
+                    time.sleep(0.2)
+            r = _post(base, "tools/list", {})
+            assert r.status_code == 401, r.text
+            assert r.headers.get("WWW-Authenticate") == 'Basic realm="flAPI"', dict(r.headers)
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=10)
+            log_f.close()

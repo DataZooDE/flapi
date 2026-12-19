@@ -239,6 +239,11 @@ class TestDryRunMode:
         assert "?" in inner["rendered_sql"], inner["rendered_sql"]
         assert inner["bindings"][0]["value"] == 42, inner
         assert inner["parameters"]["id"] == 42, inner
+        # Dry run must NOT emit misleading rows: [] or row_count: 0 (#275).
+        sc = body["result"]["structuredContent"]
+        assert sc["dry_run"] is True, sc
+        assert "rows" not in sc, sc
+        assert "row_count" not in sc, sc
 
     def test_normal_call_does_not_emit_dry_run_payload(self, dry_run_server):
         # Sanity: a regular call still works against the in-mem connection
