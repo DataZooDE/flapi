@@ -102,6 +102,7 @@ public:
                 }
             }
             comment_.push_back(comment);
+            block_scalar_.push_back(in_block && handled);
 
             if (eol == std::string::npos) {
                 break;
@@ -117,9 +118,17 @@ public:
         return comment_[line];
     }
 
+    // True when `pos` lies on a line inside a YAML block scalar (`|` / `>`).
+    bool inBlockScalar(size_t pos) const {
+        const auto it = std::upper_bound(starts_.begin(), starts_.end(), pos);
+        const size_t line = static_cast<size_t>(it - starts_.begin()) - 1;
+        return block_scalar_[line];
+    }
+
 private:
     std::vector<size_t> starts_;
     std::vector<bool> comment_;
+    std::vector<bool> block_scalar_;
 };
 
 }  // namespace
@@ -785,24 +794,27 @@ std::vector<std::string> ExtendedYamlParser::findDollarEnvVarWarnings(const std:
             continue;
         }
         // Ignore inline `# ... ${VAR}` comments when `#` appears unquoted after whitespace.
-        const size_t line_start = input.rfind('\n', pos) == std::string::npos ? 0 : input.rfind('\n', pos) + 1;
-        bool in_single = false;
-        bool in_double = false;
-        bool in_inline_comment = false;
-        for (size_t i = line_start; i < pos; ++i) {
-            const char c = input[i];
-            if (c == '\'' && !in_double) {
-                in_single = !in_single;
-            } else if (c == '"' && !in_single) {
-                in_double = !in_double;
-            } else if (c == '#' && !in_single && !in_double &&
-                       (i == line_start || std::isspace(static_cast<unsigned char>(input[i - 1])) != 0)) {
-                in_inline_comment = true;
-                break;
+        // Lines inside a YAML block scalar (`|` / `>`) are literal content, not comments.
+        if (!comments.inBlockScalar(pos)) {
+            const size_t line_start = input.rfind('\n', pos) == std::string::npos ? 0 : input.rfind('\n', pos) + 1;
+            bool in_single = false;
+            bool in_double = false;
+            bool in_inline_comment = false;
+            for (size_t i = line_start; i < pos; ++i) {
+                const char c = input[i];
+                if (c == '\'' && !in_double) {
+                    in_single = !in_single;
+                } else if (c == '"' && !in_single) {
+                    in_double = !in_double;
+                } else if (c == '#' && !in_single && !in_double &&
+                           (i == line_start || std::isspace(static_cast<unsigned char>(input[i - 1])) != 0)) {
+                    in_inline_comment = true;
+                    break;
+                }
             }
-        }
-        if (in_inline_comment) {
-            continue;
+            if (in_inline_comment) {
+                continue;
+            }
         }
         const std::string var_name = it->str(1);
         if (std::find(seen.begin(), seen.end(), var_name) != seen.end()) {
