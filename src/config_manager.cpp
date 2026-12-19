@@ -1318,6 +1318,11 @@ void ConfigManager::parseMCPConfig() {
 
             mcp_config.auth.jwt_issuer = safeGet<std::string>(auth, "jwt-issuer", "mcp.auth.jwt-issuer", "flapi");
             CROW_LOG_DEBUG << "MCP JWT Issuer: " << mcp_config.auth.jwt_issuer;
+            if (auth["allowed-audiences"]) {
+                mcp_config.auth.allowed_audiences = safeGet<std::vector<std::string>>(
+                    auth, "allowed-audiences", "mcp.auth.allowed-audiences", std::vector<std::string>{});
+            }
+            mcp_config.auth.require_exp = safeGet<bool>(auth, "require-exp", "mcp.auth.require-exp", false);
         }
 
         // Parse OIDC configuration if present
@@ -1809,7 +1814,8 @@ namespace {
 // endpoint OPEN - and, under a global auth block, counted it as an opt-out.
 // Only an explicit `enabled: false` turns authentication off.
 bool DeclaresAuthentication(const YAML::Node& auth_node) {
-    for (const char* key : {"type", "roles", "users", "jwt-secret", "jwt-issuer", "oidc",
+    for (const char* key : {"type", "roles", "users", "jwt-secret", "jwt-issuer",
+                            "allowed-audiences", "require-exp", "oidc",
                             "from-aws-secretmanager"}) {
         if (auth_node[key]) {
             return true;
@@ -1822,7 +1828,8 @@ bool DeclaresAuthentication(const YAML::Node& auth_node) {
 // any of them (`roles:` only, or just `enabled: true`) has nothing to check a
 // request against on its own.
 bool DeclaresCredentials(const YAML::Node& auth_node) {
-    for (const char* key : {"type", "users", "jwt-secret", "jwt-issuer", "oidc",
+    for (const char* key : {"type", "users", "jwt-secret", "jwt-issuer",
+                            "allowed-audiences", "require-exp", "oidc",
                             "from-aws-secretmanager"}) {
         if (auth_node[key]) {
             return true;
@@ -1865,6 +1872,8 @@ void ConfigManager::inheritGlobalCredentials(AuthConfig& auth, bool declares_cre
     auth.users = global_auth_config.users;
     auth.jwt_secret = global_auth_config.jwt_secret;
     auth.jwt_issuer = global_auth_config.jwt_issuer;
+    auth.allowed_audiences = global_auth_config.allowed_audiences;
+    auth.require_exp = global_auth_config.require_exp;
     auth.oidc = global_auth_config.oidc;
     auth.from_aws_secretmanager = global_auth_config.from_aws_secretmanager;
     auth.roles = declares_roles ? own_roles : global_auth_config.roles;
@@ -1882,11 +1891,12 @@ void ConfigManager::warnIgnoredAuthKeys(const YAML::Node& auth_node, const std::
     // What each scheme reads. Anything else in this list is set but unread.
     std::vector<const char*> unread;
     if (type == "basic") {
-        unread = {"jwt-secret", "jwt-issuer", "oidc"};
+        unread = {"jwt-secret", "jwt-issuer", "allowed-audiences", "require-exp", "oidc"};
     } else if (type == "bearer") {
         unread = {"users", "oidc", "from-aws-secretmanager"};
     } else if (type == "oidc") {
-        unread = {"users", "jwt-secret", "jwt-issuer", "from-aws-secretmanager"};
+        unread = {"users", "jwt-secret", "jwt-issuer", "allowed-audiences", "require-exp",
+                  "from-aws-secretmanager"};
     } else {
         return;
     }
@@ -1945,6 +1955,13 @@ void ConfigManager::parseEndpointAuth(const YAML::Node& endpoint_config, Endpoin
         }
         if (auth_node["jwt-issuer"]) {
             endpoint.auth.jwt_issuer = safeGet<std::string>(auth_node, "jwt-issuer", "auth.jwt-issuer");
+        }
+        if (auth_node["allowed-audiences"]) {
+            endpoint.auth.allowed_audiences = safeGet<std::vector<std::string>>(
+                auth_node, "allowed-audiences", "auth.allowed-audiences", std::vector<std::string>{});
+        }
+        if (auth_node["require-exp"]) {
+            endpoint.auth.require_exp = safeGet<bool>(auth_node, "require-exp", "auth.require-exp", false);
         }
         
         if (auth_node["from-aws-secretmanager"]) {
@@ -2336,6 +2353,13 @@ void ConfigManager::parseAuthConfig() {
             global_auth_config.jwt_issuer = auth_node["jwt-issuer"].as<std::string>();
             CROW_LOG_DEBUG << "JWT issuer: " << global_auth_config.jwt_issuer;
         }
+        if (auth_node["allowed-audiences"]) {
+            global_auth_config.allowed_audiences = safeGet<std::vector<std::string>>(
+                auth_node, "allowed-audiences", "auth.allowed-audiences", std::vector<std::string>{});
+        }
+        if (auth_node["require-exp"]) {
+            global_auth_config.require_exp = safeGet<bool>(auth_node, "require-exp", "auth.require-exp", false);
+        }
 
         if (auth_node["users"]) {
             for (const auto& user : auth_node["users"]) {
@@ -2426,6 +2450,7 @@ OIDCConfig ConfigManager::parseOIDCConfigNode(const YAML::Node& oidc_node, const
     // Claim mapping
     if (oidc_node["username-claim"]) {
         oidc_config.username_claim = oidc_node["username-claim"].as<std::string>();
+        oidc_config.username_claim_explicit = true;
     }
 
     if (oidc_node["email-claim"]) {
@@ -2434,6 +2459,7 @@ OIDCConfig ConfigManager::parseOIDCConfigNode(const YAML::Node& oidc_node, const
 
     if (oidc_node["roles-claim"]) {
         oidc_config.roles_claim = oidc_node["roles-claim"].as<std::string>();
+        oidc_config.roles_claim_explicit = true;
     }
 
     if (oidc_node["groups-claim"]) {
@@ -2461,6 +2487,25 @@ OIDCConfig ConfigManager::parseOIDCConfigNode(const YAML::Node& oidc_node, const
     // JWKS caching
     if (oidc_node["jwks-cache-hours"]) {
         oidc_config.jwks_cache_hours = oidc_node["jwks-cache-hours"].as<int>();
+    }
+    if (oidc_node["jwks-cooldown-seconds"]) {
+        oidc_config.jwks_cooldown_seconds = oidc_node["jwks-cooldown-seconds"].as<int>();
+        if (oidc_config.jwks_cooldown_seconds < 0) {
+            throw ConfigurationError("must be >= 0", "auth.oidc.jwks-cooldown-seconds");
+        }
+    }
+
+    // Warn on OIDC keys that are parsed for config completeness / presets but unused by token validation.
+    std::string unused_oidc_keys;
+    for (const char* key : {"client-secret", "groups-claim", "enable-client-credentials",
+                            "enable-refresh-tokens", "scopes"}) {
+        if (oidc_node[key]) {
+            unused_oidc_keys += (unused_oidc_keys.empty() ? "" : ", ") + std::string(key);
+        }
+    }
+    if (!unused_oidc_keys.empty()) {
+        CROW_LOG_WARNING << log_prefix << "OIDC configuration sets key(s) that are not enforced during "
+                         << "request token validation and have no effect: " << unused_oidc_keys;
     }
 
     // Validate at LOAD, against the preset as it will be applied at request
@@ -3688,6 +3733,8 @@ struct AuthSignature {
     std::vector<UserSig> users;       // sorted; compared by UsersEquivalent
     std::string jwt_secret_digest;
     std::string jwt_issuer;
+    std::vector<std::string> allowed_audiences;  // sorted
+    bool require_exp = false;
     std::string oidc;                 // issuer/audience/client fields, joined
     std::string aws_secret;           // from-aws-secretmanager source, joined
 
@@ -3714,6 +3761,8 @@ struct AuthSignature {
         check(UsersEquivalent(users, other.users), "users");
         check(jwt_secret_digest == other.jwt_secret_digest, "jwt-secret");
         check(jwt_issuer == other.jwt_issuer, "jwt-issuer");
+        check(allowed_audiences == other.allowed_audiences, "allowed-audiences");
+        check(require_exp == other.require_exp, "require-exp");
         check(oidc == other.oidc, "oidc");
         check(aws_secret == other.aws_secret, "from-aws-secretmanager");
         return out;
@@ -3759,6 +3808,8 @@ AuthSignature authSignature(const EndpointConfig& ep) {
     std::sort(sig.users.begin(), sig.users.end());
     sig.jwt_secret_digest = digestOf(auth.jwt_secret);
     sig.jwt_issuer = auth.jwt_issuer;
+    sig.allowed_audiences = sortedUnique(auth.allowed_audiences);
+    sig.require_exp = auth.require_exp;
     if (auth.oidc) {
         // The provider as requests will see it: the preset applied, as
         // AuthMiddleware does per request, so `provider-type: keycloak` with a

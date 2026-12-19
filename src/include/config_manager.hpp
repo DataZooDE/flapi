@@ -134,8 +134,10 @@ struct OIDCConfig {
 
     // Claim mapping
     std::string username_claim = "sub";               // Which claim contains username
+    bool username_claim_explicit = false;             // True when explicitly configured
     std::string email_claim = "email";
     std::string roles_claim = "roles";
+    bool roles_claim_explicit = false;                // True when explicitly configured
     std::string groups_claim = "groups";
 
     // Nested claim paths (for realm_access.roles style)
@@ -148,6 +150,7 @@ struct OIDCConfig {
 
     // JWKS caching
     int jwks_cache_hours = 24;                        // How long to cache JWKS
+    int jwks_cooldown_seconds = 30;                   // Cooldown after unresolved unknown-kid miss
 };
 
 struct AuthConfig {
@@ -156,7 +159,9 @@ struct AuthConfig {
     std::vector<AuthUser> users;
     std::optional<AuthFromSecretManagerConfig> from_aws_secretmanager;
     std::string jwt_secret;
-    std::string jwt_issuer;
+    std::string jwt_issuer = "flapi";
+    std::vector<std::string> allowed_audiences;
+    bool require_exp = false;
     std::optional<OIDCConfig> oidc;                   // NEW: OIDC configuration
     // Roles the authenticated principal must hold (any one of them). Empty
     // means "any authenticated principal". Enforced by AuthMiddleware with 403.
@@ -530,6 +535,8 @@ struct MCPAuthConfig {
     std::vector<AuthUser> users;  // For Basic auth - inline user list
     std::string jwt_secret;
     std::string jwt_issuer = "flapi";
+    std::vector<std::string> allowed_audiences;
+    bool require_exp = false;
     std::optional<OIDCConfig> oidc;  // NEW: OIDC configuration
     std::unordered_map<std::string, MCPMethodAuthConfig> methods;
 

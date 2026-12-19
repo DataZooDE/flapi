@@ -11,15 +11,41 @@ cannot boot (local DuckDB extension cache mismatch); CI runs against
 fresh extensions.
 """
 
+import base64
+import hashlib
+import hmac
+import json
 import os
 import socket
 import subprocess
 import tempfile
 import time
-from typing import Dict, Iterator, List
+from typing import Dict, Iterator, List, Optional
 
 import pytest
 import requests
+
+JWT_SECRET = "per-user-rate-limit-secret-long-enough-for-hs256"
+JWT_ISSUER = "flapi"
+
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("utf-8")
+
+
+def _make_jwt(sub: str, jti: str, exp_offset: int = 3600) -> str:
+    header = {"alg": "HS256", "typ": "JWT"}
+    payload = {
+        "iss": JWT_ISSUER,
+        "sub": sub,
+        "jti": jti,
+        "roles": ["user"],
+        "exp": int(time.time()) + exp_offset,
+    }
+    h = _b64url(json.dumps(header, separators=(",", ":")).encode("utf-8"))
+    p = _b64url(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+    sig = hmac.new(JWT_SECRET.encode("utf-8"), f"{h}.{p}".encode("utf-8"), hashlib.sha256).digest()
+    return f"{h}.{p}.{_b64url(sig)}"
 
 
 def _repo_root() -> str:
@@ -44,7 +70,7 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
-def _write_config(dirpath: str, port: int, key_strategy: str) -> str:
+def _write_config(dirpath: str, port: int, key_strategy: str, with_auth: bool = False) -> str:
     sqls = os.path.join(dirpath, "sqls")
     os.makedirs(sqls)
 
@@ -61,6 +87,16 @@ def _write_config(dirpath: str, port: int, key_strategy: str) -> str:
             f"      database: ':memory:'\n"
         )
 
+    auth_block = ""
+    if with_auth:
+        auth_block = (
+            f"auth:\n"
+            f"  enabled: true\n"
+            f"  type: bearer\n"
+            f"  jwt-secret: {JWT_SECRET}\n"
+            f"  jwt-issuer: {JWT_ISSUER}\n"
+        )
+
     # A trivial REST endpoint with a strict per-user rate limit (2 reqs / 60s).
     # The limit is tight so the test finishes fast.
     with open(os.path.join(sqls, "ping.yaml"), "w") as f:
@@ -69,7 +105,7 @@ url-path: /ping
 method: GET
 template-source: ping.sql
 connection: [inmem]
-rate-limit:
+{auth_block}rate-limit:
   enabled: true
   max: 2
   interval: 60
@@ -124,11 +160,11 @@ def server_factory():
     started: List[subprocess.Popen] = []
     tmpdirs: List[tempfile.TemporaryDirectory] = []
 
-    def _start(key_strategy: str) -> Dict[str, str]:
+    def _start(key_strategy: str, with_auth: bool = False) -> Dict[str, str]:
         port = _free_port()
         tmp = tempfile.TemporaryDirectory(prefix="flapi_rl_")
         tmpdirs.append(tmp)
-        config_path = _write_config(tmp.name, port, key_strategy)
+        config_path = _write_config(tmp.name, port, key_strategy, with_auth=with_auth)
         log_path = os.path.join(tmp.name, "server.log")
         proc = _spawn_server(binary, config_path, log_path)
         started.append(proc)
@@ -168,34 +204,80 @@ def _hammer(base_url: str, token: str, attempts: int) -> List[int]:
 class TestPerUserRateLimit:
     """End-to-end coverage for `rate-limit.key`."""
 
-    def test_user_or_ip_isolates_two_bearer_tokens_from_same_ip(self, server_factory):
-        # With `key: user-or-ip`, two clients sharing localhost but using
-        # different bearer tokens MUST each have their own 2-request quota.
-        # So 4 requests total succeed (2 per token), the 5th of either is 429.
-        server = server_factory("user-or-ip")
-        codes_a = _hammer(server["base_url"], "token-alice", attempts=3)
-        codes_b = _hammer(server["base_url"], "token-bob", attempts=3)
+    def test_user_or_ip_isolates_two_authenticated_users_from_same_ip(self, server_factory):
+        # With `key: user-or-ip` and auth enabled, two verified users sharing
+        # localhost each get their own 2-request quota.
+        server = server_factory("user-or-ip", with_auth=True)
+        alice_tokens = [_make_jwt("alice", f"jti-a-{i}") for i in range(3)]
+        bob_tokens = [_make_jwt("bob", f"jti-b-{i}") for i in range(3)]
 
-        # First two for each token succeed (200 or 500 if DB env unhappy
-        # but rate-limiter didn't trip); third should be 429.
-        assert codes_a[0] != 429, f"alice's first call hit rate limit: {codes_a}"
-        assert codes_a[1] != 429, f"alice's second call hit rate limit: {codes_a}"
-        assert codes_a[2] == 429, f"alice's third call should be limited: {codes_a}"
+        codes_a = [
+            requests.get(
+                f"{server['base_url']}/ping",
+                headers={"Authorization": f"Bearer {tok}"},
+                timeout=5,
+            ).status_code
+            for tok in alice_tokens
+        ]
+        codes_b = [
+            requests.get(
+                f"{server['base_url']}/ping",
+                headers={"Authorization": f"Bearer {tok}"},
+                timeout=5,
+            ).status_code
+            for tok in bob_tokens
+        ]
 
-        assert codes_b[0] != 429, f"bob's first call hit rate limit: {codes_b}"
-        assert codes_b[1] != 429, f"bob's second call hit rate limit: {codes_b}"
-        assert codes_b[2] == 429, f"bob's third call should be limited: {codes_b}"
+        assert codes_a[:2] == [200, 200], f"alice's first two calls failed: {codes_a}"
+        assert codes_a[2] == 429, f"alice's third call (rotated token) must hit shared bucket: {codes_a}"
 
-    def test_ip_strategy_pools_two_bearer_tokens_into_one_bucket(self, server_factory):
+        assert codes_b[:2] == [200, 200], f"bob's first two calls failed: {codes_b}"
+        assert codes_b[2] == 429, f"bob's third call (rotated token) must hit shared bucket: {codes_b}"
+
+    def test_user_strategy_shares_bucket_across_rotated_valid_jwts(self, server_factory):
+        # #281: Rotating valid tokens (distinct jti/header) for the same verified
+        # user MUST NOT mint fresh buckets under `key: user`.
+        server = server_factory("user", with_auth=True)
+        t1 = _make_jwt("alice", "rot-1", exp_offset=3600)
+        t2 = _make_jwt("alice", "rot-2", exp_offset=7200)
+        t3 = _make_jwt("alice", "rot-3", exp_offset=10800)
+
+        r1 = requests.get(f"{server['base_url']}/ping", headers={"Authorization": f"Bearer {t1}"}, timeout=5)
+        r2 = requests.get(f"{server['base_url']}/ping", headers={"Authorization": f"Bearer {t2}"}, timeout=5)
+        r3 = requests.get(f"{server['base_url']}/ping", headers={"Authorization": f"Bearer {t3}"}, timeout=5)
+        assert [r1.status_code, r2.status_code, r3.status_code] == [200, 200, 429]
+
+        # Distinct verified user gets a separate bucket.
+        r_bob = requests.get(
+            f"{server['base_url']}/ping",
+            headers={"Authorization": f"Bearer {_make_jwt('bob', 'bob-1')}"},
+            timeout=5,
+        )
+        assert r_bob.status_code == 200
+
+    def test_user_or_ip_falls_back_to_ip_when_unauthenticated_despite_raw_headers(self, server_factory):
+        # #281: On an unauthenticated endpoint, varying raw Authorization headers
+        # are NOT verified principals and must collapse onto the caller's IP bucket.
+        server = server_factory("user-or-ip", with_auth=False)
+        codes = [
+            requests.get(
+                f"{server['base_url']}/ping",
+                headers={"Authorization": f"Bearer spoofed-{i}"},
+                timeout=5,
+            ).status_code
+            for i in range(3)
+        ]
+        assert codes[:2] == [200, 200], codes
+        assert codes[2] == 429, f"spoofed Authorization headers bypassed IP fallback: {codes}"
+
+    def test_ip_strategy_pools_two_users_into_one_bucket(self, server_factory):
         # With the historic `key: ip` strategy, the same 4 requests share
         # ONE bucket because the IP is identical. The third request
-        # (regardless of which token sent it) must be 429.
-        server = server_factory("ip")
-        codes_a = _hammer(server["base_url"], "token-alice", attempts=2)
-        codes_b = _hammer(server["base_url"], "token-bob", attempts=2)
+        # (regardless of which user sent it) must be 429.
+        server = server_factory("ip", with_auth=True)
+        codes_a = _hammer(server["base_url"], _make_jwt("alice", "a-1"), attempts=2)
+        codes_b = _hammer(server["base_url"], _make_jwt("bob", "b-1"), attempts=2)
 
-        # alice's two calls fit. bob's first call is the third overall →
-        # rate-limited. (bob's second is also limited.)
         assert codes_a[0] != 429, f"alice's first call: {codes_a}"
         assert codes_a[1] != 429, f"alice's second call: {codes_a}"
         assert codes_b[0] == 429, (

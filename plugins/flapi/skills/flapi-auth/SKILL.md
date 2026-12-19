@@ -74,10 +74,11 @@ Three independent gates: the endpoint's own `auth:` block (REST), `mcp.auth`
   the listed roles gets **403** `{"error":"Forbidden","message":...}`; no or
   wrong credentials stay 401; `roles: []` (or absent) = any authenticated user.
   The global block accepts `roles` too.
-- **Bearer tokens must carry `sub`, an `iss` equal to `jwt-issuer`, and a `roles`
-  array** (it may be empty). Set `jwt-issuer`; an empty one matches no token.
-  An expired `exp` is 401. An empty `jwt-secret` (unset env var) refuses all
-  tokens (`AUTH_EMPTY_JWT_SECRET`).
+- **Bearer tokens must carry `sub`, and `iss` must equal `jwt-issuer`**
+  (default `flapi`; set `jwt-issuer: ""` to skip issuer matching). `roles` is
+  optional, `email` populates `auth.email`, `allowed-audiences` restricts `aud`,
+  and `require-exp: true` rejects tokens missing `exp`. An expired `exp` is 401.
+  An empty `jwt-secret` (unset env var) refuses all tokens (`AUTH_EMPTY_JWT_SECRET`).
 - **Passwords: store a PBKDF2-SHA256 hash** `$pbkdf2-sha256$<iter>$<salt>$<hash>`.
   passlib's `pbkdf2_sha256` output, standard and URL-safe base64 all verify.
   **bcrypt never verifies** (startup warning `AUTH_BCRYPT_UNSUPPORTED`: that user
@@ -251,22 +252,24 @@ auth:
     domain: sso.example.com                      # fills {domain}; issuer https://sso.example.com/realms/sales
     realm: sales                                 # fills {realm}
     client-id: flapi-api
-    allowed-audiences: [flapi-api]               # empty = any audience
+    allowed-audiences: [flapi-api]               # empty = validates aud against client-id
     # optional overrides:
-    username-claim: preferred_username
-    roles-claim: roles
+    username-claim: preferred_username           # explicit `sub` is preserved by presets
+    roles-claim: roles                           # flat dotted key (e.g. Auth0 URL) resolved before dot nesting
     role-claim-path: realm_access.roles          # dotted path, wins over roles-claim
     verify-expiration: true                      # default true
     clock-skew-seconds: 300                      # default 300
     jwks-cache-hours: 24                         # default 24
+    jwks-cooldown-seconds: 30                    # default 30; throttles unknown-kid JWKS refetches
 ```
 
-Keys discovered from `<issuer-url>/.well-known/openid-configuration`; JWKS
-cached. Accepted `alg`: RS256, RS384, RS512 (RSA keys), ES256 (EC P-256) and
-ES384 (EC P-384); `none` and HS* are refused, and an `alg` that does not fit
-the key its `kid` names is refused. Other keys read: `client-secret`, `email-claim`, `groups-claim`,
-`scopes`, `enable-client-credentials`, `enable-refresh-tokens` (groups are not
-merged into roles). A global `auth:` block with `type: oidc` protects every
+Keys discovered from `<issuer-url>/.well-known/openid-configuration` (trailing
+slashes on `issuer-url`/`iss` normalized); JWKS cached. Accepted `alg`: RS256,
+RS384, RS512 (RSA keys), ES256 (EC P-256) and ES384 (EC P-384); `none` and HS*
+are refused, and an `alg` that does not fit the key its `kid` names is refused.
+Setting `client-secret`, `groups-claim`, `scopes`, `enable-client-credentials`,
+or `enable-refresh-tokens` emits a load warning (groups are not merged into roles),
+and `provider-type: github` warns that GitHub opaque OAuth tokens are deprecated. A global `auth:` block with `type: oidc` protects every
 endpoint without its own block (see the gotchas); an endpoint with `type: oidc`
 and no `oidc:` of its own uses the global `auth.oidc`.
 
@@ -389,8 +392,9 @@ curl -s -w ' %{http_code}\n' -u agent:reader-pass $MCP -H 'Content-Type: applica
 # header WWW-Authenticate: Bearer error="insufficient_scope"
 ```
 
-- `mcp.auth.type: bearer` reads `jwt-secret` and `jwt-issuer` (default `flapi`);
-  the `roles` claim is optional there. `type: oidc` reads `mcp.auth.oidc` (same
+- `mcp.auth.type: bearer` shares the REST Bearer rules: `jwt-secret`, `jwt-issuer`
+  (default `flapi`, `""` disables), `allowed-audiences`, `require-exp`, optional
+  `roles`, and `email` -> `auth.email`. `type: oidc` reads `mcp.auth.oidc` (same
   keys as above).
 - Every MCP method needs auth, `initialize` included; `server/discover` is
   always public. Relax one method with `mcp.auth.methods.<method>.required: false`

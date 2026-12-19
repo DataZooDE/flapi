@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <jwt-cpp/jwt.h>
+#include "bearer_jwt_verifier.hpp"
 #include <openssl/evp.h>
 #include <sstream>
 #include <iomanip>
@@ -632,6 +633,9 @@ void AuthMiddleware::before_handle(crow::request& req, crow::response& res, cont
         rc->route_template_storage = route;
         rc->route_template = rc->route_template_storage;
     }
+    if (rate_limiter_ && !rate_limiter_->checkPreAuth(req, res, *endpoint)) {
+        return;
+    }
     const auto record_rejection = [&](int status) {
         const auto* rc = RequestContextScope::current();
         const auto started = rc != nullptr ? rc->t0 : std::chrono::steady_clock::now();
@@ -712,6 +716,7 @@ void AuthMiddleware::before_handle(crow::request& req, crow::response& res, cont
         if (auto* rc = RequestContextScope::current()) {
             rc->auth_kind = staticAuthKind(endpoint->auth.type);
             rc->principal = ctx.username;
+            rc->authenticated = true;
         }
         // Authorisation, after authentication: `auth.roles` was documented
         // and never parsed nor checked, so a principal lacking every listed
@@ -912,29 +917,24 @@ bool AuthMiddleware::authenticateBearer(const std::string& auth_header, const En
         return false;
     }
 
-    std::string token = auth_header.substr(7);
-
-    try {
-        auto decoded = jwt::decode(token);
-
-        auto verifier = jwt::verify()
-            .allow_algorithm(jwt::algorithm::hs256{endpoint.auth.jwt_secret})
-            .with_issuer(endpoint.auth.jwt_issuer);
-
-        verifier.verify(decoded);
-
-        // Extract claims
-        ctx.username = decoded.get_payload_claim("sub").as_string();
-        auto roles = decoded.get_payload_claim("roles").as_array();
-        for (auto& role : roles) {
-            ctx.roles.push_back(role.get<std::string>());
-        }
-
-        return true;
-    } catch (const std::exception& e) {
-        CROW_LOG_DEBUG << "JWT verification failed: " << e.what();
+    const std::string token = auth_header.substr(7);
+    BearerVerifyConfig verify_cfg{
+        endpoint.auth.jwt_secret,
+        endpoint.auth.jwt_issuer,
+        endpoint.auth.allowed_audiences,
+        endpoint.auth.require_exp,
+    };
+    std::string error;
+    const auto claims = VerifyBearerJwt(token, verify_cfg, &error);
+    if (!claims) {
+        CROW_LOG_DEBUG << "JWT verification failed: " << error;
         return false;
     }
+
+    ctx.username = claims->username;
+    ctx.email = claims->email;
+    ctx.roles = claims->roles;
+    return true;
 }
 
 std::shared_ptr<OIDCAuthHandler> AuthMiddleware::getOIDCHandler(const OIDCConfig& oidc_config) {

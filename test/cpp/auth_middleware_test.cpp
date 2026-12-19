@@ -8,6 +8,9 @@
 #include <optional>
 
 #include "auth_middleware.hpp"
+#include "mcp_auth_handler.hpp"
+#include "oidc_auth_handler.hpp"
+#include "oidc_provider_presets.hpp"
 #include "password_hasher.hpp"
 #include "config_manager.hpp"
 #include "database_manager.hpp"
@@ -332,6 +335,289 @@ TEST_CASE("AuthMiddleware md5 hash", "[auth]") {
     REQUIRE(AuthMiddleware::md5Hash("test_password") == "16ec1ebb01fe02ded9b7d5447d3dfc65");
     REQUIRE(AuthMiddleware::md5Hash("md5_password") == "68675fbd5f8a9f03341659489a70944f");
     REQUIRE(AuthMiddleware::md5Hash("foo123$Xyz") == "e709075713658cae1cdbcf7965ab8528");
+}
+
+TEST_CASE("AuthConfig and MCPAuthConfig share default jwt-issuer", "[auth][bearer][hardening]") {
+    AuthConfig rest_cfg;
+    MCPAuthConfig mcp_cfg;
+    REQUIRE(rest_cfg.jwt_issuer == "flapi");
+    REQUIRE(mcp_cfg.jwt_issuer == "flapi");
+}
+
+TEST_CASE("AuthMiddleware bearer optional roles, email claim, and explicit empty issuer",
+          "[auth][bearer][hardening]") {
+    TempTestConfig temp("test_auth_jwt_hardening");
+    auto config_manager = temp.createConfigManager();
+
+    auto auth_middleware = std::make_unique<AuthMiddleware>();
+    auth_middleware->initialize(config_manager, nullptr);
+
+    SECTION("Token without roles claim succeeds and email claim populates ctx.email") {
+        auto endpoint = AuthTestHelper::createEndpointWithInlineUsers();
+        endpoint.urlPath = "/no-roles";
+        endpoint.auth.type = "bearer";
+        endpoint.auth.jwt_secret = "your-256-bit-secret";
+        endpoint.auth.jwt_issuer = "test-issuer";
+        config_manager->addEndpoint(endpoint);
+
+        auto token = jwt::create()
+            .set_issuer("test-issuer")
+            .set_payload_claim("sub", jwt::claim(std::string("alice")))
+            .set_payload_claim("email", jwt::claim(std::string("alice@example.com")))
+            .sign(jwt::algorithm::hs256{"your-256-bit-secret"});
+
+        crow::request req;
+        crow::response res;
+        AuthMiddleware::context ctx;
+        req.url = "/no-roles";
+        req.add_header("Authorization", AuthTestHelper::createBearerAuthHeader(token));
+
+        auth_middleware->before_handle(req, res, ctx);
+
+        REQUIRE(ctx.authenticated);
+        REQUIRE(ctx.username == "alice");
+        REQUIRE(ctx.email == "alice@example.com");
+        REQUIRE(ctx.roles.empty());
+    }
+
+    SECTION("Explicit empty jwt_issuer disables iss matching instead of requiring empty string") {
+        auto endpoint = AuthTestHelper::createEndpointWithInlineUsers();
+        endpoint.urlPath = "/any-issuer";
+        endpoint.auth.type = "bearer";
+        endpoint.auth.jwt_secret = "your-256-bit-secret";
+        endpoint.auth.jwt_issuer = "";
+        config_manager->addEndpoint(endpoint);
+
+        auto token = jwt::create()
+            .set_issuer("external-gateway")
+            .set_payload_claim("sub", jwt::claim(std::string("alice")))
+            .set_payload_claim("roles", jwt::claim(std::set<std::string>{"user"}))
+            .sign(jwt::algorithm::hs256{"your-256-bit-secret"});
+
+        crow::request req;
+        crow::response res;
+        AuthMiddleware::context ctx;
+        req.url = "/any-issuer";
+        req.add_header("Authorization", AuthTestHelper::createBearerAuthHeader(token));
+
+        auth_middleware->before_handle(req, res, ctx);
+
+        REQUIRE(ctx.authenticated);
+        REQUIRE(ctx.username == "alice");
+    }
+}
+
+TEST_CASE("MCPAuthHandler bearer explicit empty jwt_issuer disables iss matching",
+          "[mcp][auth][bearer][hardening]") {
+    const std::string cfg_yaml = R"(
+project-name: mcp-empty-issuer
+http-port: 8080
+template:
+  path: ./sqls
+connections:
+  inmem:
+    properties:
+      database: ':memory:'
+mcp:
+  enabled: true
+  auth:
+    enabled: true
+    type: bearer
+    jwt-secret: your-256-bit-secret
+    jwt-issuer: ""
+)";
+    TempTestConfig temp(cfg_yaml, "test_mcp_empty_issuer");
+    auto cm = temp.createConfigManager();
+    MCPAuthHandler handler(cm);
+
+    auto token = jwt::create()
+        .set_issuer("some-other-issuer")
+        .set_payload_claim("sub", jwt::claim(std::string("mcp_alice")))
+        .sign(jwt::algorithm::hs256{"your-256-bit-secret"});
+
+    crow::request req;
+    req.add_header("Authorization", AuthTestHelper::createBearerAuthHeader(token));
+
+    auto auth_ctx = handler.authenticate(req);
+    REQUIRE(auth_ctx.has_value());
+    REQUIRE(auth_ctx->authenticated);
+    REQUIRE(auth_ctx->username == "mcp_alice");
+}
+
+TEST_CASE("OIDC audience falls back to client_id when allowed_audiences is empty",
+          "[oidc][hardening]") {
+    OIDCAuthHandler::Config cfg;
+    cfg.issuer_url = "https://issuer.example.com";
+    cfg.client_id = "my-api-client";
+    OIDCAuthHandler handler(cfg);
+
+    OIDCTokenClaims matching;
+    matching.audience = {"my-api-client"};
+    REQUIRE(handler.validateAudience(matching));
+
+    OIDCTokenClaims wrong;
+    wrong.audience = {"different-client"};
+    REQUIRE_FALSE(handler.validateAudience(wrong));
+
+    OIDCTokenClaims missing;
+    REQUIRE_FALSE(handler.validateAudience(missing));
+}
+
+TEST_CASE("OIDC presets preserve explicit username-claim sub and Auth0 issuer trailing slash",
+          "[oidc][presets][hardening]") {
+    SECTION("Auth0 preset sets issuer-url with trailing slash") {
+        OIDCConfig cfg;
+        cfg.provider_type = "auth0";
+        cfg.domain = "acme";
+        cfg.client_id = "client-123";
+        OIDCProviderPresets::applyPreset(cfg);
+        REQUIRE(cfg.issuer_url == "https://acme.auth0.com/");
+    }
+
+    SECTION("Keycloak preset does not overwrite explicit username-claim: sub in YAML") {
+        const std::string cfg_yaml = R"(
+project-name: oidc-sub-preserve
+http-port: 8080
+template:
+  path: ./sqls
+connections:
+  inmem:
+    properties:
+      database: ':memory:'
+auth:
+  enabled: true
+  type: oidc
+  oidc:
+    provider-type: keycloak
+    domain: auth.example.com
+    realm: acme
+    client-id: flapi
+    username-claim: sub
+)";
+        TempTestConfig temp(cfg_yaml, "test_oidc_sub_preserve");
+        auto cm = temp.createConfigManager();
+        auto oidc = cm->getGlobalOIDCConfig();
+        REQUIRE(oidc.has_value());
+        OIDCConfig applied = *oidc;
+        OIDCProviderPresets::applyPreset(applied);
+        REQUIRE(applied.username_claim == "sub");
+    }
+
+    SECTION("Keycloak preset does not clobber explicit roles-claim with realm_access.roles") {
+        const std::string cfg_yaml = R"(
+project-name: oidc-roles-preserve
+http-port: 8080
+template:
+  path: ./sqls
+connections:
+  inmem:
+    properties:
+      database: ':memory:'
+auth:
+  enabled: true
+  type: oidc
+  oidc:
+    provider-type: keycloak
+    domain: auth.example.com
+    realm: acme
+    client-id: flapi
+    roles-claim: https://app.example.com/roles
+)";
+        TempTestConfig temp(cfg_yaml, "test_oidc_roles_preserve");
+        auto cm = temp.createConfigManager();
+        auto oidc = cm->getGlobalOIDCConfig();
+        REQUIRE(oidc.has_value());
+        OIDCConfig applied = *oidc;
+        OIDCProviderPresets::applyPreset(applied);
+        REQUIRE(applied.roles_claim == "https://app.example.com/roles");
+        REQUIRE(applied.role_claim_path.empty());
+    }
+}
+
+TEST_CASE("AuthMiddleware and MCPAuthHandler enforce allowed-audiences and require-exp",
+          "[auth][bearer][hardening]") {
+    const std::string cfg_yaml = R"(
+project-name: bearer-policy-cpp
+http-port: 8080
+template:
+  path: ./sqls
+connections:
+  inmem:
+    properties:
+      database: ':memory:'
+mcp:
+  enabled: true
+  auth:
+    enabled: true
+    type: bearer
+    jwt-secret: your-256-bit-secret
+    allowed-audiences: [mcp-a, mcp-b]
+    require-exp: true
+)";
+    TempTestConfig temp(cfg_yaml, "test_bearer_policy_cpp");
+    auto cm = temp.createConfigManager();
+
+    EndpointConfig ep;
+    ep.urlPath = "/policy";
+    ep.auth.enabled = true;
+    ep.auth.type = "bearer";
+    ep.auth.jwt_secret = "your-256-bit-secret";
+    ep.auth.allowed_audiences = {"rest-a", "rest-b"};
+    ep.auth.require_exp = true;
+    cm->addEndpoint(ep);
+
+    AuthMiddleware rest_mw;
+    rest_mw.initialize(cm, nullptr);
+    MCPAuthHandler mcp_handler(cm);
+
+    const auto future = std::chrono::system_clock::now() + std::chrono::minutes(10);
+
+    // Valid REST token with array aud + exp
+    {
+        auto tok = jwt::create()
+            .set_issuer("flapi")
+            .set_payload_claim("aud", jwt::claim(std::set<std::string>{"other", "rest-b"}))
+            .set_expires_at(future)
+            .set_payload_claim("sub", jwt::claim(std::string("alice")))
+            .sign(jwt::algorithm::hs256{"your-256-bit-secret"});
+        crow::request req;
+        crow::response res;
+        AuthMiddleware::context ctx;
+        req.url = "/policy";
+        req.add_header("Authorization", AuthTestHelper::createBearerAuthHeader(tok));
+        rest_mw.before_handle(req, res, ctx);
+        REQUIRE(ctx.authenticated);
+    }
+
+    // Wrong aud rejected on REST
+    {
+        auto tok = jwt::create()
+            .set_issuer("flapi")
+            .set_audience(std::string("rest-c"))
+            .set_expires_at(future)
+            .set_payload_claim("sub", jwt::claim(std::string("alice")))
+            .sign(jwt::algorithm::hs256{"your-256-bit-secret"});
+        crow::request req;
+        crow::response res;
+        AuthMiddleware::context ctx;
+        req.url = "/policy";
+        req.add_header("Authorization", AuthTestHelper::createBearerAuthHeader(tok));
+        rest_mw.before_handle(req, res, ctx);
+        REQUIRE_FALSE(ctx.authenticated);
+        REQUIRE(res.code == 401);
+    }
+
+    // Missing exp rejected when require_exp is true on MCP
+    {
+        auto tok = jwt::create()
+            .set_issuer("flapi")
+            .set_audience(std::string("mcp-a"))
+            .set_payload_claim("sub", jwt::claim(std::string("alice")))
+            .sign(jwt::algorithm::hs256{"your-256-bit-secret"});
+        crow::request req;
+        req.add_header("Authorization", AuthTestHelper::createBearerAuthHeader(tok));
+        REQUIRE_FALSE(mcp_handler.authenticate(req).has_value());
+    }
 }
 
 } // namespace test

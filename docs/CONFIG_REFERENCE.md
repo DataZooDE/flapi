@@ -728,6 +728,9 @@ Configures the Model Context Protocol (MCP) server.
 |-----------|------|---------|-------------|
 | `mcp.auth.enabled` | boolean | `false` | Enable MCP authentication |
 | `mcp.auth.type` | string | - | Auth type: `basic`, `bearer` (alias `jwt`), `oidc`. Anything else fails to load when `mcp.auth.enabled` (`AUTH_UNKNOWN_TYPE`) |
+| `mcp.auth.jwt-issuer` | string | `flapi` | Expected JWT `iss` claim; set `""` to disable issuer verification |
+| `mcp.auth.allowed-audiences` | array[string] | `[]` | Acceptable JWT `aud` claims when non-empty |
+| `mcp.auth.require-exp` | boolean | `false` | Reject bearer JWTs missing the `exp` claim |
 | `mcp.auth.methods.<method>.required` | boolean | `true` | Per-method authentication requirement |
 
 > **Deny-by-default RBAC:** when `mcp.auth.enabled: true`, every MCP tool MUST declare `mcp-tool.allowed-roles`. A tool without that list refuses every call with `Permission denied`. This prevents a freshly-added tool from being callable by any authenticated user. Endpoints without `mcp.auth.enabled` keep working without role config — the `flapii project init` demo path stays simple.
@@ -776,7 +779,9 @@ Global authentication settings that apply to all endpoints unless overridden.
 | `auth.enabled` | boolean | `true` if the block sets `type`, `roles`, `users`, `jwt-secret`, `jwt-issuer`, `oidc` or `from-aws-secretmanager`, else `false` | Enable authentication for every REST endpoint without its own `auth:` block. The same default applies inside an endpoint's `auth:` block; only `enabled: false` turns it off |
 | `auth.type` | string | - | Default auth type: `basic`, `bearer` (alias `jwt`), `oidc`. Anything else fails to load (`AUTH_UNKNOWN_TYPE`) |
 | `auth.jwt-secret` | string | - | JWT signing key |
-| `auth.jwt-issuer` | string | - | Expected JWT issuer claim |
+| `auth.jwt-issuer` | string | `flapi` | Expected JWT issuer claim; set `""` to disable issuer verification |
+| `auth.allowed-audiences` | array[string] | `[]` | Acceptable JWT `aud` claims when non-empty |
+| `auth.require-exp` | boolean | `false` | Reject bearer JWTs missing the `exp` claim |
 | `auth.users` | array | - | User list for basic auth |
 | `auth.roles` | array[string] | `[]` | Roles a caller must hold (any one of them). Empty = any authenticated caller |
 
@@ -840,7 +845,7 @@ Global rate limiting settings.
 | `rate_limit.enabled` | boolean | `false` | Enable rate limiting globally |
 | `rate_limit.max` | integer | `100` | Maximum requests per interval |
 | `rate_limit.interval` | integer | `60` | Time window in seconds |
-| `rate_limit.key` | string | `ip` | Bucket key: `ip` (legacy, per-IP), `user` (authenticated principal only), or `user-or-ip` (principal when present, IP fallback). With `user`/`user-or-ip` every request ALSO counts against its client IP with a ceiling of 10x the limit, so rotating invalid credentials cannot mint fresh buckets; many legitimate users behind one address share that ceiling. Buckets are per endpoint **route** and HTTP method (`/items/:id` is one bucket, `GET` and `POST` on one path are limited separately). |
+| `rate_limit.key` | string | `ip` | Bucket key: `ip` (legacy, per-IP), `user` (verified authenticated principal, `anonymous` fallback), or `user-or-ip` (verified principal when authenticated, IP fallback). Auth runs before rate limiting, so rotating valid tokens for the same user share one bucket and unauthenticated/forged headers fall back rather than minting buckets; `user`/`user-or-ip` also keep a 10x per-IP backstop ceiling. Buckets are per endpoint **route** and HTTP method (`/items/:id` is one bucket, `GET` and `POST` on one path are limited separately). |
 
 **Example:**
 
@@ -2188,7 +2193,9 @@ JSON Web Token authentication.
 | `auth.enabled` | boolean | Enable authentication |
 | `auth.type` | string | `jwt` — an alias of `bearer` (§7.3); both behave identically |
 | `auth.jwt-secret` | string | Secret key for JWT validation |
-| `auth.jwt-issuer` | string | Expected issuer claim |
+| `auth.jwt-issuer` | string | Expected issuer claim (default `flapi`; `""` disables issuer verification) |
+| `auth.allowed-audiences` | array[string] | Acceptable `aud` claims when non-empty |
+| `auth.require-exp` | boolean | Reject tokens missing `exp` (default `false`) |
 
 **Example:**
 
@@ -2202,14 +2209,16 @@ auth:
 
 ### 7.3 Bearer Authentication
 
-Bearer token authentication with an HS256-signed JWT. `type: jwt` is the same method under another name.
+Bearer token authentication with an HS256-signed JWT (`roles` optional; `email` populates `auth.email`). `type: jwt` is the same method under another name.
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | `auth.enabled` | boolean | Enable authentication |
 | `auth.type` | string | Must be `bearer` |
 | `auth.jwt-secret` | string | Secret key for token validation |
-| `auth.jwt-issuer` | string | Expected issuer claim |
+| `auth.jwt-issuer` | string | Expected issuer claim (default `flapi`; `""` disables issuer verification) |
+| `auth.allowed-audiences` | array[string] | Acceptable `aud` claims when non-empty |
+| `auth.require-exp` | boolean | Reject tokens missing `exp` (default `false`) |
 
 **Example:**
 
@@ -2229,23 +2238,24 @@ OpenID Connect authentication with external identity providers.
 |-----------|------|---------|-------------|
 | `auth.oidc.issuer-url` | string | preset / **required** for `generic` | OIDC provider URL. May contain `{tenant}`, `{realm}`, `{domain}` placeholders |
 | `auth.oidc.client-id` | string | **required** | OAuth client ID |
-| `auth.oidc.client-secret` | string | - | OAuth client secret |
-| `auth.oidc.provider-type` | string | `generic` | Provider: `google`, `microsoft` (aliases `azure`, `azure-ad`, `entra`), `keycloak`, `auth0`, `okta`, `github`, `generic` |
+| `auth.oidc.client-secret` | string | - | OAuth client secret (parsed; unused by JWT validation, warns at load) |
+| `auth.oidc.provider-type` | string | `generic` | Provider: `google`, `microsoft` (aliases `azure`, `azure-ad`, `entra`), `keycloak`, `auth0` (`https://{domain}.auth0.com/`), `okta`, `github` (deprecated: opaque OAuth tokens, warns at load), `generic` |
 | `auth.oidc.tenant-id` | string | - | Substituted for `{tenant}` in `issuer-url` (alias key `tenant`). Microsoft's default issuer is `https://login.microsoftonline.com/{tenant}/v2.0` |
 | `auth.oidc.realm` | string | - | Substituted for `{realm}`. Keycloak's default issuer is `https://{domain}/realms/{realm}` |
 | `auth.oidc.domain` | string | - | Substituted for `{domain}` (Keycloak host, Auth0/Okta tenant name) |
-| `auth.oidc.allowed-audiences` | array[string] | - | Acceptable `aud` claims |
+| `auth.oidc.allowed-audiences` | array[string] | - | Acceptable `aud` claims; falls back to `client-id` when empty and `client-id` is set |
 | `auth.oidc.verify-expiration` | boolean | `true` | Verify token expiration |
 | `auth.oidc.clock-skew-seconds` | integer | `300` | Allowed clock skew |
-| `auth.oidc.username-claim` | string | `sub` | Claim for username |
+| `auth.oidc.username-claim` | string | `sub` | Claim for username (explicit values are preserved by presets) |
 | `auth.oidc.email-claim` | string | `email` | Claim for email |
-| `auth.oidc.roles-claim` | string | `roles` | Claim for roles |
-| `auth.oidc.groups-claim` | string | `groups` | Claim for groups |
-| `auth.oidc.role-claim-path` | string | - | Path for nested claims |
-| `auth.oidc.enable-client-credentials` | boolean | `false` | Enable client credentials flow |
-| `auth.oidc.enable-refresh-tokens` | boolean | `false` | Enable refresh tokens |
-| `auth.oidc.scopes` | array[string] | - | OAuth scopes |
+| `auth.oidc.roles-claim` | string | `roles` | Claim for roles (checks flat dotted key first, then nested dot paths) |
+| `auth.oidc.groups-claim` | string | `groups` | Claim for groups (parsed; unused by RBAC, warns at load) |
+| `auth.oidc.role-claim-path` | string | - | Path for nested or dotted claims (takes precedence over `roles-claim`) |
+| `auth.oidc.enable-client-credentials` | boolean | `false` | Client credentials flow flag (parsed; unused by validation, warns at load) |
+| `auth.oidc.enable-refresh-tokens` | boolean | `false` | Refresh tokens flag (parsed; unused by validation, warns at load) |
+| `auth.oidc.scopes` | array[string] | - | OAuth scopes (parsed; unused by validation, warns at load) |
 | `auth.oidc.jwks-cache-hours` | integer | `24` | JWKS cache duration |
+| `auth.oidc.jwks-cooldown-seconds` | integer | `30` | Cooldown after an unresolved unknown-`kid` JWKS miss |
 
 **Example:**
 
@@ -2817,6 +2827,8 @@ flAPI supports both hyphenated and camelCase naming for backward compatibility:
 | `preventSqlInjection` | `true` |
 | `mcp-tool.result-mime-type` | `application/json` |
 | `mcp-resource.mime-type` | `application/json` |
+| `auth.jwt-issuer` | `"flapi"` |
+| `auth.require-exp` | `false` |
 | `auth.oidc.verify-expiration` | `true` |
 | `auth.oidc.clock-skew-seconds` | `300` |
 | `auth.oidc.username-claim` | `sub` |
@@ -2824,6 +2836,7 @@ flAPI supports both hyphenated and camelCase naming for backward compatibility:
 | `auth.oidc.roles-claim` | `roles` |
 | `auth.oidc.groups-claim` | `groups` |
 | `auth.oidc.jwks-cache-hours` | `24` |
+| `auth.oidc.jwks-cooldown-seconds` | `30` |
 
 ---
 

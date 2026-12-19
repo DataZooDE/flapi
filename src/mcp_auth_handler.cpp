@@ -4,6 +4,7 @@
 #include <crow/logging.h>
 #include <crow/utility.h>
 #include <jwt-cpp/jwt.h>
+#include "bearer_jwt_verifier.hpp"
 #include <sstream>
 
 namespace flapi {
@@ -130,71 +131,39 @@ std::optional<MCPSession::AuthContext> MCPAuthHandler::authenticateBearer(
         return std::nullopt;
     }
 
-    std::string token = auth_header.substr(7);
+    const std::string token = auth_header.substr(7);
     const auto& mcp_auth = config_manager_->getMCPConfig().auth;
 
-    try {
-        // An empty HMAC key is not a weak secret, it is no secret: anyone can
-        // sign a token with the empty key and it verifies, claiming any
-        // subject and any roles. `jwt-secret: '{{env.MCP_JWT_SECRET}}'`
-        // resolves to "" when the variable is unset, silently.
-        //
-        // The REST path refuses this (auth_middleware.cpp). This one did not,
-        // so the same bypass remained open over MCP - and MCP is the surface
-        // agents call.
-        if (mcp_auth.jwt_secret.empty()) {
-            CROW_LOG_ERROR << "Refusing MCP bearer authentication: jwt-secret is empty, "
-                              "so any token would verify. Check that the environment "
-                              "variable it interpolates is set.";
-            return std::nullopt;
-        }
-
-        // Decode and verify JWT token
-        auto decoded = jwt::decode(token);
-
-        // Verify JWT signature using configured secret and issuer
-        auto verifier = jwt::verify()
-            .allow_algorithm(jwt::algorithm::hs256{mcp_auth.jwt_secret})
-            .with_issuer(mcp_auth.jwt_issuer);
-
-        verifier.verify(decoded);
-
-        // Extract claims from verified token
-        MCPSession::AuthContext ctx;
-        ctx.authenticated = true;
-        ctx.username = decoded.get_payload_claim("sub").as_string();
-        // Optional: not every bearer token carries one, and auth.email simply
-        // stays empty when it does not.
-        try {
-            ctx.email = decoded.get_payload_claim("email").as_string();
-        } catch (const std::exception&) {
-            // no email claim
-        }
-        ctx.auth_type = "bearer";
-        ctx.auth_time = std::chrono::steady_clock::now();
-
-        // Extract roles if present in token
-        try {
-            auto roles_claim = decoded.get_payload_claim("roles");
-            if (roles_claim.get_type() != jwt::json::type::array) {
-                CROW_LOG_DEBUG << "JWT 'roles' claim is not an array, treating as empty";
-            } else {
-                auto roles = roles_claim.as_array();
-                for (const auto& role : roles) {
-                    ctx.roles.push_back(role.get<std::string>());
-                }
-            }
-        } catch (const std::exception& e) {
-            CROW_LOG_DEBUG << "No roles claim found in JWT: " << e.what();
-            // Empty roles is acceptable
-        }
-
-        CROW_LOG_INFO << "MCP Bearer token authentication successful for user: " << ctx.username;
-        return ctx;
-    } catch (const std::exception& e) {
-        CROW_LOG_DEBUG << "JWT verification failed: " << e.what();
+    if (mcp_auth.jwt_secret.empty()) {
+        CROW_LOG_ERROR << "Refusing MCP bearer authentication: jwt-secret is empty, "
+                          "so any token would verify. Check that the environment "
+                          "variable it interpolates is set.";
         return std::nullopt;
     }
+
+    BearerVerifyConfig verify_cfg{
+        mcp_auth.jwt_secret,
+        mcp_auth.jwt_issuer,
+        mcp_auth.allowed_audiences,
+        mcp_auth.require_exp,
+    };
+    std::string error;
+    const auto verified = VerifyBearerJwt(token, verify_cfg, &error);
+    if (!verified) {
+        CROW_LOG_DEBUG << "JWT verification failed: " << error;
+        return std::nullopt;
+    }
+
+    MCPSession::AuthContext ctx;
+    ctx.authenticated = true;
+    ctx.username = verified->username;
+    ctx.email = verified->email;
+    ctx.roles = verified->roles;
+    ctx.auth_type = "bearer";
+    ctx.auth_time = std::chrono::steady_clock::now();
+
+    CROW_LOG_INFO << "MCP Bearer token authentication successful for user: " << ctx.username;
+    return ctx;
 }
 
 std::shared_ptr<OIDCAuthHandler> MCPAuthHandler::getOIDCHandler(const OIDCConfig& oidc_config) {

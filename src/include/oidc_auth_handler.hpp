@@ -81,7 +81,7 @@ private:
  * locks its own cache.
  */
 struct OIDCIssuerCache {
-    explicit OIDCIssuerCache(int jwks_cache_hours);
+    explicit OIDCIssuerCache(int jwks_cache_hours, int jwks_cooldown_seconds = 30);
 
     OIDCDiscoveryClient discovery;
     OIDCJWKSManager jwks;
@@ -112,6 +112,7 @@ public:
         bool enable_refresh_tokens = false;
         std::vector<std::string> scopes;
         int jwks_cache_hours = 24;
+        int jwks_cooldown_seconds = 30;
         // A field added here must also go into OIDCHandlerRegistry::KeyFor,
         // or endpoints differing only in it share one handler (#293).
     };

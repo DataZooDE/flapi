@@ -37,6 +37,7 @@ OIDCAuthHandler::Config HandlerConfig(const OIDCConfig& config) {
     handler_config.enable_refresh_tokens = config.enable_refresh_tokens;
     handler_config.scopes = config.scopes;
     handler_config.jwks_cache_hours = config.jwks_cache_hours;
+    handler_config.jwks_cooldown_seconds = config.jwks_cooldown_seconds;
     return handler_config;
 }
 
@@ -64,6 +65,7 @@ std::string IssuerKey(const OIDCAuthHandler::Config& config) {
     std::string key;
     Put(key, config.issuer_url);
     Put(key, static_cast<long long>(config.jwks_cache_hours));
+    Put(key, static_cast<long long>(config.jwks_cooldown_seconds));
     return key;
 }
 
@@ -93,6 +95,7 @@ std::string OIDCHandlerRegistry::KeyFor(const OIDCConfig& oidc_config) {
     Put(key, static_cast<long long>(config.enable_refresh_tokens));
     Put(key, config.scopes);
     Put(key, static_cast<long long>(config.jwks_cache_hours));
+    Put(key, static_cast<long long>(config.jwks_cooldown_seconds));
     return key;
 }
 
@@ -120,7 +123,8 @@ std::shared_ptr<OIDCAuthHandler> OIDCHandlerRegistry::getOrCreate(const OIDCConf
     }
     auto& issuer = issuers_[issuer_key];
     if (!issuer) {
-        issuer = std::make_shared<OIDCIssuerCache>(handler_config.jwks_cache_hours);
+        issuer = std::make_shared<OIDCIssuerCache>(handler_config.jwks_cache_hours,
+                                                   handler_config.jwks_cooldown_seconds);
     }
     auto handler = std::make_shared<OIDCAuthHandler>(handler_config, issuer);
     handlers_[key] = handler;

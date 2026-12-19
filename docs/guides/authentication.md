@@ -668,14 +668,15 @@ curl -s -o /dev/null -w '%{http_code}\n' -u alice:wonderland 'http://localhost:8
 200
 ```
 
-The `429` carries `Retry-After`. The limit runs **before** authentication, so
-the bucket is the `Authorization` header as sent, and requests with wrong
-credentials count too. Anonymous requests share one bucket under `user`;
-`user-or-ip` gives them their address's bucket instead. Every request also
-counts against its IP with a ceiling of ten times `max`, so rotating made-up
-credentials does not escape the limit. `key` defaults to the global
-`rate_limit.key`, else `ip`. The global block is `rate_limit:` (underscore) in
-`flapi.yaml`; [CONFIG_REFERENCE § 2.8](../CONFIG_REFERENCE.md#28-rate-limiting-global).
+The `429` carries `Retry-After`. Authentication runs **before** rate limiting,
+so `user` and `user-or-ip` key on the verified principal (`auth.username` /
+`sub`): rotating valid tokens for the same user share one bucket, and failed
+credentials stop at `401`/`403` without consuming the user's quota. On
+unauthenticated endpoints, raw `Authorization` headers are ignored; `user` maps
+to `anonymous` and `user-or-ip` falls back to the client IP. Every `user` /
+`user-or-ip` request also counts against its IP with a ceiling of ten times
+`max`. `key` defaults to the global `rate_limit.key`, else `ip`. The global
+block is `rate_limit:` (underscore) in `flapi.yaml`; [CONFIG_REFERENCE § 2.8](../CONFIG_REFERENCE.md#28-rate-limiting-global).
 REST limits do not apply to `/mcp/jsonrpc`; tools take `mcp-tool.rate-limit`.
 
 **Audit log.** `audit: {enabled: true}` writes one JSON line per request (off
@@ -768,15 +769,17 @@ A token is accepted when all of this holds:
 | Check | Fails with |
 |---|---|
 | signed with HS256 and `jwt-secret` | `401` |
-| `iss` equals `jwt-issuer` exactly | `401` |
-| `sub` is a string: it becomes `auth.username` | `401` |
-| `roles` is an array of strings, possibly empty: it becomes `auth.roles` | `401` (a missing claim, or a single string) |
-| `exp`, when the token has one, is in the future | `401` |
+| `iss` equals `jwt-issuer` (default `flapi`; set `jwt-issuer: ''` to skip issuer check) | `401` |
+| `sub` is a non-empty string: it becomes `auth.username` | `401` |
+| `email`, when present as a string, becomes `auth.email` | - |
+| `roles`, when present as an array of strings, becomes `auth.roles` (optional) | - |
+| `aud` matches one of `allowed-audiences`, when configured | `401` |
+| `exp`, when present (or required via `require-exp: true`), is in the future | `401` |
 | `nbf` and `iat`, when present, are not in the future | `401` |
 | one of the endpoint's `roles` is in the token | `403` |
 
-`aud` is not checked, and a token without `exp` never expires, so mint tokens
-with one. An empty `jwt-secret` (an unset variable) refuses every token and
+`aud` is checked only when `allowed-audiences` is set, and a missing `exp` is
+rejected when `require-exp: true` is set. An empty `jwt-secret` (an unset variable) refuses every token and
 the auditor reports `AUTH_EMPTY_JWT_SECRET`. A refused token gets
 `WWW-Authenticate: Bearer realm="flAPI", error="invalid_token"`; no token at all
 gets the bare `Bearer realm="flAPI"`.
@@ -815,12 +818,12 @@ A token is accepted when:
   is used, and two that both fit are refused. `none` and HS256/384/512 are
   refused before any key is looked up. The signature must be canonical
   base64url (no `=` padding). The JWKS is kept for `jwks-cache-hours`
-  (default 24); a token whose `kid` has no fitting key refetches it, once per
-  request and with no cooldown;
-- `iss` equals `issuer-url` exactly, trailing slash included;
-- `aud` holds one of `allowed-audiences`. **Without `allowed-audiences`, any
-  token from that issuer is accepted**, including ones minted for other
-  applications;
+  (default 24); a token whose `kid` has no fitting key refetches it at most once
+  per `jwks-cooldown-seconds` (default 30) after an unresolved miss;
+- `iss` matches `issuer-url` (trailing slash normalized, e.g. Auth0's trailing
+  `/`);
+- `aud` holds one of `allowed-audiences`, or matches `client-id` when
+  `allowed-audiences` is empty and `client-id` is set;
 - it has an `exp` no older than `clock-skew-seconds` (default 300). A token
   without `exp` is refused unless `verify-expiration: false`;
 - it has a `sub`.
@@ -1046,14 +1049,15 @@ server.
   block, users included, and every login fails. Name only `roles:` to keep the
   top-level users.
 - **Editing a file and not restarting.** flAPI reads its config at startup.
-- **Bearer without `jwt-issuer`.** The token's `iss` must then be the empty
-  string, so ordinary tokens get `401`. Always set `jwt-issuer`.
-- **A token without a `roles` array.** REST bearer refuses it with `401`; send
-  `"roles": []` when the caller has none.
-- **OIDC without `allowed-audiences`.** Any token from the issuer passes,
-  including tokens for other applications.
-- **An OIDC `issuer-url` that differs from `iss` by a trailing slash.** The
-  comparison is exact.
+- **Bearer `jwt-issuer` defaults to `flapi`.** Both REST and MCP check
+  `iss == 'flapi'` unless overridden (or disabled with `jwt-issuer: ''`).
+  `roles` is optional and `email` populates `auth.email`.
+- **OIDC without `allowed-audiences`.** `aud` is validated against `client-id`
+  when `allowed-audiences` is empty; set `allowed-audiences` to accept
+  additional audiences.
+- **OIDC trailing-slash issuers.** Trailing slashes on `issuer-url` and `iss`
+  are normalized during comparison, and `roles-claim` checks flat dotted keys
+  (e.g. `https://app.example.com/roles`) before dot-path nesting.
 - **A 32-character hex password.** It is taken for an MD5 digest, so the
   password itself no longer logs in. Hash it.
 - **A bcrypt hash.** Every login as that user is refused. Re-hash with PBKDF2.

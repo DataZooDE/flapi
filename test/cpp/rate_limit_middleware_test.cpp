@@ -5,6 +5,7 @@
 #include <chrono>
 
 #include "rate_limit_middleware.hpp"
+#include "request_context.hpp"
 #include "config_manager.hpp"
 #include "test_utils.hpp"
 
@@ -433,6 +434,105 @@ TEST_CASE("RateLimitMiddleware: after_handle does nothing", "[rate_limit]") {
 
         REQUIRE(res.code == 200);  // Unchanged
     }
+}
+
+TEST_CASE("RateLimitMiddleware: unauthenticated raw Authorization headers share fallback bucket",
+          "[rate_limit][hardening]") {
+    TempTestConfig temp("test_ratelimit_unauth_spoof");
+    auto config_manager = temp.createConfigManager();
+    auto endpoint = RateLimitTestHelper::createEndpointWithRateLimit(2, 60);
+    endpoint.rate_limit.key_strategy = "user-or-ip";
+    config_manager->addEndpoint(endpoint);
+
+    RateLimitMiddleware middleware;
+    middleware.setConfig(config_manager);
+
+    // Distinct forged/unverified Authorization headers from the same IP on an
+    // unauthenticated endpoint must fall back to the IP bucket, NOT mint fresh
+    // per-header buckets.
+    for (int i = 0; i < 2; ++i) {
+        auto req = RateLimitTestHelper::createRequest("/test", "10.0.0.5");
+        req.add_header("Authorization", "Bearer forged-" + std::to_string(i));
+        crow::response res;
+        RateLimitMiddleware::context ctx;
+        middleware.before_handle(req, res, ctx);
+        REQUIRE(res.code != 429);
+    }
+
+    auto req3 = RateLimitTestHelper::createRequest("/test", "10.0.0.5");
+    req3.add_header("Authorization", "Bearer forged-2");
+    crow::response res3;
+    RateLimitMiddleware::context ctx3;
+    middleware.before_handle(req3, res3, ctx3);
+    REQUIRE(res3.code == 429);
+}
+
+TEST_CASE("RateLimitMiddleware: verified RequestContext principal shares bucket across rotated tokens",
+          "[rate_limit][hardening]") {
+    TempTestConfig temp("test_ratelimit_verified_user");
+    auto config_manager = temp.createConfigManager();
+    auto endpoint = RateLimitTestHelper::createEndpointWithRateLimit(2, 60);
+    endpoint.rate_limit.key_strategy = "user";
+    config_manager->addEndpoint(endpoint);
+
+    RateLimitMiddleware middleware;
+    middleware.setConfig(config_manager);
+
+    for (int i = 0; i < 2; ++i) {
+        RequestContext rc;
+        rc.authenticated = true;
+        rc.principal = "alice";
+        RequestContextScope scope(&rc);
+
+        auto req = RateLimitTestHelper::createRequest("/test", "10.0.0." + std::to_string(i + 1));
+        req.add_header("Authorization", "Bearer jwt-v" + std::to_string(i));
+        crow::response res;
+        RateLimitMiddleware::context ctx;
+        middleware.before_handle(req, res, ctx);
+        REQUIRE(res.code != 429);
+    }
+
+    RequestContext rc3;
+    rc3.authenticated = true;
+    rc3.principal = "alice";
+    RequestContextScope scope3(&rc3);
+    auto req3 = RateLimitTestHelper::createRequest("/test", "10.0.0.99");
+    req3.add_header("Authorization", "Bearer jwt-v3");
+    crow::response res3;
+    RateLimitMiddleware::context ctx3;
+    middleware.before_handle(req3, res3, ctx3);
+    REQUIRE(res3.code == 429);
+}
+
+TEST_CASE("RateLimitMiddleware: pre-auth IP backstop throttles repeated invalid credentials on key: user",
+          "[rate_limit][hardening]") {
+    TempTestConfig temp("test_ratelimit_preauth_backstop");
+    auto config_manager = temp.createConfigManager();
+    auto endpoint = RateLimitTestHelper::createEndpointWithRateLimit(2, 60);
+    endpoint.rate_limit.key_strategy = "user";
+    config_manager->addEndpoint(endpoint);
+    const auto ep_ptr = config_manager->getEndpointForRequest("/test", "GET");
+    REQUIRE(ep_ptr);
+
+    RateLimitMiddleware middleware;
+    middleware.setConfig(config_manager);
+
+    // 2 * 10 = 20 pre-auth attempts fit under the IP backstop; the 21st trips 429.
+    for (int i = 0; i < 20; ++i) {
+        RequestContext rc;
+        RequestContextScope scope(&rc);
+        auto req = RateLimitTestHelper::createRequest("/test", "10.0.0.77");
+        crow::response res;
+        REQUIRE(middleware.checkPreAuth(req, res, *ep_ptr));
+        REQUIRE(res.code != 429);
+    }
+
+    RequestContext rc21;
+    RequestContextScope scope21(&rc21);
+    auto req21 = RateLimitTestHelper::createRequest("/test", "10.0.0.77");
+    crow::response res21;
+    REQUIRE_FALSE(middleware.checkPreAuth(req21, res21, *ep_ptr));
+    REQUIRE(res21.code == 429);
 }
 
 } // namespace test
