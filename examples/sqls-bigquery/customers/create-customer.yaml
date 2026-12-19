@@ -11,7 +11,7 @@ request:
         max-length: 200
 
 template-source: create-customer.sql
-connection: [bigquery-kaercher]
+connection: [bigquery-demo]
 
 operation:
   type: Write

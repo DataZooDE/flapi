@@ -330,10 +330,10 @@ TEST_CASE("splitSqlStatements - real world queries", "[sql_utils]") {
 
     SECTION("BigQuery procedure call") {
         std::string query =
-            "SELECT * FROM bigquery_query('d-kaercher-kaadala-mgmt', "
+            "SELECT * FROM bigquery_query('my-gcp-project', "
             "'DECLARE customer_id STRING; "
-            "CALL `d-kaercher-kaadala-mgmt.products.create_customer`(''Fabian'', customer_id); "
-            "SELECT * FROM d-kaercher-kaadala-mgmt.products.customers "
+            "CALL `my-gcp-project.products.create_customer`(''Alice'', customer_id); "
+            "SELECT * FROM my-gcp-project.products.customers "
             "WHERE customer_id = customer_id')";
         auto result = splitSqlStatements(query);
         REQUIRE(result.size() == 1);

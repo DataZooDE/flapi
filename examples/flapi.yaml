@@ -32,7 +32,7 @@ connections:
       LOAD 'bigquery';
     # Connection-specific properties (accessible in templates via {{ conn.property_name }})
     properties:
-      project_id: 'd-kaercher-lakehouse'
+      project_id: 'my-gcp-project'
 
   # A local Parquet file connection
   customers-parquet:
