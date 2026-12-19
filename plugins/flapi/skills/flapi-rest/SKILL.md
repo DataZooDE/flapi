@@ -386,18 +386,21 @@ connection: [notes]
 DELETE FROM notesdb.notes WHERE id = {{ params.id }}
 ```
 
-- A write template may hold several `;`-separated statements; each runs as its
-  own prepared statement. With `returns-data: true` and a final `SELECT`, that
-  SELECT's rows become `data`.
+- A write template may hold one or several `;`-separated statements; each runs as its
+  own prepared statement. With `returns-data: true` and a single or trailing `SELECT`
+  (including `WITH ... SELECT`), that `SELECT`'s rows become `data`.
+- To serve a JSON-body read over `POST` (or `PUT`/`PATCH`/`DELETE`) with standard HTTP
+  200 paginated `{data, next, total_count}` responses and `field-in: body` parameters,
+  set `operation: {type: Read}`.
 - A database error (constraint, missing table) is a 500 with the generic body
   and a `request_id`; the detail is only in the server log under that id.
   SQLite/DuckDB lock contention is a 503 + `Retry-After`.
 - The `preventSqlInjection` screen rejects string values that contain SQL
   keywords, `--`, `/*`, `1=1`, or a quote next to an operator/parenthesis. Turn it
   off only for fields used exclusively through bound `{{ }}`.
-- Writes on a cached endpoint: `cache.invalidate-on-write: true` refreshes the
-  cache before the response, `refresh-on-write: true` right after it
-  (asynchronously); see `flapi-cache-design`.
+- Writes on a cached endpoint: `cache.template-file` is required when `cache.enabled: true`;
+  `cache.invalidate-on-write: true` refreshes the cache before the response,
+  `refresh-on-write: true` right after it (asynchronously); see `flapi-cache-design`.
 - **Same `url-path`, several methods** (one YAML per method): config-service routes
   need `?method=` (`flapii endpoints reload <path> --method POST`), else 400
   `Ambiguous`; or reload by file (`--file`). An `mcp-tool:` on a write endpoint makes

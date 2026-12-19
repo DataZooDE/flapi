@@ -113,11 +113,18 @@ void RequestHandler::handleRequest(const crow::request& req, crow::response& res
         case crow::HTTPMethod::Put:
         case crow::HTTPMethod::Patch:
         case crow::HTTPMethod::Delete:
-            // DELETE runs its template like every other write. It used to skip
-            // the template entirely: a cached endpoint got its cache refreshed
-            // ("Cache invalidated"), anything else got 405, and the row the
-            // caller asked to delete was never touched.
-            handleWriteRequest(req, res, endpoint, pathParams, authParams);
+            // Explicit operation.type: Read on POST/PUT/PATCH/DELETE runs the full
+            // read path (body/query/path/header extraction, validators, pagination,
+            // no write transaction or write-cache maintenance).
+            if (endpoint.operation.type == OperationConfig::Read) {
+                handleGetRequest(req, res, endpoint, pathParams, authParams);
+            } else {
+                // DELETE runs its template like every other write. It used to skip
+                // the template entirely: a cached endpoint got its cache refreshed
+                // ("Cache invalidated"), anything else got 405, and the row the
+                // caller asked to delete was never touched.
+                handleWriteRequest(req, res, endpoint, pathParams, authParams);
+            }
             break;
         default:
             res.code = 405;
@@ -598,6 +605,107 @@ bool mayComeFrom(const EndpointConfig& endpoint, const std::string& name, const 
     return true;
 }
 
+crow::json::wvalue jsonRvalueToWvalue(const crow::json::rvalue& v) {
+    switch (v.t()) {
+        case crow::json::type::String:
+            return crow::json::wvalue(v.s());
+        case crow::json::type::Number:
+            switch (v.nt()) {
+                case crow::json::num_type::Floating_point:
+                case crow::json::num_type::Double_precision_floating_point:
+                    return crow::json::wvalue(v.d());
+                case crow::json::num_type::Unsigned_integer:
+                    return crow::json::wvalue(v.u());
+                default:
+                    return crow::json::wvalue(v.i());
+            }
+        case crow::json::type::True:
+            return crow::json::wvalue(true);
+        case crow::json::type::False:
+            return crow::json::wvalue(false);
+        case crow::json::type::Object: {
+            crow::json::wvalue obj;
+            for (const auto& k : v.keys()) {
+                obj[k] = jsonRvalueToWvalue(v[k]);
+            }
+            return obj;
+        }
+        case crow::json::type::List: {
+            std::vector<crow::json::wvalue> arr;
+            arr.reserve(v.size());
+            for (size_t i = 0; i < v.size(); ++i) {
+                arr.push_back(jsonRvalueToWvalue(v[i]));
+            }
+            return crow::json::wvalue(arr);
+        }
+        default:
+            return crow::json::wvalue(nullptr);
+    }
+}
+
+std::string jsonFieldToString(const crow::json::rvalue& jsonVal) {
+    if (jsonVal.t() == crow::json::type::String) {
+        return jsonVal.s();
+    }
+    if (jsonVal.t() == crow::json::type::Number) {
+        // The number's own text, exactly as sent. i() lexical-casts and
+        // stops at the '.', so 9.99 became "9" - and 301.7 then passed an
+        // `int` validator as 301. The validators decide what is acceptable.
+        return static_cast<std::string>(jsonVal);
+    }
+    if (jsonVal.t() == crow::json::type::True) {
+        return "true";
+    }
+    if (jsonVal.t() == crow::json::type::False) {
+        return "false";
+    }
+    if (jsonVal.t() == crow::json::type::Null) {
+        return "";
+    }
+    if (jsonVal.t() == crow::json::type::Object || jsonVal.t() == crow::json::type::List) {
+        return QueryResult::dumpJson(jsonRvalueToWvalue(jsonVal));
+    }
+    return jsonVal.s();
+}
+
+void extractBodyParameters(const crow::request& req, const EndpointConfig& endpoint,
+                           const std::map<std::string, std::string>& pathParams,
+                           std::map<std::string, std::string>& params,
+                           bool preserve_query_pagination = false) {
+    if (req.method != crow::HTTPMethod::Post &&
+        req.method != crow::HTTPMethod::Put &&
+        req.method != crow::HTTPMethod::Patch &&
+        req.method != crow::HTTPMethod::Delete) {
+        return;
+    }
+    if (req.body.empty()) {
+        return;
+    }
+    try {
+        auto bodyJson = crow::json::load(req.body);
+        if (!bodyJson || bodyJson.t() != crow::json::type::Object) {
+            return;
+        }
+        for (const auto& key : bodyJson.keys()) {
+            std::string fieldName = key;
+            if (isReservedAuthKey(fieldName)) {
+                continue;   // identity comes from the middleware, not the body
+            }
+            if (pathParams.find(fieldName) != pathParams.end() || !mayComeFrom(endpoint, fieldName, "body")) {
+                continue;   // a path value is not overridable; a query/header field is not a body value
+            }
+            if (preserve_query_pagination &&
+                (fieldName == "limit" || fieldName == "offset") &&
+                req.url_params.get(fieldName) != nullptr) {
+                continue;   // explicit ?limit=/?offset= wins on paginated read URLs (e.g. `next` links)
+            }
+            params[fieldName] = jsonFieldToString(bodyJson[fieldName]);
+        }
+    } catch (const std::exception& e) {
+        CROW_LOG_WARNING << "Failed to parse JSON body: " << e.what();
+    }
+}
+
 } // namespace
 
 std::map<std::string, std::string> RequestHandler::combineParameters(const crow::request& req, const std::map<std::string, std::string>& defaultParams, const std::map<std::string, std::string>& pathParams, const EndpointConfig& endpoint) {
@@ -621,7 +729,10 @@ std::map<std::string, std::string> RequestHandler::combineParameters(const crow:
         params[key] = req.url_params.get(key);
     }
 
-    // Path values go in after the query string and win over it.
+    // Extract JSON body parameters for POST/PUT/PATCH/DELETE read endpoints.
+    extractBodyParameters(req, endpoint, pathParams, params, /*preserve_query_pagination=*/true);
+
+    // Path values go in after query and body and win over both.
     for (const auto& key : pathParams) {
         if (isReservedAuthKey(key.first)) {
             continue;
@@ -676,123 +787,7 @@ std::map<std::string, std::string> RequestHandler::combineWriteParameters(const 
 
     // Extract parameters from JSON body (highest precedence for write operations).
     // A DELETE body is optional; most clients send the key in the path or query.
-    if (req.method == crow::HTTPMethod::Post ||
-        req.method == crow::HTTPMethod::Put ||
-        req.method == crow::HTTPMethod::Patch ||
-        req.method == crow::HTTPMethod::Delete) {
-        
-        if (!req.body.empty()) {
-            try {
-                auto bodyJson = crow::json::load(req.body);
-                if (bodyJson) {
-                    // A nested number, keeping its fraction: i() truncates 9.99 to 9.
-                    auto jsonNumber = [](const crow::json::rvalue& v) -> crow::json::wvalue {
-                        switch (v.nt()) {
-                            case crow::json::num_type::Floating_point:
-                            case crow::json::num_type::Double_precision_floating_point:
-                                return crow::json::wvalue(v.d());
-                            case crow::json::num_type::Unsigned_integer:
-                                return crow::json::wvalue(v.u());
-                            default:
-                                return crow::json::wvalue(v.i());
-                        }
-                    };
-                    // Helper function to convert JSON value to string
-                    auto jsonValueToString = [&bodyJson, &req, &jsonNumber](const std::string& key) -> std::string {
-                        if (!bodyJson.has(key)) {
-                            return "";
-                        }
-                        auto jsonVal = bodyJson[key];
-                        std::string value;
-                        if (jsonVal.t() == crow::json::type::String) {
-                            value = jsonVal.s();
-                        } else if (jsonVal.t() == crow::json::type::Number) {
-                            // The number's own text, exactly as sent. i() lexical-casts and
-                            // stops at the '.', so 9.99 became "9" - and 301.7 then passed an
-                            // `int` validator as 301. The validators decide what is acceptable.
-                            value = static_cast<std::string>(jsonVal);
-                        } else if (jsonVal.t() == crow::json::type::True) {
-                            value = "true";
-                        } else if (jsonVal.t() == crow::json::type::False) {
-                            value = "false";
-                        } else if (jsonVal.t() == crow::json::type::Null) {
-                            value = "";
-                        } else if (jsonVal.t() == crow::json::type::Object || jsonVal.t() == crow::json::type::List) {
-                            // For objects and arrays, extract JSON string from the original body
-                            try {
-                                auto parsedBody = crow::json::load(req.body);
-                                if (parsedBody && parsedBody.has(key)) {
-                                    // Create a wvalue with just this field and dump it
-                                    crow::json::wvalue tempObj;
-                                    auto fieldRval = parsedBody[key];
-                                    if (fieldRval.t() == crow::json::type::Object) {
-                                        for (const auto& k : fieldRval.keys()) {
-                                            std::string keyStr = k;
-                                            auto v = fieldRval[keyStr];
-                                            if (v.t() == crow::json::type::String) {
-                                                tempObj[keyStr] = v.s();
-                                            } else if (v.t() == crow::json::type::Number) {
-                                                tempObj[keyStr] = jsonNumber(v);
-                                            } else if (v.t() == crow::json::type::True) {
-                                                tempObj[keyStr] = true;
-                                            } else if (v.t() == crow::json::type::False) {
-                                                tempObj[keyStr] = false;
-                                            } else {
-                                                tempObj[keyStr] = nullptr;
-                                            }
-                                        }
-                                    } else if (fieldRval.t() == crow::json::type::List) {
-                                        std::vector<crow::json::wvalue> arr;
-                                        for (size_t i = 0; i < fieldRval.size(); i++) {
-                                            auto v = fieldRval[i];
-                                            if (v.t() == crow::json::type::String) {
-                                                arr.push_back(crow::json::wvalue(v.s()));
-                                            } else if (v.t() == crow::json::type::Number) {
-                                                arr.push_back(jsonNumber(v));
-                                            } else if (v.t() == crow::json::type::True) {
-                                                arr.push_back(crow::json::wvalue(true));
-                                            } else if (v.t() == crow::json::type::False) {
-                                                arr.push_back(crow::json::wvalue(false));
-                                            } else {
-                                                arr.push_back(crow::json::wvalue(nullptr));
-                                            }
-                                        }
-                                        tempObj = crow::json::wvalue(arr);
-                                    }
-                                    value = QueryResult::dumpJson(tempObj);   // shortest doubles
-                                } else {
-                                    value = "{}";
-                                }
-                            } catch (...) {
-                                value = "{}";  // Fallback for complex types
-                            }
-                        } else {
-                            // Fallback: try to get string representation
-                            value = jsonVal.s();
-                        }
-                        return value;
-                    };
-                    
-                    // FIRST PASS: Extract ALL fields from JSON body (including unknown ones)
-                    // This allows validation to detect unknown parameters later
-                    for (const auto& key : bodyJson.keys()) {
-                        std::string fieldName = key;
-                        if (isReservedAuthKey(fieldName)) {
-                            continue;   // identity comes from the middleware, not the body
-                        }
-                        if (pathParams.find(fieldName) != pathParams.end() || !mayComeFrom(endpoint, fieldName, "body")) {
-                            continue;   // a path value is not overridable; a query/header field is not a body value
-                        }
-                        std::string value = jsonValueToString(fieldName);
-                        params[fieldName] = value;
-                    }
-                }
-            } catch (const std::exception& e) {
-                CROW_LOG_WARNING << "Failed to parse JSON body: " << e.what();
-                // Continue with other parameter sources
-            }
-        }
-    }
+    extractBodyParameters(req, endpoint, pathParams, params);
 
     // Apply endpoint defaults for defined fields before query params
     // This ensures configured defaults take precedence over query parameters

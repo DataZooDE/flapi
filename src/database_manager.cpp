@@ -2526,6 +2526,30 @@ QueryResult DatabaseManager::executeQueryText(const std::string& query,
                                               const std::map<std::string, std::string>& params,
                                               bool with_pagination, TotalCount total, const ResultSink* sink,
                                               const CountCacheUse* count_cache, std::optional<idx_t> row_cap) {
+    if (params.find("1") != params.end()) {
+        const std::size_t placeholder_count = countSqlPlaceholders(query);
+        if (placeholder_count > 0) {
+            std::vector<PreparedBindingSpec> bindings;
+            bindings.reserve(placeholder_count);
+            for (std::size_t i = 0; i < placeholder_count; ++i) {
+                const std::string key = std::to_string(i + 1);
+                if (params.find(key) == params.end()) {
+                    bindings.clear();
+                    break;
+                }
+                PreparedBindingSpec spec;
+                spec.field_name = key;
+                spec.type = SqlParameterType::Varchar;
+                spec.position = i;
+                spec.absent_as_empty = false;
+                bindings.push_back(std::move(spec));
+            }
+            if (!bindings.empty()) {
+                return executeQueryWithBindings(query, bindings, params, params, with_pagination, total, sink,
+                                                count_cache, row_cap);
+            }
+        }
+    }
     auto executor = createQueryExecutor();
     return RunPaginated(executor, query, params, with_pagination, total, sink, count_cache, row_cap,
                         [&](const std::string& sql, const char* what, bool streaming) {
@@ -2557,14 +2581,6 @@ WriteResult DatabaseManager::executeWrite(QueryExecutor& executor, const Endpoin
         if (first == std::string::npos) return "";
         size_t last = str.find_last_not_of(" \t\n\r");
         return str.substr(first, (last - first + 1));
-    };
-    auto startsWith = [](const std::string& str, const std::string& prefix) -> bool {
-        if (str.length() < prefix.length()) return false;
-        std::string strLower = str;
-        std::string prefixLower = prefix;
-        std::transform(strLower.begin(), strLower.end(), strLower.begin(), ::tolower);
-        std::transform(prefixLower.begin(), prefixLower.end(), prefixLower.begin(), ::tolower);
-        return strLower.compare(0, prefixLower.length(), prefixLower) == 0;
     };
 
     std::vector<std::string> statements = splitSqlStatements(processedQuery);
@@ -2610,9 +2626,8 @@ WriteResult DatabaseManager::executeWrite(QueryExecutor& executor, const Endpoin
     size_t statementsToExecute = statements.size();
     bool lastStatementIsSelect = false;
 
-    if (statements.size() > 1 && endpoint.operation.returns_data) {
-        std::string lastStatement = trim(statements.back());
-        lastStatementIsSelect = startsWith(lastStatement, "SELECT");
+    if (!statements.empty() && endpoint.operation.returns_data) {
+        lastStatementIsSelect = (ClassifyStatement(statements.back()) == StatementKind::Select);
         if (lastStatementIsSelect) {
             statementsToExecute = statements.size() - 1;
         }
@@ -2645,7 +2660,7 @@ WriteResult DatabaseManager::executeWrite(QueryExecutor& executor, const Endpoin
         }
     }
 
-    if (endpoint.operation.returns_data && !hasReturningData && lastStatementIsSelect && statements.size() > 1) {
+    if (endpoint.operation.returns_data && !hasReturningData && lastStatementIsSelect) {
         runStatement(statements.size() - 1, "select returning data");
         if (executor.columnCount() > 0 && executor.rowCount() > 0) {
             result.returned_data = executor.toJson();
@@ -2798,10 +2813,25 @@ std::vector<ColumnInfo> DatabaseManager::getTableColumns(const std::string& sche
         }
 
         for (std::size_t i = 0; i < result.data.size(); ++i) {
+            const auto row = crow::json::load(result.data[i].dump());
+            if (!row) {
+                continue;
+            }
             ColumnInfo col;
-            col.name = result.data[i]["column_name"].dump();
-            col.type = result.data[i]["data_type"].dump();
-            col.nullable = result.data[i]["is_nullable"].dump() == "YES";
+            if (row.has("column_name") && row["column_name"].t() == crow::json::type::String) {
+                col.name = row["column_name"].s();
+            }
+            if (row.has("data_type") && row["data_type"].t() == crow::json::type::String) {
+                col.type = row["data_type"].s();
+            }
+            if (row.has("is_nullable")) {
+                const auto& nullable_val = row["is_nullable"];
+                if (nullable_val.t() == crow::json::type::True) {
+                    col.nullable = true;
+                } else if (nullable_val.t() == crow::json::type::String) {
+                    col.nullable = std::string(nullable_val.s()) == "YES";
+                }
+            }
             columns.push_back(std::move(col));
         }
     } catch (const std::exception& e) {

@@ -667,6 +667,14 @@ void EndpointConfigParser::parseCommonFields(
     
     // Parse operation configuration (can override method-based defaults)
     parseOperationConfig(yaml_node, config);
+
+    if (config.operation.type == OperationConfig::Write && config.cache.enabled &&
+        (!config.cache.template_file || config.cache.template_file->empty())) {
+        const std::string endpoint_name = !config.urlPath.empty() ? config.urlPath : config.getIdentifier();
+        throw std::runtime_error(
+            "Write endpoint '" + endpoint_name + "' has cache.enabled: true without cache.template-file; "
+            "specify cache.template-file so cache refreshes do not run the write template");
+    }
 }
 
 void EndpointConfigParser::parseOperationConfig(
