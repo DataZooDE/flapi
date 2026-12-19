@@ -294,3 +294,91 @@ def test_render_dashboard_view_enforces_rbac_and_validation(fallback_server):
     assert bad_var.status_code == 400
     assert bad_var.json()["error"]["code"] == -32602
     assert "route" in bad_var.json()["error"]["message"]
+
+
+def test_render_dashboard_view_strips_style_breakout_leading_zero_entity_and_xml_data_uris():
+    port = free_port()
+    base_url = f"http://127.0.0.1:{port}"
+    xss_sql = FALLBACK_CONTRACT_SQL.replace(
+        "'<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 320 120\" onload=\"alert(1)\">'\n    || '<script>alert(\"xss\")</script>'\n    || '<foreignObject><div>bad</div></foreignObject>'\n    || '<a href=\"javascript:alert(2)\"><rect x=\"10\" y=\"10\" width=\"80\" height=\"30\" fill=\"#2563eb\"/></a>'\n    || '<text x=\"20\" y=\"70\">' || tab_id || ':' || getvariable('route') || '/' || getvariable('strategy') || '</text>'\n    || '</svg>'",
+        "'<svg xmlns=\"http://www.w3.org/2000/svg\"><style><img src=x onerror=alert(1)></style>' || '<x:style><img src=y onerror=alert(2)></x:style>' || '<a href=\"&#x00000000000000006a;avascript:alert(3)\"><text>L</text></a>' || '<a href=\"data:application/xhtml+xml,<script>alert(4)</script>\"><text>X</text></a>' || '<text>' || tab_id || '</text></svg>'",
+    )
+    # Also test exact replacement if line breaks differed
+    if "<x:style>" not in xss_sql:
+        xss_sql = FALLBACK_CONTRACT_SQL.split("CREATE OR REPLACE MACRO anofox_render_dashboard_svg")[0] + """
+CREATE OR REPLACE MACRO anofox_render_dashboard_svg(script_sql, tab_id, view_json) AS (
+    '<svg xmlns="http://www.w3.org/2000/svg">'
+    || '<style><img src=x onerror=alert(1)></style>'
+    || '<x:style><img src=y onerror=alert(2)></x:style>'
+    || '<a href="&#x00000000000000006a;avascript:alert(3)"><text>L</text></a>'
+    || '<a href="data:application/xhtml+xml,<script>alert(4)</script>"><text>X</text></a>'
+    || '<text>' || tab_id || '</text></svg>'
+);
+"""
+    with tempfile.TemporaryDirectory(prefix="flapi_dash_xss_e2e_") as tmpdir:
+        os.makedirs(os.path.join(tmpdir, "sqls"))
+        os.makedirs(os.path.join(tmpdir, "dashboards"))
+        os.makedirs(os.path.join(tmpdir, "ui-assets"))
+        with open(os.path.join(tmpdir, "ui-assets", "manifest.json"), "w") as f:
+            json.dump({"version": "0.4.2", "entry": "app.js"}, f)
+        with open(os.path.join(tmpdir, "ui-assets", "app.js"), "w") as f:
+            f.write("window.__anofoxRendererBooted = true;\n")
+        with open(os.path.join(tmpdir, "dashboards", "carrier.sql"), "w") as f:
+            f.write("-- @vars route strategy\nSELECT 1;\n")
+        with open(os.path.join(tmpdir, "dashboards", "carrier.yaml"), "w") as f:
+            f.write(
+                "dashboard:\n"
+                "  id: carrier-decision\n"
+                "  source: carrier.sql\n"
+                "  connection: [ncr]\n"
+                "  allowed-roles: [planner]\n"
+                "  vars: [route, strategy]\n"
+            )
+        cfg_path = os.path.join(tmpdir, "flapi.yaml")
+        with open(cfg_path, "w") as f:
+            f.write(
+                "project-name: dash-xss-e2e\n"
+                f"http-port: {port}\n"
+                "template:\n  path: ./sqls\n"
+                "dashboards:\n  ui-assets-dir: ./ui-assets\n"
+                "connections:\n  ncr:\n    properties:\n      path: ':memory:'\n    init: |\n"
+                + "".join(f"      {line}\n" for line in xss_sql.strip().splitlines())
+                + "mcp:\n  enabled: true\n  auth:\n    enabled: true\n    type: bearer\n"
+                f"    jwt-secret: {JWT_SECRET}\n"
+                "    jwt-issuer: flapi\n"
+            )
+        proc = subprocess.Popen(
+            [flapi_binary(), "-c", cfg_path, "-p", str(port)],
+            cwd=tmpdir,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env={**os.environ, "DATAZOO_DISABLE_TELEMETRY": "1"},
+            preexec_fn=os.setsid,
+        )
+        try:
+            deadline = time.time() + 30
+            while time.time() < deadline:
+                try:
+                    if requests.get(f"{base_url}/health/live", timeout=1).status_code == 200:
+                        break
+                except requests.RequestException:
+                    time.sleep(0.1)
+            tok = _make_jwt("alice", ["planner"])
+            res = _rpc(
+                base_url,
+                "tools/call",
+                {"name": "render_dashboard_view", "arguments": {"dashboard": "carrier-decision", "view": {"tab": "decision"}}},
+                token=tok,
+            )
+            assert res.status_code == 200, res.text
+            svg = res.json()["result"]["structuredContent"]["svg"]
+            assert "<img" not in svg.lower()
+            assert "onerror" not in svg.lower()
+            assert "href=" not in svg.lower()
+            assert "data:application/xhtml+xml" not in svg.lower()
+        finally:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                proc.wait(timeout=5)
+            except Exception:
+                proc.kill()

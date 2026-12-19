@@ -1609,16 +1609,8 @@ std::vector<std::string> ConfigManager::endpointFilesUnder(const std::filesystem
     // in-memory archive. EmbeddedArchiveFileProvider::ListFiles is
     // non-recursive on purpose, so we walk the bundle directly here.
     if (auto bundle = FileProviderFactory::GetBundleContents(); bundle != nullptr) {
-        std::string prefix = template_path.string();
-        // Normalise to a key shape that matches archive entries (no
-        // leading "./", no leading "/", a single trailing "/").
-        while (prefix.size() >= 2 && prefix[0] == '.' && prefix[1] == '/') {
-            prefix.erase(0, 2);
-        }
-        if (!prefix.empty() && prefix.front() == '/') {
-            prefix.erase(0, 1);
-        }
-        if (!prefix.empty() && prefix.back() != '/') {
+        std::string prefix = normalizeBundleKey(template_path.string());
+        if (!prefix.empty()) {
             prefix += '/';
         }
         // Sorted, so the load order (and with it the order of log lines and
@@ -1672,17 +1664,7 @@ void ConfigManager::loadEndpointConfig(const std::string& config_file) {
         auto yaml = endpointYamlParser();
         auto raw_parse = yaml.parseFile(config_file);
         if (raw_parse.success && DashboardLoader::isDashboardYaml(raw_parse.node)) {
-            auto provider = getFileProvider();
-            if (!provider) {
-                provider = std::make_shared<LocalFileProvider>();
-            }
-            auto dash = DashboardLoader::parseFromFile(config_file, base_path, yaml, *provider);
-            for (const auto& conn_name : dash.connections) {
-                if (connections.find(conn_name) == connections.end()) {
-                    throw std::runtime_error("Dashboard '" + dash.id + "' references unknown connection '" +
-                                             conn_name + "'");
-                }
-            }
+            auto dash = loadDashboardCandidate(config_file, yaml, nullptr);
             std::vector<std::function<void()>> listeners;
             {
                 std::lock_guard<MovableMutex> guard(endpoints_mutex);
@@ -2970,13 +2952,48 @@ void ConfigManager::setDashboardPlanner(std::function<void(DashboardConfig&)> pl
     dashboard_planner_ = std::move(planner);
 }
 
+DashboardConfig ConfigManager::loadDashboardCandidate(
+    const std::string& config_file,
+    ExtendedYamlParser& yaml,
+    const std::function<void(DashboardConfig&)>& planner) const {
+    auto provider = getFileProvider();
+    if (!provider) {
+        provider = std::make_shared<LocalFileProvider>();
+    }
+    auto dash = DashboardLoader::parseFromFile(config_file, base_path, yaml, *provider);
+    for (const auto& conn_name : dash.connections) {
+        if (connections.find(conn_name) == connections.end()) {
+            throw std::runtime_error("Dashboard '" + dash.id + "' references unknown connection '" +
+                                     conn_name + "'");
+        }
+    }
+    if (planner) {
+        planner(dash);
+    }
+    if (!dashboards_global_config.ui_assets_dir.empty() && dash.planned) {
+        auto asset_provider = FileProviderFactory::CreateProvider(dashboards_global_config.ui_assets_dir);
+        const auto manifest =
+            DashboardAppHandler::loadManifest(dashboards_global_config.ui_assets_dir, *asset_provider);
+        if (!dashboards_global_config.extension_version.empty()) {
+            DashboardAppHandler::verifyAssetVersionMatch(
+                manifest.version, dashboards_global_config.extension_version, "anofox_visualization");
+        } else if (!dash.plan.version.empty()) {
+            DashboardAppHandler::verifyAssetVersionMatch(
+                manifest.version, dash.plan.version, "dashboard '" + dash.id + "' plan");
+        }
+    }
+    return dash;
+}
+
 std::vector<std::string> ConfigManager::planLoadedDashboards(bool collect_errors) {
     std::function<void(DashboardConfig&)> planner;
+    std::shared_ptr<const std::vector<DashboardConfig>> base_snapshot;
     std::shared_ptr<std::vector<DashboardConfig>> next;
     {
         std::lock_guard<MovableMutex> guard(endpoints_mutex);
         planner = dashboard_planner_;
-        next = std::make_shared<std::vector<DashboardConfig>>(*dashboards_snapshot);
+        base_snapshot = dashboards_snapshot;
+        next = std::make_shared<std::vector<DashboardConfig>>(*base_snapshot);
     }
     if (!planner || next->empty()) {
         return {};
@@ -2995,6 +3012,9 @@ std::vector<std::string> ConfigManager::planLoadedDashboards(bool collect_errors
     std::vector<std::function<void()>> listeners;
     {
         std::lock_guard<MovableMutex> guard(endpoints_mutex);
+        if (dashboards_snapshot != base_snapshot) {
+            throw std::runtime_error("Concurrent dashboard modification during planning");
+        }
         dashboards_snapshot = std::shared_ptr<const std::vector<DashboardConfig>>(std::move(next));
         listeners = endpoints_changed_listeners;
     }
@@ -3011,6 +3031,12 @@ void ConfigManager::parseDashboardsConfig() {
         if (!dash_node.IsMap()) {
             throw ConfigurationError("'dashboards' must be a mapping", "dashboards");
         }
+        for (const auto& entry : dash_node) {
+            const std::string k = entry.first.IsScalar() ? entry.first.Scalar() : "<non-scalar>";
+            if (k != "ui-assets-dir" && k != "public-origin") {
+                throw ConfigurationError("Unknown key 'dashboards." + k + "'", "dashboards." + k);
+            }
+        }
         if (dash_node["ui-assets-dir"]) {
             if (!dash_node["ui-assets-dir"].IsScalar()) {
                 throw ConfigurationError("dashboards.ui-assets-dir must be a string path", "dashboards.ui-assets-dir");
@@ -3019,7 +3045,23 @@ void ConfigManager::parseDashboardsConfig() {
             if (raw_dir.empty()) {
                 throw ConfigurationError("dashboards.ui-assets-dir must not be empty", "dashboards.ui-assets-dir");
             }
+            for (const auto& part : std::filesystem::path(raw_dir)) {
+                if (part == "..") {
+                    throw ConfigurationError("dashboards.ui-assets-dir must not contain '..'", "dashboards.ui-assets-dir");
+                }
+            }
             explicit_dir = true;
+        }
+        if (dash_node["public-origin"]) {
+            if (!dash_node["public-origin"].IsScalar()) {
+                throw ConfigurationError("dashboards.public-origin must be a string origin", "dashboards.public-origin");
+            }
+            try {
+                dashboards_global_config.public_origin =
+                    DashboardAppHandler::normalizePublicOrigin(dash_node["public-origin"].as<std::string>());
+            } catch (const std::exception& e) {
+                throw ConfigurationError(e.what(), "dashboards.public-origin");
+            }
         }
     }
 
@@ -3036,15 +3078,9 @@ void ConfigManager::parseDashboardsConfig() {
         }
         std::filesystem::path rel(raw);
         if (FileProviderFactory::GetBundleContents() != nullptr) {
-            std::string key = rel.is_absolute()
-                                  ? rel.lexically_normal().generic_string()
-                                  : (base_path / rel).lexically_normal().generic_string();
-            while (key.size() >= 2 && key[0] == '.' && key[1] == '/') {
-                key.erase(0, 2);
-            }
-            if (!key.empty() && key.front() == '/') {
-                key.erase(0, 1);
-            }
+            std::string key = normalizeBundleKey(
+                rel.is_absolute() ? rel.lexically_normal().generic_string()
+                                  : (base_path / rel).lexically_normal().generic_string());
             auto provider = FileProviderFactory::CreateProvider(key);
             const std::string manifest_candidate = key.empty() ? "manifest.json" : (key + "/manifest.json");
             if (!provider->FileExists(manifest_candidate) && provider->FileExists("ui-assets/manifest.json")) {
@@ -3067,27 +3103,30 @@ void ConfigManager::parseDashboardsConfig() {
         auto provider = FileProviderFactory::CreateProvider(dashboards_global_config.ui_assets_dir);
         const auto manifest = DashboardAppHandler::loadManifest(dashboards_global_config.ui_assets_dir, *provider);
         dashboards_global_config.ui_assets_version = manifest.version;
+        if (!manifest.entry.empty()) {
+            dashboards_global_config.ui_assets_entry = manifest.entry;
+        }
         CROW_LOG_INFO << "Configured dashboard UI assets dir '" << dashboards_global_config.ui_assets_dir
                       << "' (version " << dashboards_global_config.ui_assets_version << ")";
     } else {
         const std::string auto_dir = resolve_dir("ui-assets");
         auto provider = FileProviderFactory::CreateProvider(auto_dir);
-        std::string manifest_probe = auto_dir;
-        if (manifest_probe.rfind("embed://", 0) == 0) {
-            manifest_probe.erase(0, std::string("embed://").size());
-        }
-        while (!manifest_probe.empty() && manifest_probe.back() == '/') {
-            manifest_probe.pop_back();
-        }
-        manifest_probe = manifest_probe.empty() ? "manifest.json" : (manifest_probe + "/manifest.json");
+        const std::string clean_probe = normalizeBundleKey(auto_dir);
+        const std::string manifest_probe = clean_probe.empty() ? "manifest.json" : (clean_probe + "/manifest.json");
         if (provider->FileExists(manifest_probe)) {
             const auto manifest = DashboardAppHandler::loadManifest(auto_dir, *provider);
             dashboards_global_config.ui_assets_dir = auto_dir;
             dashboards_global_config.ui_assets_version = manifest.version;
+            if (!manifest.entry.empty()) {
+                dashboards_global_config.ui_assets_entry = manifest.entry;
+            }
             CROW_LOG_INFO << "Auto-detected dashboard UI assets dir '" << dashboards_global_config.ui_assets_dir
                           << "' (version " << dashboards_global_config.ui_assets_version << ")";
         }
     }
+
+    DashboardAppHandler::setOriginPolicy(http_config.trusted_proxy_rules, dashboards_global_config.public_origin);
+    DashboardAppHandler::setDefaultAssetsEntry(dashboards_global_config.ui_assets_entry);
 }
 
 void ConfigManager::validateDashboardAssets(DatabaseManager& db_manager) {
@@ -3097,8 +3136,13 @@ void ConfigManager::validateDashboardAssets(DatabaseManager& db_manager) {
     auto provider = FileProviderFactory::CreateProvider(dashboards_global_config.ui_assets_dir);
     const auto manifest = DashboardAppHandler::loadManifest(dashboards_global_config.ui_assets_dir, *provider);
     dashboards_global_config.ui_assets_version = manifest.version;
+    if (!manifest.entry.empty()) {
+        dashboards_global_config.ui_assets_entry = manifest.entry;
+    }
+    DashboardAppHandler::setDefaultAssetsEntry(dashboards_global_config.ui_assets_entry);
 
     const std::string ext_version = DashboardAppHandler::queryExtensionVersion(db_manager);
+    dashboards_global_config.extension_version = ext_version;
     if (!ext_version.empty()) {
         DashboardAppHandler::verifyAssetVersionMatch(
             manifest.version, ext_version, "anofox_visualization");
@@ -5391,27 +5435,12 @@ ConfigManager::FileReloadResult ConfigManager::reloadEndpointFile(const std::fil
         auto raw_parse = yaml.parseFile(file.string());
         if (raw_parse.success && DashboardLoader::isDashboardYaml(raw_parse.node)) {
             try {
-                auto provider = getFileProvider();
-                if (!provider) {
-                    provider = std::make_shared<LocalFileProvider>();
-                }
-                auto fresh = DashboardLoader::parseFromFile(file.string(), base_path, yaml, *provider);
-                for (const auto& conn_name : fresh.connections) {
-                    if (connections.find(conn_name) == connections.end()) {
-                        result.status = 400;
-                        result.error = "Dashboard '" + fresh.id + "' references unknown connection '" +
-                                       conn_name + "'";
-                        return result;
-                    }
-                }
                 std::function<void(DashboardConfig&)> planner;
                 {
                     std::lock_guard<MovableMutex> guard(endpoints_mutex);
                     planner = dashboard_planner_;
                 }
-                if (planner) {
-                    planner(fresh);
-                }
+                auto fresh = loadDashboardCandidate(file.string(), yaml, planner);
                 bool loaded_new = true;
                 std::vector<std::function<void()>> listeners;
                 {
@@ -5445,10 +5474,29 @@ ConfigManager::FileReloadResult ConfigManager::reloadEndpointFile(const std::fil
                     dashboards_snapshot = std::shared_ptr<const std::vector<DashboardConfig>>(std::move(next));
                     listeners = endpoints_changed_listeners;
                 }
+                // Cross-type cleanup: if this file previously held REST/MCP endpoint(s), unload them.
+                std::vector<EndpointConfig> stale_eps;
+                mutateEndpointsVoid([&](std::vector<EndpointConfig>& eps) {
+                    auto it = std::stable_partition(eps.begin(), eps.end(), [&](const EndpointConfig& ep) {
+                        return ep.config_file_path.empty() || canonicalOrSelf(ep.config_file_path) != wanted;
+                    });
+                    stale_eps.assign(it, eps.end());
+                    eps.erase(it, eps.end());
+                });
+                for (const auto& ep : stale_eps) {
+                    if (endpoint_repository) {
+                        if (ep.isRESTEndpoint()) {
+                            endpoint_repository->removeRestEndpoint(ep.urlPath, ep.method);
+                        } else if (!ep.getName().empty()) {
+                            endpoint_repository->removeMCPEndpoint(ep.getName());
+                        }
+                    }
+                    result.removed.push_back(EndpointKey(ep));
+                }
                 notifyEndpointsChanged(listeners);
                 result.ok = true;
-                result.loaded_new = loaded_new;
-                result.status = loaded_new ? 201 : 200;
+                result.loaded_new = loaded_new && stale_eps.empty();
+                result.status = result.loaded_new ? 201 : 200;
                 result.endpoints.push_back("dashboard:" + fresh.id);
                 return result;
             } catch (const std::exception& e) {
@@ -5538,8 +5586,31 @@ ConfigManager::FileReloadResult ConfigManager::reloadEndpointFile(const std::fil
             endpoint_repository->addEndpoint(fresh);
         }
 
+        // Cross-type cleanup: if this file previously held a dashboard, unload it.
+        bool removed_stale_dashboard = false;
+        std::vector<std::function<void()>> dash_listeners;
+        {
+            std::lock_guard<MovableMutex> guard(endpoints_mutex);
+            auto next_dash = std::make_shared<std::vector<DashboardConfig>>();
+            for (const auto& d : *dashboards_snapshot) {
+                if (!d.config_file_path.empty() && canonicalOrSelf(d.config_file_path) == wanted) {
+                    removed_stale_dashboard = true;
+                    result.removed.push_back("dashboard:" + d.id);
+                } else {
+                    next_dash->push_back(d);
+                }
+            }
+            if (removed_stale_dashboard) {
+                dashboards_snapshot = std::shared_ptr<const std::vector<DashboardConfig>>(std::move(next_dash));
+                dash_listeners = endpoints_changed_listeners;
+            }
+        }
+        if (removed_stale_dashboard) {
+            notifyEndpointsChanged(dash_listeners);
+        }
+
         result.ok = true;
-        result.loaded_new = replaced.empty();
+        result.loaded_new = replaced.empty() && !removed_stale_dashboard;
         result.status = result.loaded_new ? 201 : 200;
         result.endpoints.push_back(EndpointKey(fresh));
         for (const auto& w : validation.warnings) {
@@ -5679,6 +5750,7 @@ EndpointsReloadResult ConfigManager::reloadEndpoints(const EndpointAdmissionChec
     // it publishes while the new set is built, the swap below is refused
     // rather than silently overwriting that write.
     const auto base = liveEndpointsSnapshot();
+    const auto base_dashboards = liveDashboardsSnapshot();
     EndpointsReloadResult result;
     const std::filesystem::path template_path = getTemplateConfig().path;
     const auto addProblem = [&](const std::string& file, const std::string& message) {
@@ -5732,24 +5804,11 @@ EndpointsReloadResult ConfigManager::reloadEndpoints(const EndpointAdmissionChec
             auto yaml = endpointYamlParser();
             auto raw_parse = yaml.parseFile(file);
             if (raw_parse.success && DashboardLoader::isDashboardYaml(raw_parse.node)) {
-                auto provider = getFileProvider();
-                if (!provider) {
-                    provider = std::make_shared<LocalFileProvider>();
-                }
-                auto dash = DashboardLoader::parseFromFile(file, base_path, yaml, *provider);
-                for (const auto& conn_name : dash.connections) {
-                    if (connections.find(conn_name) == connections.end()) {
-                        addProblem(file, "Dashboard '" + dash.id + "' references unknown connection '" +
-                                             conn_name + "'");
-                    }
-                }
+                auto dash = loadDashboardCandidate(file, yaml, planner);
                 for (const auto& existing : *next_dashboards) {
                     if (existing.id == dash.id) {
                         addProblem(file, "Duplicate dashboard id '" + dash.id + "'");
                     }
-                }
-                if (planner) {
-                    planner(dash);
                 }
                 next_dashboards->push_back(std::move(dash));
                 continue;
@@ -5842,8 +5901,8 @@ EndpointsReloadResult ConfigManager::reloadEndpoints(const EndpointAdmissionChec
     std::vector<std::function<void()>> listeners;
     {
         std::lock_guard<MovableMutex> guard(endpoints_mutex);
-        if (endpoints_snapshot != base) {
-            addProblem("", "the endpoint table changed while it was reloaded (an endpoint was created, updated, "
+        if (endpoints_snapshot != base || dashboards_snapshot != base_dashboards) {
+            addProblem("", "the endpoint or dashboard table changed while it was reloaded (a file was created, updated, "
                        "deleted or reloaded meanwhile); nothing changed. Reloading again serves the files under "
                        "template.path, so a retry replaces that change unless it was written to a file there");
         } else {

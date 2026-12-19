@@ -285,6 +285,33 @@ class TestDashboardConfig:
                 spec2 = json.loads(rread2.json()["result"]["contents"][0]["text"])
                 panel_names = [p["name"] for p in spec2["tabs"][0]["panels"]]
                 assert "route_summary" in panel_names
+
+                # 4. Cross-type reload: REST endpoint <-> dashboard cleans up stale entries
+                with open(os.path.join(tmpdir, "sqls", "morph.sql"), "w") as f:
+                    f.write("SELECT 42 AS answer\n")
+                with open(os.path.join(tmpdir, "sqls", "morph.yaml"), "w") as f:
+                    f.write("url-path: /morph\nmethod: GET\ntemplate-source: morph.sql\nconnection: [ncr]\n")
+                r_ep = requests.post(
+                    f"{base_url}/api/v1/_config/endpoints/reload-file",
+                    headers={"X-Config-Token": CONFIG_TOKEN, "Content-Type": "application/json"},
+                    json={"file": "sqls/morph.yaml"},
+                    timeout=10,
+                )
+                assert r_ep.status_code in (200, 201), r_ep.text
+                assert requests.get(f"{base_url}/morph", timeout=5).status_code == 200
+
+                with open(os.path.join(tmpdir, "sqls", "morph.yaml"), "w") as f:
+                    f.write("dashboard:\n  id: morphed-dash\n  source: morph.sql\n  connection: [ncr]\n")
+                r_dash = requests.post(
+                    f"{base_url}/api/v1/_config/endpoints/reload-file",
+                    headers={"X-Config-Token": CONFIG_TOKEN, "Content-Type": "application/json"},
+                    json={"file": "sqls/morph.yaml"},
+                    timeout=10,
+                )
+                assert r_dash.status_code in (200, 201), r_dash.text
+                assert requests.get(f"{base_url}/morph", timeout=5).status_code == 404
+                rlist_after = _rpc(base_url, "resources/list")
+                assert "flapi://dashboards/morphed-dash" in [r["uri"] for r in rlist_after.json()["result"]["resources"]]
             finally:
                 if proc.poll() is None:
                     proc.send_signal(signal.SIGTERM)
