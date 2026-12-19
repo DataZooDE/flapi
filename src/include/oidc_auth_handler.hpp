@@ -31,6 +31,7 @@ struct OIDCTokenClaims {
     // time_point roughly 57 years after boot, and every comparison against
     // steady_clock::now() was false. Expiry silently never fired.
     std::chrono::system_clock::time_point issued_at;  // 'iat' claim
+    std::optional<std::chrono::system_clock::time_point> not_before; // 'nbf' claim
     std::chrono::system_clock::time_point expires_at; // 'exp' claim
     std::string jti;                  // JWT ID - unique token identifier
 };
@@ -145,6 +146,13 @@ public:
      * @return true if token is expired
      */
     bool isTokenExpired(const OIDCTokenClaims& claims) const;
+
+    /**
+     * Check if a token is not yet valid per 'nbf' (considering clock skew)
+     * @param claims Token claims
+     * @return true if token 'nbf' is in the future beyond clock skew
+     */
+    bool isTokenNotYetValid(const OIDCTokenClaims& claims) const;
 
     /**
      * Check if a token's audience matches allowed audiences

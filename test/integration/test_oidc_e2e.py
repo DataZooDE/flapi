@@ -299,6 +299,17 @@ class TestOidcRestRefuses:
     def test_garbage(self, server):
         assert server.get("not.a.jwt").status_code == 401
 
+    def test_a_not_yet_valid_nbf_token_is_refused(self, server, issuer):
+        future = int(time.time()) + 3600
+        assert server.get(issuer.token(nbf=future, exp=future + 600)).status_code == 401
+
+    def test_a_future_iat_token_is_refused(self, server, issuer):
+        future = int(time.time()) + 3600
+        assert server.get(issuer.token(iat=future, exp=future + 600)).status_code == 401
+
+    def test_an_empty_sub_is_refused(self, server, issuer):
+        assert server.get(issuer.token(sub="")).status_code == 401
+
 
 class TestOidcMcp:
     def test_tools_call_with_a_valid_token(self, server, issuer):
@@ -460,5 +471,20 @@ class TestOidcHardeningEdgeCases:
         try:
             log = open(log_path).read()
             assert "github" in log.lower() and ("opaque" in log.lower() or "deprecated" in log.lower()), log
+        finally:
+            self._stop_custom(proc, tmp)
+
+    def test_empty_username_claim_falls_back_to_sub(self, issuer):
+        extra = (
+            f"    issuer-url: {issuer.url}\n"
+            f"    username-claim: preferred_username\n"
+        )
+        proc, tmp, base_url, _ = self._start_custom(issuer, extra)
+        try:
+            tok = issuer.token(sub="fallback-sub", aud=CLIENT_ID, preferred_username="", roles=["analyst"])
+            r = requests.get(f"{base_url}/whoami", headers={"Authorization": f"Bearer {tok}"}, timeout=10)
+            assert r.status_code == 200, r.text
+            row = r.json()["data"][0]
+            assert row["username"] == "fallback-sub"
         finally:
             self._stop_custom(proc, tmp)

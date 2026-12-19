@@ -279,32 +279,74 @@ std::string redactSqlLiterals(std::string_view statement) {
     return out;
 }
 
-std::string quoteLogText(std::string_view text) {
+bool appendEscapedLogControl(std::string& out, std::string_view text, std::size_t& index) {
     static constexpr char kHex[] = "0123456789abcdef";
+    const char ch = text[index];
+    const unsigned char c = static_cast<unsigned char>(ch);
+    if (ch == '\n') {
+        out += "\\n";
+        return true;
+    }
+    if (ch == '\r') {
+        out += "\\r";
+        return true;
+    }
+    if (ch == '\t') {
+        out += "\\t";
+        return true;
+    }
+    if (c < 0x20 || c == 0x7f) {
+        out += "\\x";
+        out.push_back(kHex[(c >> 4) & 0x0f]);
+        out.push_back(kHex[c & 0x0f]);
+        return true;
+    }
+    if (c == 0xc2 && index + 1 < text.size() && static_cast<unsigned char>(text[index + 1]) == 0x85) {
+        out += "\\u0085";
+        ++index;
+        return true;
+    }
+    if (c == 0xe2 && index + 2 < text.size() && static_cast<unsigned char>(text[index + 1]) == 0x80) {
+        const unsigned char b2 = static_cast<unsigned char>(text[index + 2]);
+        if (b2 == 0xa8 || b2 == 0xa9) {
+            out += (b2 == 0xa8) ? "\\u2028" : "\\u2029";
+            index += 2;
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string quoteLogText(std::string_view text) {
     std::string out;
     out.reserve(text.size() + 8);
     out.push_back('"');
-    for (const char ch : text) {
-        const unsigned char c = static_cast<unsigned char>(ch);
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const char ch = text[i];
         if (ch == '\\') {
             out += "\\\\";
         } else if (ch == '"') {
             out += "\\\"";
-        } else if (ch == '\n') {
-            out += "\\n";
-        } else if (ch == '\r') {
-            out += "\\r";
-        } else if (ch == '\t') {
-            out += "\\t";
-        } else if (c < 0x20 || c == 0x7f) {
-            out += "\\x";
-            out.push_back(kHex[(c >> 4) & 0x0f]);
-            out.push_back(kHex[c & 0x0f]);
-        } else {
+        } else if (!appendEscapedLogControl(out, text, i)) {
             out.push_back(ch);
         }
     }
     out.push_back('"');
+    return out;
+}
+
+std::string sanitizeLogToken(std::string_view value, std::size_t max_len) {
+    const std::size_t limit = std::min(value.size(), max_len);
+    std::string out;
+    out.reserve(limit + 8);
+    for (std::size_t i = 0; i < limit; ++i) {
+        if (!appendEscapedLogControl(out, value, i)) {
+            out.push_back(value[i]);
+        }
+    }
+    if (value.size() > max_len) {
+        out += "...";
+    }
     return out;
 }
 

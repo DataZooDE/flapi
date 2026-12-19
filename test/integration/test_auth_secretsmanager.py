@@ -1122,3 +1122,59 @@ def test_reload_file_and_env_placeholder_preservation(secretsmanager, workdir):
         assert get(port, "/reloaded-sm", ("ivy", "IVY_PASS_1")).status_code == 200
     finally:
         stop(proc)
+
+
+def test_deleting_and_readding_secret_endpoint_evicts_stale_users(secretsmanager, workdir):
+    """AS-06: Deleting an endpoint for secret S and re-adding it must not serve stale cached users."""
+    ep_secret = "flapi/readd-users"
+    FakeSecretsManager.secrets[ep_secret] = json.dumps({
+        "auth": [{"username": "v1_user", "password": pbkdf2_hash("V1_PASS"), "roles": ["reader"]}]
+    })
+    write_project(workdir, with_protected=False)
+    proc, port, output = start(
+        workdir,
+        sm_env(secretsmanager),
+        extra_args=("--config-service", "--config-service-token", TOKEN),
+    )
+    try:
+        cfg_headers = {"X-Config-Token": TOKEN, "Content-Type": "application/json"}
+        payload = {
+            "url-path": "/readd-sm",
+            "method": "GET",
+            "template-source": "ok.sql",
+            "connection": ["inmem"],
+            "auth": {
+                "enabled": True,
+                "type": "basic",
+                "from-aws-secretmanager": {
+                    "secret-name": ep_secret,
+                    "region": REGION,
+                },
+            },
+        }
+        r1 = requests.post(f"http://127.0.0.1:{port}/api/v1/_config/endpoints",
+                           headers=cfg_headers, json=payload, timeout=10)
+        assert r1.status_code == 201, r1.text
+        slug = r1.json()["slug"]
+        assert get(port, "/readd-sm", ("v1_user", "V1_PASS")).status_code == 200
+
+        # Delete the endpoint, then rotate the secret while no endpoint tracks it.
+        r_del = requests.delete(f"http://127.0.0.1:{port}/api/v1/_config/endpoints/{slug}",
+                                headers=cfg_headers, timeout=10)
+        assert r_del.status_code in (200, 204), r_del.text
+
+        # Restore ok.sql (RemoveEndpointFile removes unused .sql files on delete).
+        put(workdir, "sqls/ok.sql", "SELECT 1 AS ok")
+
+        FakeSecretsManager.secrets[ep_secret] = json.dumps({
+            "auth": [{"username": "v2_user", "password": pbkdf2_hash("V2_PASS"), "roles": ["reader"]}]
+        })
+
+        # Re-create the endpoint for the same secret name: must load fresh v2_user and reject v1_user.
+        r2 = requests.post(f"http://127.0.0.1:{port}/api/v1/_config/endpoints",
+                           headers=cfg_headers, json=payload, timeout=10)
+        assert r2.status_code == 201, r2.text
+        assert get(port, "/readd-sm", ("v2_user", "V2_PASS")).status_code == 200
+        assert get(port, "/readd-sm", ("v1_user", "V1_PASS")).status_code == 401
+    finally:
+        stop(proc)

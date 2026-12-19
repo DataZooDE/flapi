@@ -12,8 +12,11 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
+#include "bearer_jwt_verifier.hpp"
 #include "config_manager.hpp"
 #include "database_manager.hpp"
 #include "oidc_auth_handler.hpp"
@@ -65,6 +68,10 @@ public:
     // Keeps prior users intact and logs a warning on failure. Returns true on fetch success.
     bool refreshUsers(const AuthFromSecretManagerConfig& config, bool* changed_out = nullptr);
     bool hasUsers(const std::string& secret_name) const;
+    // Drop a single cached secret (e.g. when its region/credentials/init changed).
+    void evictSecret(const std::string& secret_name);
+    // Drop any cached secrets no longer in `keep_secrets` (returns true if any evicted).
+    bool evictExcept(const std::unordered_set<std::string>& keep_secrets);
     // The first user of that name in the secret's list.
     std::optional<SecretUser> findUser(const std::string& secret_name, const std::string& username) const;
 
@@ -150,6 +157,7 @@ private:
     std::thread refresh_thread_;
     bool stop_requested_ = false;
     std::unordered_map<std::string, TrackedSecret> tracked_secrets_;
+    std::unordered_set<std::string> legacy_tables_checked_;
     std::vector<std::string> pending_initial_loads_;
     std::uint64_t requested_sync_gen_ = 0;
     std::uint64_t completed_sync_gen_ = 0;
@@ -182,6 +190,28 @@ private:
     
 
 public:
+    // Transport-agnostic authenticated identity shared between REST and MCP.
+    struct AuthenticatedPrincipal {
+        std::string username;
+        std::string email;
+        std::vector<std::string> roles;
+        std::string jti;
+        std::chrono::system_clock::time_point expires_at{};
+    };
+
+    static std::optional<std::pair<std::string, std::string>> parseBasicHeader(const std::string& auth_header);
+    static std::optional<AuthenticatedPrincipal> authenticateBasicUsers(
+        const std::string& username,
+        const std::string& password,
+        const std::vector<AuthUser>& users);
+    static std::optional<AuthenticatedPrincipal> authenticateBearerHeader(
+        const std::string& auth_header,
+        const BearerVerifyConfig& cfg,
+        const std::string& target_label);
+    static std::optional<AuthenticatedPrincipal> authenticateOIDCHeader(
+        const std::string& auth_header,
+        const std::shared_ptr<OIDCAuthHandler>& oidc_handler);
+
     static std::string md5Hash(const std::string& input);
     static bool verifyPassword(const std::string& provided_password, const std::string& stored_password);
     // verifyPassword for a Basic-auth request: cached and concurrency-capped.

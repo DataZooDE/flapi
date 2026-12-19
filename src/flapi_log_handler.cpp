@@ -1,6 +1,8 @@
 #include "flapi_log_handler.hpp"
+#include "redaction.hpp"
 #include "vfs_adapter.hpp"
 
+#include <cctype>
 #include <chrono>
 #include <ctime>
 #include <iomanip>
@@ -140,15 +142,14 @@ std::string FlapiLogHandler::format(const std::string& message, crow::LogLevel l
         out += ") [";
         out += levelName(level);
         out += "] ";
-        // One record per line: a CR or LF from anywhere (a URL, a parameter, a
-        // DuckDB error) must not end the line and let what follows pose as a
-        // record of its own. Also neutralize embedded correlation field prefixes
-        // (`request_id=`, `trace_id=`, `span_id=`) so user/error text cannot
-        // spoof structured log fields (#259).
+        // One record per line: control characters, DEL, and Unicode line separators
+        // must not split or corrupt the record. Also neutralize embedded correlation
+        // field prefixes (`request_id=`, `trace_id=`, `span_id=`) when not part
+        // of an identifier so user/error text cannot spoof structured log fields (#259).
         const auto starts_with_field_key = [&](std::size_t pos) -> std::size_t {
             if (pos > 0) {
-                const char prev = message[pos - 1];
-                if (prev != ' ' && prev != '\t' && prev != '\n' && prev != '\r' && prev != '\'' && prev != '"') {
+                const unsigned char prev = static_cast<unsigned char>(message[pos - 1]);
+                if (std::isalnum(prev) || prev == '_' || prev == '-') {
                     return 0;
                 }
             }
@@ -166,13 +167,8 @@ std::string FlapiLogHandler::format(const std::string& message, crow::LogLevel l
                 i += field_len - 1;
                 continue;
             }
-            const char c = message[i];
-            if (c == '\n') {
-                out += "\\n";
-            } else if (c == '\r') {
-                out += "\\r";
-            } else {
-                out += c;
+            if (!appendEscapedLogControl(out, message, i)) {
+                out += message[i];
             }
         }
         if (!request_id.empty()) {

@@ -402,3 +402,41 @@ TEST_CASE("RefusedTemplateStatement refuses write_log in restricted templates (#
     CHECK_THROWS_WITH(RefuseRestrictedTemplateStatements("SELECT write_log('x', log_type := 'HTTP')"),
                       Catch::Matchers::ContainsSubstring("write_log"));
 }
+
+TEST_CASE("RefusedTemplateStatement refuses write_log in DDL, COPY options, macro defaults, index and ALTER AST (AS-01)",
+          "[external_access][security]") {
+    for (const char* sql : {
+             "COPY (SELECT 1 AS a) TO '/tmp/out.csv' (FORMAT csv, HEADER (write_log('spoof', log_type := 'HTTP') IS NOT NULL))",
+             "COPY (SELECT 1 AS a) TO '/tmp/out.csv' (PARTITION_BY (write_log('spoof', log_type := 'HTTP')))",
+             "CREATE TABLE t (x INT DEFAULT write_log('spoof', log_type := 'HTTP'))",
+             "CREATE TABLE t (x INT, y VARCHAR GENERATED ALWAYS AS (write_log('spoof', log_type := 'HTTP')) VIRTUAL)",
+             "CREATE TABLE t (x INT, CHECK (write_log('spoof', log_type := 'HTTP') IS NOT NULL))",
+             "CREATE MACRO m(x := write_log('spoof', log_type := 'HTTP')) AS x",
+             "CREATE MACRO tm(x := write_log('spoof', log_type := 'HTTP')) AS TABLE SELECT x",
+             "CREATE INDEX idx_wl ON t ((write_log('spoof', log_type := 'HTTP')))",
+             "CREATE TYPE e_wl AS ENUM (SELECT write_log('spoof', log_type := 'HTTP'))",
+             "ALTER TABLE t ADD COLUMN y INT DEFAULT write_log('spoof', log_type := 'HTTP')",
+             "ALTER TABLE t ALTER COLUMN x TYPE VARCHAR USING write_log('spoof', log_type := 'HTTP')",
+             "ALTER TABLE t ALTER COLUMN x SET DEFAULT write_log('spoof', log_type := 'HTTP')",
+             "ALTER TABLE t ADD CHECK (write_log('spoof', log_type := 'HTTP') IS NOT NULL)",
+             "ALTER TABLE t SET PARTITIONED BY (write_log('spoof', log_type := 'HTTP'))",
+             "ALTER TABLE t SET SORTED BY (write_log('spoof', log_type := 'HTTP'))",
+         }) {
+        INFO(sql);
+        const auto refused = RefusedTemplateStatement(sql);
+        REQUIRE(refused.has_value());
+        CHECK(refused->find("write_log") != std::string::npos);
+    }
+
+    // Benign DDL/COPY without write_log must remain allowed.
+    for (const char* ok_sql : {
+             "CREATE TABLE t (x INT DEFAULT 0, CHECK (x >= 0))",
+             "CREATE MACRO m(x := 42) AS x + 1",
+             "CREATE INDEX idx_x ON t (x)",
+             "ALTER TABLE t ADD COLUMN y INT DEFAULT 1",
+             "ALTER TABLE t ALTER COLUMN x TYPE VARCHAR USING CAST(x AS VARCHAR)",
+         }) {
+        INFO(ok_sql);
+        CHECK_FALSE(RefusedTemplateStatement(ok_sql).has_value());
+    }
+}

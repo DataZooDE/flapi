@@ -77,7 +77,8 @@ Three independent gates: the endpoint's own `auth:` block (REST), `mcp.auth`
 - **Bearer tokens must carry `sub`, and `iss` must equal `jwt-issuer`**
   (default `flapi`; set `jwt-issuer: ""` to skip issuer matching). `roles` is
   optional, `email` populates `auth.email`, `allowed-audiences` restricts `aud`,
-  and `require-exp: true` rejects tokens missing `exp`. An expired `exp` is 401.
+  `require-exp: true` rejects tokens missing `exp`, and `exp`/`nbf`/`iat` when
+  present are enforced with `0s` leeway. An expired `exp` is 401.
   An empty `jwt-secret` (unset env var) refuses all tokens (`AUTH_EMPTY_JWT_SECRET`).
 - **Passwords: store a PBKDF2-SHA256 hash** `$pbkdf2-sha256$<iter>$<salt>$<hash>`.
   passlib's `pbkdf2_sha256` output, standard and URL-safe base64 all verify.
@@ -102,9 +103,11 @@ Three independent gates: the endpoint's own `auth:` block (REST), `mcp.auth`
   `/mcp/jsonrpc`) answer 204 with Allow-Origin, Allow-Methods, Allow-Headers
   (requested headers echoed unless `cors.allow-headers` is set), Max-Age 600 and
   `Vary: Origin`.
-- **OIDC: `issuer-url` must equal the token's `iss` byte for byte** (Auth0 has a
-  trailing `/`). Preset placeholders `{tenant}`/`{realm}`/`{domain}` are filled
+- **OIDC: trailing slashes on `issuer-url` and `iss` are normalized during comparison**
+  (the Auth0 preset uses `https://{domain}.auth0.com/`). Preset placeholders `{tenant}`/`{realm}`/`{domain}` are filled
   from `tenant-id`/`realm`/`domain`; one left over stops startup naming the key.
+  `exp` (unless `verify-expiration: false`), `nbf`, and `iat` are checked against
+  `clock-skew-seconds` (default 300), and `sub` must be non-empty.
 
 ## Basic auth with global inheritance (runnable)
 
@@ -282,7 +285,7 @@ and no `oidc:` of its own uses the global `auth.oidc`.
 | `google` | `https://accounts.google.com` | `email` | `roles` |
 | `microsoft` (`azure`, `azure-ad`, `entra`) | `https://login.microsoftonline.com/{tenant}/v2.0` | `preferred_username` | `roles` |
 | `keycloak` | `https://{domain}/realms/{realm}` | `preferred_username` | `realm_access.roles` |
-| `auth0` | `https://{domain}.auth0.com` | `email` | set `roles-claim` / `role-claim-path` (default path `https://your-namespace/roles`) |
+| `auth0` | `https://{domain}.auth0.com/` | `email` | set `roles-claim` / `role-claim-path` (default path `https://your-namespace/roles`) |
 | `okta` | `https://{domain}.okta.com/oauth2/default` | `preferred_username` | `roles` |
 | `github` | `https://github.com` | `login` | `roles` (not real OIDC; logs a warning) |
 

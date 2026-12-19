@@ -59,11 +59,14 @@ def _make_jwt(
     iss: Optional[str] = "flapi",
     aud: Optional[Any] = None,
     exp: Optional[int] = None,
+    nbf: Optional[int] = None,
+    iat: Optional[int] = None,
     roles: Optional[List[str]] = None,
     email: Optional[str] = None,
     secret: str = SECRET,
+    alg: str = "HS256",
 ) -> str:
-    header = {"alg": "HS256", "typ": "JWT"}
+    header = {"alg": alg, "typ": "JWT"}
     payload: Dict[str, Any] = {}
     if sub is not None:
         payload["sub"] = sub
@@ -73,6 +76,10 @@ def _make_jwt(
         payload["aud"] = aud
     if exp is not None:
         payload["exp"] = exp
+    if nbf is not None:
+        payload["nbf"] = nbf
+    if iat is not None:
+        payload["iat"] = iat
     if roles is not None:
         payload["roles"] = roles
     if email is not None:
@@ -80,7 +87,10 @@ def _make_jwt(
 
     h_b64 = _b64url(json.dumps(header, separators=(",", ":")).encode("utf-8"))
     p_b64 = _b64url(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
-    sig = hmac.new(secret.encode("utf-8"), f"{h_b64}.{p_b64}".encode("utf-8"), hashlib.sha256).digest()
+    if alg == "none":
+        return f"{h_b64}.{p_b64}."
+    digest = hashlib.sha384 if alg == "HS384" else (hashlib.sha512 if alg == "HS512" else hashlib.sha256)
+    sig = hmac.new(secret.encode("utf-8"), f"{h_b64}.{p_b64}".encode("utf-8"), digest).digest()
     return f"{h_b64}.{p_b64}.{_b64url(sig)}"
 
 
@@ -265,3 +275,37 @@ class TestJwtBearerHardening:
             _make_jwt(iss="flapi", aud="mcp-api", exp=None, roles=["analyst"]),
         )
         assert no_exp.status_code == 401, no_exp.text
+
+    def test_rest_and_mcp_reject_alg_confusion_expired_future_nbf_iat_empty_sub_and_emit_www_authenticate(
+        self, bearer_server
+    ):
+        now = int(time.time())
+
+        # Missing Authorization header -> bare Bearer realm="flAPI"
+        no_hdr = requests.get(f"{bearer_server['base_url']}/default-iss", timeout=10)
+        assert no_hdr.status_code == 401
+        assert no_hdr.headers.get("WWW-Authenticate") == 'Bearer realm="flAPI"'
+
+        bad_tokens = [
+            _make_jwt(alg="none", exp=now + 3600),
+            _make_jwt(alg="HS384", exp=now + 3600),
+            _make_jwt(alg="HS512", exp=now + 3600),
+            _make_jwt(exp=now - 600),
+            _make_jwt(nbf=now + 600, exp=now + 1200),
+            _make_jwt(iat=now + 600, exp=now + 1200),
+            _make_jwt(sub="", exp=now + 3600),
+        ]
+        for tok in bad_tokens:
+            r = _get(bearer_server, "/default-iss", tok)
+            assert r.status_code == 401, r.text
+            assert 'error="invalid_token"' in r.headers.get("WWW-Authenticate", ""), dict(r.headers)
+
+        # Also verify MCP rejects expired / future nbf / alg none / empty sub
+        for tok in (
+            _make_jwt(alg="none", aud="mcp-api", exp=now + 3600, roles=["analyst"]),
+            _make_jwt(aud="mcp-api", exp=now - 600, roles=["analyst"]),
+            _make_jwt(aud="mcp-api", nbf=now + 600, exp=now + 1200, roles=["analyst"]),
+            _make_jwt(sub="", aud="mcp-api", exp=now + 3600, roles=["analyst"]),
+        ):
+            r = _mcp_call(bearer_server, "strict_whoami", tok)
+            assert r.status_code == 401, r.text
