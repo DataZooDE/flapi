@@ -683,16 +683,14 @@ bool AuthMiddleware::syncTrackedSecrets(bool throw_on_failure,
     }
     std::unordered_map<std::string, SecretSource> sources;
     std::unordered_map<std::string, TrackedSecret> next_tracked;
+    std::vector<AuthFromSecretManagerConfig> legacy_candidates;
     const auto endpoints = config_manager->getEndpoints();
     for (const auto& endpoint : *endpoints) {
         if (!endpoint.auth.from_aws_secretmanager) {
             continue;
         }
         const auto& aws_config = *endpoint.auth.from_aws_secretmanager;
-        const std::string legacy_key = aws_config.secret_name + "|" + aws_config.secret_table;
-        if (legacy_tables_checked_.insert(legacy_key).second) {
-            dropLegacyUserTables(aws_config);
-        }
+        legacy_candidates.push_back(aws_config);
         // Only Basic reads it; a bearer or OIDC block with a leftover
         // from-aws-secretmanager (a load warning names it) fetches nothing.
         if (!endpoint.auth.enabled || endpoint.auth.type != "basic") {
@@ -756,35 +754,48 @@ bool AuthMiddleware::syncTrackedSecrets(bool throw_on_failure,
     for (const auto& [name, _] : next_tracked) {
         active_names.insert(name);
     }
-    if (aws_helper) {
-        aws_helper->evictExcept(active_names);
+
+    std::vector<AuthFromSecretManagerConfig> legacy_to_drop;
+    {
+        std::lock_guard<std::mutex> lock(secrets_mutex_);
+        for (const auto& aws_config : legacy_candidates) {
+            const std::string legacy_key = aws_config.secret_name + "|" + aws_config.secret_table;
+            if (legacy_tables_checked_.insert(legacy_key).second) {
+                legacy_to_drop.push_back(aws_config);
+            }
+        }
+        if (aws_helper) {
+            aws_helper->evictExcept(active_names);
+        }
+        for (auto& [name, entry] : next_tracked) {
+            auto prev_it = tracked_secrets_.find(name);
+            if (prev_it != tracked_secrets_.end() &&
+                SecretSourcesDiffer(prev_it->second.config, entry.config) && aws_helper) {
+                aws_helper->evictSecret(name);
+            }
+            if (entry.refresh_interval) {
+                if (prev_it != tracked_secrets_.end() &&
+                    prev_it->second.refresh_interval == entry.refresh_interval) {
+                    entry.next_refresh = prev_it->second.next_refresh;
+                } else {
+                    entry.next_refresh = now + *entry.refresh_interval;
+                }
+            }
+            if (aws_helper && !aws_helper->hasUsers(name)) {
+                if (out_initial_loads != nullptr) {
+                    out_initial_loads->push_back(entry);
+                }
+                if (out_new_secret_names != nullptr) {
+                    out_new_secret_names->push_back(name);
+                }
+            }
+        }
+        tracked_secrets_ = std::move(next_tracked);
     }
 
-    std::lock_guard<std::mutex> lock(secrets_mutex_);
-    for (auto& [name, entry] : next_tracked) {
-        auto prev_it = tracked_secrets_.find(name);
-        if (prev_it != tracked_secrets_.end() &&
-            SecretSourcesDiffer(prev_it->second.config, entry.config) && aws_helper) {
-            aws_helper->evictSecret(name);
-        }
-        if (entry.refresh_interval) {
-            if (prev_it != tracked_secrets_.end() &&
-                prev_it->second.refresh_interval == entry.refresh_interval) {
-                entry.next_refresh = prev_it->second.next_refresh;
-            } else {
-                entry.next_refresh = now + *entry.refresh_interval;
-            }
-        }
-        if (aws_helper && !aws_helper->hasUsers(name)) {
-            if (out_initial_loads != nullptr) {
-                out_initial_loads->push_back(entry);
-            }
-            if (out_new_secret_names != nullptr) {
-                out_new_secret_names->push_back(name);
-            }
-        }
+    for (const auto& aws_config : legacy_to_drop) {
+        dropLegacyUserTables(aws_config);
     }
-    tracked_secrets_ = std::move(next_tracked);
     return true;
 }
 
