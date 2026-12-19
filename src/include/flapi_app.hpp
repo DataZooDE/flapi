@@ -37,6 +37,18 @@ namespace flapi {
 // authenticated principals rather than forged or rotated raw Authorization headers (#281).
 using FlapiApp = crow::App<RequestContextMiddleware, FlapiCorsMiddleware, crow::CORSHandler, AuthMiddleware, RateLimitMiddleware>;
 
+// Derive the exact crow::Connection specialization from FlapiApp so callers
+// casting res.connection_keepalive stay locked to the middleware list above.
+template <typename AppT>
+struct TcpConnectionForApp;
+
+template <typename... Middlewares>
+struct TcpConnectionForApp<crow::App<Middlewares...>> {
+    using type = crow::Connection<crow::SocketAdaptor, crow::App<Middlewares...>, Middlewares...>;
+};
+
+using FlapiTcpConnection = typename TcpConnectionForApp<FlapiApp>::type;
+
 }  // namespace flapi
 
 // OPTIONS is answered after the request's headers are read, not at the request

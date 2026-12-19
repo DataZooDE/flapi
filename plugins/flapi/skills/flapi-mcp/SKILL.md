@@ -26,8 +26,9 @@ REST endpoint too. One SQL template serves both.
 
 - **`tools/list`, `resources/list` and `prompts/list` follow endpoint changes.** Every
   create/update/delete/reload (config service, `flapii`, the plugin hook or a `flapi_*`
-  tool) rebuilds them; no restart. Clients are not notified (`listChanged` stays
-  `false`), so re-list after a change; a pagination cursor from before it is rejected.
+  tool) rebuilds them; no restart. `listChanged` is `true`, and clients subscribed over
+  `GET /mcp` (`Accept: text/event-stream`) receive `notifications/tools/list_changed`
+  (and resources/prompts equivalents); a pagination cursor from before the change is rejected.
   **Exception: a remote `template.path` (bucket or http).** Endpoint files there are read-only through
   the config service and the `flapi_*` tools (they answer 501); edit the files in the bucket, then
   restart flAPI. SQL templates are re-read on each request (within `storage.cache.ttl`), YAML only at boot.

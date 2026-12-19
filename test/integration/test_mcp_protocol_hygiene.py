@@ -5,7 +5,7 @@
 - a large integer id is echoed back losslessly (previously mangled by a
   std::stod round-trip);
 - string and null ids are echoed with the correct JSON type;
-- `initialize` honestly advertises `listChanged: false`.
+- `initialize` advertises `listChanged: true` (SSE notification transport enabled, #232).
 """
 
 import os
@@ -137,13 +137,13 @@ class TestMcpProtocolHygiene:
         r = _post(hygiene_server, {"jsonrpc": "2.0", "id": None, "method": "tools/list", "params": {}})
         assert r.json()["id"] is None
 
-    def test_initialize_advertises_listchanged_false(self, hygiene_server):
+    def test_initialize_advertises_listchanged_true(self, hygiene_server):
         r = _post(hygiene_server, {
             "jsonrpc": "2.0", "id": 1, "method": "initialize",
             "params": {"protocolVersion": "2025-11-25", "capabilities": {},
                        "clientInfo": {"name": "c", "version": "1"}},
         })
         caps = r.json()["result"]["capabilities"]
-        assert caps["tools"]["listChanged"] is False
-        assert caps["resources"]["listChanged"] is False
-        assert caps["prompts"]["listChanged"] is False
+        assert caps["tools"]["listChanged"] is True
+        assert caps["resources"]["listChanged"] is True
+        assert caps["prompts"]["listChanged"] is True

@@ -3,11 +3,16 @@
 #include <crow.h>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <set>
+#include <unordered_set>
+#include <vector>
 #include "crow/middlewares/cors.h"
 #include "crow/compression.h"
 
@@ -50,7 +55,18 @@ public:
                              int port = 8080,
                              bool persist_tasks = true);
 
-    ~MCPRouteHandlers() = default;
+    ~MCPRouteHandlers();
+
+    /**
+     * Close all active SSE notification streams cleanly before Crow stops its io_contexts.
+     */
+    void shutdown();
+
+    class SSEStreamBase {
+    public:
+        virtual ~SSEStreamBase() = default;
+        virtual void requestClose() = 0;
+    };
 
     /**
      * Register all MCP routes with the provided Crow application.
@@ -177,9 +193,10 @@ private:
     // reload) publishes a NEW copy-on-write snapshot, so comparing the pinned
     // snapshot against the one the definitions were built from catches all of
     // them without each mutation site having to remember to notify MCP.
-    void discoverMCPEntitiesImpl() const;
+    void discoverMCPEntitiesImpl(bool notify_changes = false) const;
     // Rediscover iff the endpoint snapshot changed since the last discovery.
     void ensureEntitiesFresh() const;
+    void onEndpointsChanged();
     std::vector<crow::json::wvalue> getToolDefinitionsFromConfig() const;
     std::vector<crow::json::wvalue> getResourceDefinitionsFromConfig() const;
     std::vector<crow::json::wvalue> getToolDefinitionsImpl() const;
@@ -281,6 +298,9 @@ private:
     // Mutable: rebuilt lazily from const request handlers (ensureEntitiesFresh).
     mutable std::vector<crow::json::wvalue> tool_definitions_;
     mutable std::vector<crow::json::wvalue> resource_definitions_;
+    mutable std::vector<std::string> tool_signatures_;
+    mutable std::vector<std::string> resource_signatures_;
+    mutable std::vector<std::string> prompt_signatures_;
     // The endpoint snapshot the definitions above were built from. Held (not
     // just its address) so the vector cannot be freed and a new snapshot
     // allocated at the same address, which would hide a change.
@@ -325,7 +345,15 @@ private:
     std::shared_ptr<MCPClientCapabilitiesDetector> capabilities_detector_;
     std::unique_ptr<MCPToolHandler> tool_handler_;
     std::unique_ptr<MCPAuthHandler> auth_handler_;
+    struct SSEStreamRegistry {
+        mutable std::mutex mu;
+        std::condition_variable cv;
+        std::unordered_set<std::shared_ptr<SSEStreamBase>> active_streams;
+    };
+
     std::unique_ptr<ConfigToolAdapter> config_tool_adapter_;
+    std::shared_ptr<std::atomic<bool>> alive_flag_;
+    std::shared_ptr<SSEStreamRegistry> sse_registry_;
     McpCallAuthorizer call_authorizer_;
     McpCallFinished call_finished_;
     McpAuthFailed auth_failed_;
