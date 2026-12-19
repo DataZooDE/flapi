@@ -20,6 +20,7 @@ This document provides a complete reference for the `flapi` server executable's 
    - [Configuration Service](#configuration-service---config-service)
    - [Configuration Service Token](#configuration-service-token---config-service-token)
    - [Cache Warm-up](#cache-warm-up---cache-warmup---no-cache-warmup)
+   - [External Access Floor](#external-access-floor---external-access-floor)
 3. [Self-Packaging Subcommands](#3-self-packaging-subcommands)
    - [`flapi pack`](#flapi-pack----create-a-self-contained-binary)
    - [`flapi info`](#flapi-info----inspect-the-running-binarys-bundle)
@@ -457,6 +458,23 @@ Overrides `ducklake.warmup` and every endpoint's `cache.warmup` for this run.
 wants: `./flapi -c flapi.yaml --no-cache-warmup` and probe `/health` (it answers `200`, `degraded`, listing
 the unbuilt caches). An invalid value exits with code 1. `ducklake.read-only: true` always means `never`.
 
+### External Access Floor (`--external-access-floor`)
+
+Sets an operator-side minimum for `duckdb-hardening.external-access` that `flapi.yaml` cannot lower (`restricted` > `full`).
+
+| Property | Value |
+|----------|-------|
+| Long form | `--external-access-floor <full\|restricted>` |
+| Type | string (enum) |
+| Default | unset (config controls) |
+| Valid values | `full`, `restricted` |
+| Environment variable | `FLAPI_EXTERNAL_ACCESS_FLOOR` |
+
+**Precedence and composition:**
+- `--external-access-floor` overrides `FLAPI_EXTERNAL_ACCESS_FLOOR` when both are set; invalid values exit 1 before config loading.
+- Effective external-access mode is the stricter of the floor and `duckdb-hardening.external-access` (`restricted` > `full`). Under a `restricted` floor, a config setting `external-access: full` or omitting `duckdb-hardening:` still runs in `restricted` mode.
+- Startup logs both the configured mode and the floor/effective mode (`duckdb-hardening policy: configured=..., floor=..., effective=...`).
+
 ### Disable Telemetry (`--no-telemetry`)
 
 Disables all telemetry events.
@@ -737,6 +755,7 @@ builds keep their symbols unless you pass the option.
 | `FLAPI_CONFIG_SERVICE_TOKEN` | Authentication token for configuration service API | `--config-service-token` fallback |
 | `FLAPI_NO_TELEMETRY` | Disable telemetry when set to `1`, `true`, or `yes` | `--no-telemetry` fallback |
 | `FLAPI_CACHE_WARMUP` | `always`, `if-empty` or `never`; invalid values exit 1 | `--cache-warmup` fallback |
+| `FLAPI_EXTERNAL_ACCESS_FLOOR` | `full` or `restricted`; operator minimum that `flapi.yaml` cannot lower; invalid values exit 1 | `--external-access-floor` fallback |
 | `FLAPI_EXTENSION_DIRECTORY` | Default `extension_directory` when the config sets none; replaces the bundled and shipped directories | DuckDB startup, `flapi extensions install` |
 | `FLAPI_EXTENSIONS_OFFLINE` | `1`/`true`/`yes`: never download extensions; a missing one stops startup | DuckDB startup |
 | `AWS_ENDPOINT_URL_SECRETS_MANAGER` | Secrets Manager endpoint for `auth.from-aws-secretmanager` (startup warns; `AWS_ENDPOINT_URL` is not used for it) | startup |

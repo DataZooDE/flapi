@@ -254,7 +254,7 @@ std::string publicErrorMessage(const std::string& context,
         return context + ": the server could not describe this failure without "
                          "risking disclosure; see the server log.";
     }
-    return context + ": " + secrets.scrub(detail);
+    return context + ": " + quoteLogText(secrets.scrub(detail));
 }
 
 }  // namespace flapi

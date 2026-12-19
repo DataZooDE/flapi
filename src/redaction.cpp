@@ -228,4 +228,33 @@ std::string redactSqlLiterals(std::string_view statement) {
     return out;
 }
 
+std::string quoteLogText(std::string_view text) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(text.size() + 8);
+    out.push_back('"');
+    for (const char ch : text) {
+        const unsigned char c = static_cast<unsigned char>(ch);
+        if (ch == '\\') {
+            out += "\\\\";
+        } else if (ch == '"') {
+            out += "\\\"";
+        } else if (ch == '\n') {
+            out += "\\n";
+        } else if (ch == '\r') {
+            out += "\\r";
+        } else if (ch == '\t') {
+            out += "\\t";
+        } else if (c < 0x20 || c == 0x7f) {
+            out += "\\x";
+            out.push_back(kHex[(c >> 4) & 0x0f]);
+            out.push_back(kHex[c & 0x0f]);
+        } else {
+            out.push_back(ch);
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
 }  // namespace flapi

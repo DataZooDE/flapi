@@ -142,8 +142,31 @@ std::string FlapiLogHandler::format(const std::string& message, crow::LogLevel l
         out += "] ";
         // One record per line: a CR or LF from anywhere (a URL, a parameter, a
         // DuckDB error) must not end the line and let what follows pose as a
-        // record of its own.
-        for (const char c : message) {
+        // record of its own. Also neutralize embedded correlation field prefixes
+        // (`request_id=`, `trace_id=`, `span_id=`) so user/error text cannot
+        // spoof structured log fields (#259).
+        const auto starts_with_field_key = [&](std::size_t pos) -> std::size_t {
+            if (pos > 0) {
+                const char prev = message[pos - 1];
+                if (prev != ' ' && prev != '\t' && prev != '\n' && prev != '\r' && prev != '\'' && prev != '"') {
+                    return 0;
+                }
+            }
+            for (const std::string_view key : {"request_id=", "trace_id=", "span_id="}) {
+                if (message.compare(pos, key.size(), key) == 0) {
+                    return key.size();
+                }
+            }
+            return 0;
+        };
+        for (std::size_t i = 0; i < message.size(); ++i) {
+            if (const std::size_t field_len = starts_with_field_key(i); field_len > 0) {
+                out.append(message, i, field_len - 1);
+                out += "\\=";
+                i += field_len - 1;
+                continue;
+            }
+            const char c = message[i];
             if (c == '\n') {
                 out += "\\n";
             } else if (c == '\r') {

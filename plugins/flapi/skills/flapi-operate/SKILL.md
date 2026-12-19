@@ -56,6 +56,13 @@ user-invocable: false
 - **Log levels are `debug`, `info`, `warning` (or `warn`), `error`**, on `--log-level`,
   `FLAPI_LOG_LEVEL` and `log-level:`, and on the runtime `flapii config log-level set` /
   `PUT /api/v1/_config/log-level`. An unknown value in the config stops startup.
+- **Operator external-access floor (`--external-access-floor` / `FLAPI_EXTERNAL_ACCESS_FLOOR`)**:
+  `full` or `restricted` (CLI overrides env; effective policy is the stricter of floor and
+  `duckdb-hardening.external-access`). Under a `restricted` floor, a config setting
+  `external-access: full` or omitting `duckdb-hardening:` still runs restricted; startup logs
+  both configured mode and floor/effective mode (`duckdb-hardening policy: configured=..., floor=..., effective=...`).
+  Under `restricted`, HTTP(S) URLs with userinfo (`user@` / `user:pass@`) in `allowed-directories`
+  or `--config` are refused at startup/`--validate-config`, and `write_log(...)` in templates is refused.
 - **`flapi --version`** and `server.version` in `GET /api/v1/_config/health` give the real
   build version: quote it in a bug report.
 

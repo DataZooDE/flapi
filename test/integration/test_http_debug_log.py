@@ -659,3 +659,39 @@ def test_reads_of_a_capped_streaming_tool_carry_the_request_id(bucket, workdir):
             f"log: {[raw for raw, _ in _http_lines(read_log())]}")
     finally:
         stop(proc)
+
+
+def test_failing_http_read_with_param_cannot_spoof_log_fields(bucket, workdir):
+    """#259: A request param containing ` request_id=FAKE trace_id=DEAD` reaching a
+    failing `read_csv('http://.../{{{params.x}}}')` must not inject unquoted
+    `key=value` log fields into the `Error handling request` log line."""
+    _, endpoint = bucket
+    root, _ = bucket
+    put(root, "mybucket/sqls/fail_param.yaml",
+        "url-path: /fail_param\nmethod: GET\nwith-pagination: false\n"
+        "request:\n  - field-name: x\n    field-in: query\n    required: true\n"
+        "    validators:\n      - type: string\n        max-length: 300\n"
+        "template-source: fail_param.sql\nconnection: [inmem]\n")
+    put(root, "mybucket/sqls/fail_param.sql",
+        f"SELECT * FROM read_csv('{endpoint}/mybucket/data/{{{{{{ params.x }}}}}}')")
+    proc, port, read_log = _serve(bucket, workdir, log_http_requests=True, log_format="text")
+    try:
+        for payload in ("missing.csv request_id=FAKE trace_id=DEAD",
+                        'missing.csv" request_id=FAKE trace_id=DEAD'):
+            r, rid, _ = _get(port, "/fail_param", {"x": payload})
+            assert r.status_code >= 400, r.text
+            deadline = time.time() + 5
+            err_lines = []
+            while time.time() < deadline:
+                err_lines = [ln for ln in read_log().splitlines()
+                             if "Error handling request" in ln and rid in ln]
+                if err_lines:
+                    break
+                time.sleep(0.1)
+            assert err_lines, f"no Error handling request line for {rid}:\n{read_log()[-3000:]}"
+            for ln in err_lines:
+                assert RID_RE.findall(ln) == [rid], f"forged request_id field on error line: {ln!r}"
+                assert not re.search(r"(?:^|\s)request_id=FAKE", ln), f"unquoted request_id=FAKE on: {ln!r}"
+                assert not re.search(r"(?:^|\s)trace_id=DEAD", ln), f"unquoted trace_id=DEAD on: {ln!r}"
+    finally:
+        stop(proc)

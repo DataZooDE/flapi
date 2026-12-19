@@ -587,8 +587,11 @@ struct DuckDBConfig {
 enum class ExternalAccessMode { Auto, Full, Restricted };
 
 struct DuckDBHardeningConfig {
+    // Effective mode after applying any operator-side external-access floor (#262).
     // auto = restricted when the main config file is remote, full otherwise.
     ExternalAccessMode external_access = ExternalAccessMode::Auto;
+    // The mode parsed from `duckdb-hardening.external-access` (before floor composition).
+    ExternalAccessMode configured_external_access = ExternalAccessMode::Auto;
     // Absolute (relative entries resolve against the working directory, like every
     // relative path a template reads) and each ending in '/'; URLs kept as written.
     std::vector<std::string> allowed_directories;
@@ -1255,6 +1258,7 @@ protected:
     void parseTemplateConfig();
     void parseDuckLakeConfig();
     void parseDuckDBHardeningConfig();
+    void validateDuckDBHardeningPolicy() const;
     void parseMCPConfig();
     void parseAuditConfig();
     void parseTracingConfig();
