@@ -1,4 +1,5 @@
 mock_provider "google" {}
+mock_provider "time" {}
 
 variables {
   project_id = "test-flapi-project"
@@ -40,6 +41,16 @@ run "defaults_and_health_probe" {
   assert {
     condition     = length(google_cloud_run_v2_service_iam_member.public) == 1
     error_message = "Expected unauthenticated IAM binding to be enabled by default"
+  }
+
+  assert {
+    condition     = length(google_project_service.run) == 1
+    error_message = "Expected run.googleapis.com to be enabled by default"
+  }
+
+  assert {
+    condition     = time_sleep.iam_propagation.create_duration == "30s"
+    error_message = "Expected 30s IAM propagation wait before launching Cloud Run"
   }
 }
 

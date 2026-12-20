@@ -116,3 +116,15 @@ variable "ducklake_refresh_schedule" {
   type        = string
   default     = "0 */6 * * *"
 }
+
+variable "enable_apis" {
+  description = "Enable required GCP APIs (run.googleapis.com, and cloudscheduler.googleapis.com when refresh job is enabled)."
+  type        = bool
+  default     = true
+}
+
+variable "iam_propagation_wait" {
+  description = "Wait duration after creating the service account and IAM bindings before launching Cloud Run (avoids first-apply GCS FUSE 403)."
+  type        = string
+  default     = "30s"
+}

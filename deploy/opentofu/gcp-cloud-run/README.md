@@ -33,7 +33,8 @@ module "flapi" {
 
 ## Notes
 
-- **Required APIs:** `run.googleapis.com`, `storage.googleapis.com`, `iam.googleapis.com`, and (when `enable_ducklake_refresh_job = true`) `cloudscheduler.googleapis.com`.
+- **Required APIs:** Enabled automatically when `enable_apis = true` (default) for `run.googleapis.com` and (when `enable_ducklake_refresh_job = true`) `cloudscheduler.googleapis.com`. Set `enable_apis = false` if APIs are managed centrally.
+- **IAM propagation:** `iam_propagation_wait` (default `"30s"`) waits once after initial Service Account creation before launching Cloud Run so GCSFuse mounts succeed on the very first `tofu apply`.
 - **BigQuery:** Switch `flapi_image` to a `:v<version>-runtime` tag so the `bigquery` DuckDB extension is already bundled with `FLAPI_EXTENSIONS_OFFLINE=1`.
 - **Testing locally:**
 

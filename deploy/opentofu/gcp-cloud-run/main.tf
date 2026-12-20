@@ -38,6 +38,22 @@ locals {
   )
 }
 
+resource "google_project_service" "run" {
+  count = var.enable_apis ? 1 : 0
+
+  project            = var.project_id
+  service            = "run.googleapis.com"
+  disable_on_destroy = false
+}
+
+resource "google_project_service" "scheduler" {
+  count = var.enable_apis && var.enable_ducklake_refresh_job ? 1 : 0
+
+  project            = var.project_id
+  service            = "cloudscheduler.googleapis.com"
+  disable_on_destroy = false
+}
+
 resource "google_storage_bucket" "config" {
   count = local.use_bucket ? 1 : 0
 
@@ -68,6 +84,17 @@ resource "google_storage_bucket_iam_member" "config_viewer" {
   bucket = google_storage_bucket.config[0].name
   role   = "roles/storage.objectViewer"
   member = "serviceAccount:${google_service_account.flapi.email}"
+}
+
+resource "time_sleep" "iam_propagation" {
+  create_duration = var.iam_propagation_wait
+
+  depends_on = [
+    google_project_service.run,
+    google_service_account.flapi,
+    google_storage_bucket_iam_member.config_viewer,
+    google_storage_bucket_object.config_files,
+  ]
 }
 
 resource "google_cloud_run_v2_service" "flapi" {
@@ -155,7 +182,7 @@ resource "google_cloud_run_v2_service" "flapi" {
   }
 
   depends_on = [
-    google_storage_bucket_iam_member.config_viewer,
+    time_sleep.iam_propagation,
   ]
 }
 
@@ -224,7 +251,7 @@ resource "google_cloud_run_v2_job" "ducklake_refresh" {
   }
 
   depends_on = [
-    google_storage_bucket_iam_member.config_viewer,
+    time_sleep.iam_propagation,
   ]
 }
 
@@ -256,6 +283,7 @@ resource "google_cloud_scheduler_job" "ducklake_refresh" {
   }
 
   depends_on = [
+    google_project_service.scheduler,
     google_cloud_run_v2_job_iam_member.refresh_invoker,
   ]
 }
