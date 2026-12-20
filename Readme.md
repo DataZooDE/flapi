@@ -1,9 +1,9 @@
 <p align="center">
-  <img src="docs/assets/logo.svg" alt="flAPI logo" width="80" height="80">
+  <img src="https://raw.githubusercontent.com/DataZooDE/flapi/main/docs/assets/logo.svg" alt="flAPI logo" width="84">
 </p>
 
 <h1 align="center">flAPI</h1>
-<p align="center"><strong>SQL → REST APIs and MCP tools, from one config</strong></p>
+<p align="center"><strong>Turn Enterprise Data into Guarded MCP Tools, Visuals via MCP Apps, and REST APIs — from one SQL + YAML contract.</strong></p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-BSL%201.1-blue.svg" alt="License: BSL 1.1"></a>
@@ -11,142 +11,33 @@
   <a href="https://github.com/DataZooDE/flapi/actions/workflows/build.yaml"><img src="https://github.com/DataZooDE/flapi/actions/workflows/build.yaml/badge.svg?branch=main" alt="Build"></a>
   <a href="https://pypi.org/project/flapi-io/"><img src="https://img.shields.io/pypi/v/flapi-io.svg?label=PyPI%20flapi-io" alt="PyPI flapi-io"></a>
   <a href="docs/MCP_REFERENCE.md"><img src="https://img.shields.io/badge/MCP-2026--07--28-orange.svg" alt="MCP 2026-07-28"></a>
-  <a href="#-claude-code-plugin"><img src="https://img.shields.io/badge/Claude_Code-plugin-8A2BE2.svg" alt="Claude Code plugin"></a>
 </p>
 
-Write a SQL template and a few lines of YAML. flAPI serves the result as a REST endpoint **and** as an MCP tool for AI agents. Both use the same parameter validators and the same cache, and each has its own access control. It ships as one binary with [DuckDB](https://duckdb.org/) inside, so it reads Parquet, CSV, Postgres, BigQuery, S3 and 50+ more sources.
+<p align="center">
+  <a href="https://flapi.io">Website (flapi.io)</a> ·
+  <a href="docs/README.md">Docs</a> ·
+  <a href="#-quick-start">Quick Start</a> ·
+  <a href="#-connect-your-coding-agent">Coding Agents</a> ·
+  <a href="deploy/README.md">One-Click &amp; OpenTofu</a> ·
+  <a href="https://flapi.io/llms.txt">llms.txt</a>
+</p>
 
-> **🤖 Using Claude Code?** flAPI ships a [Claude Code plugin](#-claude-code-plugin) with skills for scaffolding projects, writing endpoints and MCP tools, designing caches, and deploying and debugging flAPI. CI checks every example in the skills against the real binary.
->
-> Install with `/plugin marketplace add DataZooDE/flapi`, then `/plugin install flapi@flapi`.
+**flAPI** (`DataZooDE/flapi`) is a declarative, C++20 MCP server and SQL-to-API framework with [DuckDB](https://duckdb.org/) 2.0.1 embedded inside. From one SQL template and YAML contract, the **`flapi`** server binary serves validated REST endpoints (with OpenAPI 3.0), role-guarded MCP tools, and interactive MCP App dashboards (`ui://`). It queries Parquet, CSV, Postgres, BigQuery, Snowflake, SAP ERP/BW (via [ERPL](https://github.com/DataZooDE/erpl)), Iceberg, Delta, S3/GCS/Azure, and 50+ DuckDB sources — backed by [DuckLake](https://ducklake.select) snapshot caching, OpenTelemetry tracing, and single-binary packaging. **`flapii`** is the companion management CLI, and **`flapi-io`** is the PyPI package carrying both `flapi` and `flapii`. flAPI is **source-available under BSL 1.1**, converting to **MPL 2.0** on each version's Change Date.
 
-![flAPI demo: one SQL template served as a REST endpoint and an MCP tool](docs/promotion/assets/flapi-demo.gif)
-
-## ✨ Key Features
-
-### 🔌 REST and MCP from one config
-*Guides: [Building a REST endpoint](docs/guides/rest-endpoints.md) · [Creating MCP tools](docs/guides/mcp-tools.md) · [Dashboards as MCP Apps](docs/guides/mcp-apps.md)*
-
-- **One file, two protocols**: `url-path` makes a REST endpoint, and `mcp-tool` makes the same SQL an MCP tool. `mcp-resource` and `mcp-prompt` complete the set
-- **Current MCP (`2026-07-28`) and older clients on the same endpoint** (`/mcp`, with `/mcp/jsonrpc` as an alias), with long-running tools (Tasks), typed results, OAuth discovery, and SSE `listChanged` push notifications (`#232`)
-- **Dashboards as MCP Apps (`#307`–`#313`)**: interactive SQL-backed dashboards exposed over `ui://` resources with server-rendered SVG/HTML fallback and versioned UI assets
-- **Agent safety**: roles per tool, dry runs, per-tool rate limits, and a scanner that flags prompt injection in tool descriptions
-- **OpenAPI 3.0** document at `/doc.yaml` and a Swagger UI at `/doc`
-
-### 🗄️ Data sources
-*Guides: [Connecting data sources](docs/guides/data-sources.md) · [Reading from cloud storage](docs/guides/cloud-storage.md)*
-
-- **Everything DuckDB reads**: Parquet, CSV, JSON, [Iceberg](https://github.com/duckdb/duckdb-iceberg), Delta, [Postgres](https://github.com/duckdb/duckdb-postgres), [MySQL](https://github.com/duckdb/duckdb-mysql), SQLite, [BigQuery](https://github.com/hafenkran/duckdb-bigquery), SAP ERP and BW (via [ERPL](https://github.com/datazoode/erpl)), and S3 / GCS / Azure / HTTP
-- **Configs and templates can live in object storage**: `flapi -c s3://bucket/flapi.yaml` (also `gs://`, `az://`, `https://`)
-
-### 🧩 SQL templates and validation
-*Guide: [Writing SQL templates](docs/guides/sql-templates.md)*
-
-- **Mustache templates** with `params.*`, `conn.*`, `auth.*` and whitelisted `env.*`
-- **Typed parameters are bound as prepared statements**: a `{{ params.x }}` (or `{{{ }}}` at a value site) on a typed field, outside a `{{#…}}` section, becomes a bound `?`, so it cannot inject SQL. Inside a section, the validator is the defence
-- **Validators** for int, number, boolean, string (length, regex), email, uuid, enum, date and time. A bad request gets a 400 before any SQL runs
-- **Writes** (POST/PUT/PATCH/DELETE) with `RETURNING` rows and cache invalidation
-
-### ⚡ Caching (DuckLake)
-*Guide: [Caching an expensive query](docs/guides/caching.md)*
-
-- **Full refresh, append or merge**, inferred from `cursor` / `primary-key`, on a schedule
-- **Snapshots and time travel**, retention and garbage collection, refresh on demand (`flapii cache refresh`), and prebuilt caches for serverless
-
-### 🔐 Security
-*Guide: [Authentication and authorization](docs/guides/authentication.md)*
-
-- **Auth**: Basic, Bearer/JWT and OIDC, with roles per endpoint, PBKDF2 password hashes, AWS Secrets Manager users with periodic rotation (`refresh:`) and runtime reload, and `{{env.X}}` for every secret
-- **Hardened by default where it matters**: SQL templates of a remote config run with DuckDB external access restricted (`duckdb-hardening`), and `--external-access-floor` / `FLAPI_EXTERNAL_ACCESS_FLOOR` enforce a process-wide restriction floor so templates can't read other files, buckets or hosts
-- CORS allowlist, per-user rate limits, trusted reverse-proxy IP resolution (`http.trusted-proxies`), a JSONL audit log, direct TLS, and a config auditor that runs at startup
-
-### 🔭 Observability
-*Guide: [Observability](docs/guides/observability.md)*
-
-- **OpenTelemetry tracing**: one span per request with the query inside, joined to the calling agent's trace
-- **`request_id`** on every response and log line, runtime metrics, `/health` and `/health/live`
-- **`log-http-requests`** logs every HTTP request DuckDB makes (S3, GCS, HTTP), with userinfo and query strings redacted (a debugging switch)
-
-### 📦 Deployment
-*Guides: [Shipping one self-contained binary](docs/guides/self-packaging.md) · [Serverless](docs/guides/serverless.md) · [Managing flAPI from the command line](docs/guides/cli.md)*
-
-- **One binary**, with the DuckDB extensions it needs shipped next to it in `extensions/`
-- **[Self-packaging](docs/guides/self-packaging.md)**: `flapi pack` folds the config, templates and small data files, and optionally the extensions (`--with-extensions`), into the binary itself. Then `scp` is the whole deploy. Secrets stay out: `pack` refuses `*.env`, `.env.*`, `secrets/*`, `*.pem` and `*.key`. Builds are reproducible (`SOURCE_DATE_EPOCH`), and macOS builds can be notarised
-- **Docker** (`ghcr.io/datazoode/flapi`), **[scale-to-zero platforms](docs/guides/serverless.md)** (Cloud Run, App Runner, Container Apps, Knative) and **PyPI** (`flapi-io`)
-
-## 📋 Table of Contents
-
-- [Key Features](#-key-features)
-- [Claude Code plugin](#-claude-code-plugin)
-- [Installation](#-installation)
-- [Quick Start](#-quick-start)
-- [One config, two protocols](#-one-config-two-protocols)
-- [Documentation](#-documentation)
-- [Building from source](#-building-from-source)
-- [Telemetry](#-telemetry)
-- [License](#-license)
-- [Contributing](#-contributing) · [Support](#-support) · [Citation](#-citation) · [Feedback](#feedback)
-
-## 🤖 Claude Code plugin
-
-The repository is also a [Claude Code](https://claude.com/claude-code) plugin marketplace:
-
-```
-/plugin marketplace add DataZooDE/flapi
-/plugin install flapi@flapi
-```
-
-| Phase | Skills |
-|---|---|
-| Setup | `flapi-setup`: install, project init, connections, env whitelist, validation |
-| Develop | `flapi-rest`, `flapi-mcp`, `flapi-auth`, `flapi-testing`, `flapi-live-config` |
-| Caching | `flapi-cache-design`: full / append / merge, deletes, write-through, replicas, prebuilt caches, time travel. `flapi-cache-tuning`: measuring and shortening refresh time |
-| Deploy | `flapi-deploy`: `flapi pack`, Docker, Cloud Run, offline extensions |
-| Operate | `flapi-operate`: health, runtime metrics, logs, tracing, troubleshooting |
-
-Slash commands: `/flapi:init`, `/flapi:new-endpoint`, `/flapi:add-cache`, `/flapi:auth-setup`,
-`/flapi:deploy-check`, `/flapi:diagnose`, `/flapi:metrics`.
-
-The plugin also registers your running flAPI as an MCP server. It adds a hook that validates and hot-reloads the config after each edit. See [Using flAPI with Claude Code](docs/guides/claude-code.md). To try local changes, run `claude --plugin-dir ./plugins/flapi`.
-
-## 📥 Installation
-
-### PyPI (both commands, no Docker)
-
-```bash
-uvx --from flapi-io flapi --version     # run without installing
-pip install flapi-io                     # or install: provides `flapi` (server) and `flapii` (CLI)
-```
-
-The package is `flapi-io` because "flapi" was taken on PyPI. It carries both the `flapi` server and the `flapii` CLI.
-
-### Release binaries
-
-[GitHub Releases](https://github.com/DataZooDE/flapi/releases) has archives for Linux (amd64, arm64), macOS (arm64) and Windows (amd64). Each archive holds the `flapi` binary and an `extensions/` directory with the DuckDB extensions it loads by default. Keep the two together.
-
-### Docker
-
-```bash
-docker pull ghcr.io/datazoode/flapi:latest
-docker run --rm -p 8080:8080 -v "$PWD/demo:/config" ghcr.io/datazoode/flapi -c /config/flapi.yaml
-```
-
-This serves the `demo/` project from the [Quick Start](#-quick-start) below. Mount any directory that holds a `flapi.yaml`.
-
-`:latest` and `:v<version>` come from releases; `:main` and `:sha-<commit>` come from main. The image carries the default extensions. The `-runtime` variant (for example `:v26.11.25-runtime` or `:main-runtime`) also carries `bigquery`. One port (8080) serves both REST and MCP (`/mcp`, with `/mcp/jsonrpc` as an alias).
+![flAPI overview: SQL + YAML to guarded MCP tools, visuals via MCP Apps, and REST APIs](https://raw.githubusercontent.com/DataZooDE/flapi/main/docs/assets/flapi-overview.png)
 
 ## 🚀 Quick Start
 
-You need [uv](https://docs.astral.sh/uv/) and network access: the PyPI package downloads its DuckDB extensions on first start. CI runs these blocks against every build (with the freshly built binaries in place of `uvx`).
+Requires [uv](https://docs.astral.sh/uv/) and network access: release archives and Docker images ship DuckDB extensions in `extensions/`, whereas the `flapi-io` PyPI package downloads them on first start. CI executes every block below against each build.
 
-**1. Create a project.** This scaffolds `demo/`: a config, a sample CSV, and a `/sample` endpoint with an `id` filter.
+**1. Scaffold a project.** Creates `demo/` with `flapi.yaml`, a sample CSV, and a `/sample` endpoint with an `id` validator:
 
 <!-- flapi: quickstart run -->
 ```bash
 uvx --from flapi-io flapii project init demo
 ```
 
-**2. Make the endpoint an MCP tool too.** It's the same file and the same SQL; add three lines:
+**2. Expose the same endpoint as an MCP tool.** Add three lines to `demo/sqls/sample.yaml`:
 
 <!-- flapi: quickstart run -->
 ```bash
@@ -157,14 +48,14 @@ mcp-tool:
 EOF
 ```
 
-**3. Start the server.** It runs in the foreground on port 8080; stop it with Ctrl+C. It prints a security warning that MCP has no auth yet, which is expected for a local demo; see [Authentication](docs/guides/authentication.md).
+**3. Start the server.** Runs on port `8080` (Ctrl+C to stop). It prints `MCP_UNAUTHENTICATED_TOOLS`, which is expected for a local demo; see [Authentication](docs/guides/authentication.md).
 
 <!-- flapi: quickstart serve -->
 ```bash
 uvx --from flapi-io flapi -c demo/flapi.yaml
 ```
 
-**4. Call it, in a second terminal: once over REST, once as an agent would over MCP.**
+**4. Call it from a second terminal — once over REST, once over Streamable HTTP MCP:**
 
 <!-- flapi: quickstart try expect="Gadget" -->
 ```bash
@@ -174,26 +65,38 @@ curl -s 'http://localhost:8080/sample?id=2'
 
 <!-- flapi: quickstart try expect="structuredContent" -->
 ```bash
-curl -s http://localhost:8080/mcp/jsonrpc -H 'Content-Type: application/json' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_sample","arguments":{"id":"2"}}}'
-# {"jsonrpc":"2.0","id":1,"result":{"content":[...],"structuredContent":{"rows":[{"id":2,"name":"Gadget",...}],"row_count":1}}}
+curl -s http://localhost:8080/mcp -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_sample","arguments":{"id":2}}}'
+# {"result":{...,"structuredContent":{"rows":[{"id":2,"name":"Gadget",...}],"row_count":1}}}
 ```
 
-The Swagger UI is at [http://localhost:8080/doc](http://localhost:8080/doc). `/mcp` is the primary MCP endpoint (configurable via `mcp.path`), and `/mcp/jsonrpc` remains available as an alias. To connect Claude Code to the tool, run `claude mcp add --transport http flapi http://localhost:8080/mcp`.
+**What just happened:** One SQL template (`demo/sqls/sample.sql`) and YAML contract (`demo/sqls/sample.yaml`) served a paginated REST endpoint (`/sample`), OpenAPI 3.0 Swagger UI (`/doc`), and a typed MCP tool (`/mcp`, with `/mcp/jsonrpc` as an alias) on one port, sharing the same `int` validator.
+**Next:** [Getting started](docs/guides/getting-started.md) connects your own data; [Authentication](docs/guides/authentication.md) locks down REST `auth:` and `mcp.auth` before deploying.
 
-**Next:** [Getting started](docs/guides/getting-started.md) walks through your own data, parameters and validation.
+<details>
+<summary>Watch the 30-second terminal demo</summary>
 
-## 🧭 One config, two protocols
+![flAPI terminal demo: one SQL template served as a REST endpoint and an MCP tool](https://raw.githubusercontent.com/DataZooDE/flapi/main/docs/promotion/assets/flapi-demo.gif)
 
-One endpoint file serves `GET /customers` and the MCP tool `get_customers`. REST and MCP are protected separately: the endpoint's `auth:` guards REST, and the top-level `mcp.auth` with the tool's `allowed-roles` guards `tools/call`.
+</details>
+
+## 🧭 One Config, Three Surfaces
+
+One endpoint YAML file serves **REST** (`url-path`) and a **guarded MCP tool** (`mcp-tool`, alongside `mcp-resource` and `mcp-prompt`); a sibling `dashboards/*.yaml` file adds the third surface — interactive MCP Apps (`ui://`). REST `auth:` and MCP `mcp.auth` + `allowed-roles` are enforced separately so an unauthenticated MCP surface cannot bypass REST rules.
 
 ```yaml
 # sqls/customers.yaml
 url-path: /customers
 mcp-tool:
   name: get_customers
-  description: Retrieve customers, optionally by id
-  allowed-roles: [reader]          # who may call the tool (with mcp.auth enabled)
+  description: Look up customers by id or market segment (max 50 rows; phone redacted).
+  allowed-roles: [analyst]           # enforced when mcp.auth.enabled is true
+  response:
+    max-rows: 50                     # stops query execution near the cap; sets truncated: true
+    redact-columns: [c_phone]        # replaces values with "<redacted>" for MCP callers
+  rate-limit:
+    max: 30
+    interval: 60
 
 request:
   - field-name: id
@@ -206,75 +109,175 @@ request:
 template-source: customers.sql
 connection: [customers-parquet]
 
-auth:                              # REST only
+auth:                                # guards REST only
   enabled: true
   type: basic
   users:
-    - username: reader
-      password: '{{env.READER_PASSWORD}}'   # never a literal password; the variable may hold a
-                                            # $pbkdf2-sha256$ hash, and must match template.environment-whitelist
-      roles: [reader]
+    - username: analyst
+      # PBKDF2 hash; list ANALYST_PASSWORD in template.environment-whitelist
+      password: '{{env.ANALYST_PASSWORD}}'
+      roles: [analyst]
 ```
 
 ```sql
--- sqls/customers.sql
-SELECT * FROM read_parquet('{{{ conn.path }}}')
+-- sqls/customers.sql (no LIMIT: GET pagination owns ?limit= and ?offset=, 100 rows/page)
+SELECT c_custkey, c_name, c_mktsegment, c_acctbal, c_phone
+FROM read_parquet('{{{ conn.path }}}')
 WHERE 1=1
 {{#params.id}}
-  AND customer_id = {{ params.id }}
+  AND c_custkey = {{ params.id }}
 {{/params.id}}
+ORDER BY c_custkey
 ```
 
-GET endpoints are paginated by default (`?limit=` / `?offset=`, 100 rows per page), so the template has no `LIMIT`. MCP is on by default on the same port (`mcp: {enabled: false}` turns it off; `GET /mcp/health` reports its state). Files can also define an `mcp-resource` or `mcp-prompt` alone. For the `mcp.auth` block, see [Creating MCP tools](docs/guides/mcp-tools.md#protect-it).
+The third surface is **interactive visuals via MCP Apps**: declare a `dashboard:` YAML file pointing at a DuckDB SQL script, and flAPI exposes an interactive `ui://flapi/dashboards/<id>` app alongside `flapi://dashboards/<id>` metadata and stateless chat ↔ UI view sync. When a host blocks WebAssembly, flAPI automatically falls back to server-rendered SVG charts and plain HTML tables. Dashboards use the optional [`anofox-visualization`](https://github.com/DataZooDE/anofox-visualization) DuckDB extension (loaded via `duckdb.default-extensions` or bundled with `flapi pack --with-extensions`; [`examples/mcp-apps/`](examples/mcp-apps/README.md) ships offline macros to test without installing it).
+
+```yaml
+# dashboards/sales_overview.yaml -> ui://flapi/dashboards/sales_overview
+dashboard:
+  id: sales_overview
+  source: sales_overview.sql
+  connection: [customers-parquet]
+  allowed-roles: [analyst, admin]
+  vars: [segment, min_balance]
+  max-rows: 500
+  timeout-s: 15
+  redact-columns: [c_phone]
+```
+
+Endpoints also support write operations (`POST`/`PUT`/`PATCH`/`DELETE`) with `RETURNING` rows and cache invalidation, OpenAPI 3.0 at `/doc.yaml` + Swagger UI at `/doc`, and remote config trees (`flapi -c s3://bucket/flapi.yaml`, `gs://`, `az://`, `https://`). See [REST endpoints](docs/guides/rest-endpoints.md), [MCP tools](docs/guides/mcp-tools.md), and [Dashboards as MCP Apps](docs/guides/mcp-apps.md).
+
+## 🔄 Declarative Workflow ("If You Know dbt…")
+
+dbt brought Git, SQL-first authoring, and CI validation to batch transformations. flAPI applies that same workflow to live data serving:
+
+1. **Declare in Git:** Keep `flapi.yaml`, `sqls/*.yaml`, `sqls/*.sql`, and `dashboards/*.yaml` in one repository. Share auth/rate-limit blocks via `{{include:...}}` and bind environments with whitelisted `{{env.*}}` variables.
+2. **Validate & test:** `flapi -c flapi.yaml --validate-config` checks YAML keys, env whitelists, routes, and dashboard scripts; `flapii templates expand` and `flapii templates test` dry-run SQL against DuckDB with sample parameters.
+3. **Hot-reload live:** `flapii endpoints reload` publishes an atomic copy-on-write endpoint snapshot (in-flight requests finish cleanly) and pushes `notifications/tools/list_changed` over SSE to connected MCP clients.
+4. **Pack & operate:** Ship one reproducible executable with `flapi pack --with-extensions` or a container, monitored via `/health`, `flapii metrics`, and OpenTelemetry traces.
+
+**dbt → flAPI at a glance:** `dbt_project.yml` → `flapi.yaml` · `models/*.sql` + `schema.yml` → `sqls/*.sql` + `sqls/*.yaml` · `dbt compile` / `dbt test` → `flapi --validate-config` & `flapii templates test` · `materialized="incremental"` → `cache:` with `cursor` & `primary-key`.
+
+| Approach | Best for | Trade-off |
+|---|---|---|
+| **Hand-written FastAPI / backend** | Arbitrary application logic & non-SQL workflows | Backend code, validation, auth, and MCP boilerplate to maintain |
+| **dbt** | Versioned batch transformations in a warehouse | Not a live REST, MCP tool, or interactive dashboard serving layer |
+| **Direct agent-to-warehouse** | Ad-hoc, strictly real-time analytical queries | Exposes warehouse concurrency, latency, and per-scan cost to agent loops |
+| **flAPI** | Declarative, governed REST + MCP + dashboard serving | SQL/YAML contract; cached endpoints trade real-time freshness for speed |
+
+## ⚡ Why DuckLake Between AI Agents and Your Warehouse
+
+Analytical cloud warehouses are built for large batch scans, not hundreds of repeated single-record lookups from AI agents and dashboards. flAPI puts a local [DuckLake](https://ducklake.select) snapshot table in between: a scheduled populate query synchronizes data from your warehouse or ERP, and every REST or MCP call reads local Parquet files in milliseconds with **no cache-miss fan-out on the request path**.
+
+**Honest assumptions & trade-offs:** Cost and latency savings scale with read repetition relative to refresh frequency — for example, when an agent fleet runs thousands of lookups per day against slowly changing reference or account-health tables, refreshing a snapshot hourly avoids repeating warehouse scans on every tool call. Freshness follows your refresh cadence (plus on-demand `flapii cache refresh <path>` or write-through invalidation). flAPI **complements** your warehouse rather than replacing it: omit `cache:` when a query needs live transactional reads.
+
+```yaml
+cache:
+  enabled: true
+  table: customers_cache
+  # Mode inferred: Full (none) | Append (cursor) | Merge (cursor + primary-key)
+  schedule: 6h
+  primary-key: [c_custkey]
+  cursor:
+    column: updated_at
+    type: timestamp
+  template-file: customers_cache.sql
+```
+
+Supports snapshots, time travel, retention/GC (`flapii cache gc`), one-shot CI/cron builds (`flapi cache refresh -c flapi.yaml --all`), and **prebuilt caches with read-only replicas** for scale-to-zero platforms. See [Caching guide](docs/guides/caching.md) and [Serverless guide](docs/guides/serverless.md).
+
+## 🤖 Connect Your Coding Agent
+
+flAPI serves **Streamable HTTP MCP** at `http://localhost:8080/mcp` (alias `/mcp/jsonrpc`), supporting MCP `2026-07-28` (async Tasks, typed `structuredContent`, OAuth discovery, SSE `listChanged`) and legacy `initialize` clients on the same endpoint. Start with `--config-service` and pass `X-Config-Token` so your coding agent can also inspect schemas, test templates, and hot-reload endpoints live.
+
+| Client | MCP setup (Streamable HTTP) | flAPI skills & automation |
+|---|---|---|
+| **Claude Code** | `claude mcp add --transport http flapi http://localhost:8080/mcp` | Official plugin: `/plugin marketplace add DataZooDE/flapi` then `/plugin install flapi@flapi` (**10 skills**, **7 slash commands**, `.mcp.json`, and validate-and-reload hook; local test: `claude --plugin-dir ./plugins/flapi`) |
+| **OpenAI Codex** | Add `[mcp_servers.flapi]` with `url = "http://localhost:8080/mcp"` to `~/.codex/config.toml` | Copy [`plugins/flapi/skills/flapi-*`](plugins/flapi/skills/) into `.agents/skills/` (auto-discovered) |
+| **Google Antigravity (`agy`)** | Add `"flapi": {"url": "http://localhost:8080/mcp"}` under `mcpServers` in `~/.gemini/config/mcp_config.json` | Copy [`plugins/flapi/skills/flapi-*`](plugins/flapi/skills/) into `.agents/skills/` or `~/.gemini/config/skills/` |
+| **Generic MCP client** (Cursor, VS Code, Python SDK) | `{"mcpServers":{"flapi":{"url":"http://localhost:8080/mcp"}}}` (stdio-only clients: bridge with [`mcp-remote`](https://www.npmjs.com/package/mcp-remote)) | — |
+
+The Claude Code plugin covers the full lifecycle across **10 skills** (`flapi-setup`, `flapi-rest`, `flapi-mcp`, `flapi-auth`, `flapi-testing`, `flapi-live-config`, `flapi-cache-design`, `flapi-cache-tuning`, `flapi-deploy`, `flapi-operate`) and **7 slash commands** (`/flapi:init`, `/flapi:new-endpoint`, `/flapi:add-cache`, `/flapi:auth-setup`, `/flapi:deploy-check`, `/flapi:diagnose`, `/flapi:metrics`). See [Using flAPI with Claude Code](docs/guides/claude-code.md) and [Creating MCP tools](docs/guides/mcp-tools.md).
+
+## 🧩 Real-World Recipes & Ecosystem
+
+Because DuckDB runs in-process, flAPI pairs directly with DataZoo's analytical DuckDB extensions and maintained project recipes:
+
+| Domain | Extension / Technology | What you can expose as MCP / REST / Dashboard | Start here |
+|---|---|---|---|
+| **SAP ERP & BW** | [ERPL](https://github.com/DataZooDE/erpl) | Live or cached SAP tables, RFC/BAPI/ODP extracts, and shortage lookups | [`examples/sqls/sap/`](examples/sqls/sap/) |
+| **Interactive Dashboards** | [`anofox-visualization`](https://github.com/DataZooDE/anofox-visualization) | Multi-tab SQL dashboards via MCP Apps (`ui://`) with Wasm + SVG fallback | [`examples/mcp-apps/`](examples/mcp-apps/README.md) |
+| **Time-Series Forecasting** | [`anofox-forecast`](https://github.com/DataZooDE/anofox-forecast) | In-SQL demand, inventory-shortage, and revenue forecast tools | [Data sources](docs/guides/data-sources.md) |
+| **Mathematical Optimization** | [`anofox-optimize`](https://github.com/DataZooDE/anofox-optimize) | LP/MIP replenishment, allocation, and scheduling tools directly in SQL | [Data sources](docs/guides/data-sources.md) |
+| **Statistical Modeling** | [`anofox-statistics`](https://github.com/DataZooDE/anofox-statistics) | Regression, anomaly scoring, and hypothesis testing over warehouse data | [Data sources](docs/guides/data-sources.md) |
+| **Snapshot Caching** | [DuckLake](https://ducklake.select) | Versioned Parquet lakehouse caches with incremental merge & time travel | [Caching guide](docs/guides/caching.md) |
+| **Hardened REST, CRUD & C++** | Built-in DuckDB 2.0.1 | Northwind CRUD + POST search, JWT/OIDC hardened config, S3/GCS/Azure, C++ host | [`examples/README.md`](examples/README.md) · [`examples/flapi-hardened.yaml`](examples/flapi-hardened.yaml) · [`examples/embed_host/`](examples/embed_host/main.cpp) |
+
+## 📦 Install & Deploy Anywhere
+
+**PyPI (`flapi-io`):** carries both `flapi` and `flapii` (downloads DuckDB extensions on first start due to PyPI's 100 MB wheel limit):
+
+```bash
+uvx --from flapi-io flapi --version     # run without installing
+pip install flapi-io                    # install `flapi` (server) and `flapii` (CLI)
+```
+
+**Release binaries:** [GitHub Releases](https://github.com/DataZooDE/flapi/releases) provides Linux (amd64, arm64), macOS (arm64), and Windows (amd64) archives containing `flapi` and its `extensions/` directory so it starts offline. Keep both together.
+
+**Docker:** `:latest` / `:v<version>` ship default extensions; `:v26.12.20-runtime` (and `:main-runtime`) also ship `bigquery`. Port `8080` serves REST and MCP:
+
+```bash
+docker pull ghcr.io/datazoode/flapi:latest
+docker run --rm -p 8080:8080 -v "$PWD/demo:/config" ghcr.io/datazoode/flapi -c /config/flapi.yaml
+```
+
+**One-Click Deploy & OpenTofu / Terraform (`>= 1.6`):** Deploy the starter config in one click (tracks `main`), or compose any of the **6 OpenTofu / Terraform modules** (Google Cloud Run, AWS ECS Fargate, Azure Container Apps, Hetzner Cloud, Kubernetes, Fly.io) in [`deploy/README.md`](deploy/README.md) — all sharing one variable/output contract (`endpoint_url`, `health_live_url`, `mcp_url`) with `FLAPI_EXTENSIONS_OFFLINE=1` and `FLAPI_EXTERNAL_ACCESS_FLOOR=restricted` by default.
+
+[![Run on Google Cloud](https://deploy.cloud.run/button.svg)](https://deploy.cloud.run/?git_repo=https://github.com/DataZooDE/flapi&revision=main&dir=deploy/one-click/cloud-run) [![Deploy to Azure](https://aka.ms/deploytoazurebutton)](https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fraw.githubusercontent.com%2FDataZooDE%2Fflapi%2Fmain%2Fdeploy%2Fone-click%2Fazure%2Fazuredeploy.json)
+
+**Self-packaging (`flapi pack`):** Fold configs, SQL templates, dashboards, `embed://` data, and host DuckDB extensions into one reproducible (`SOURCE_DATE_EPOCH`) binary — then `scp` is the whole deploy. Refuses `*.env`, `.env.*`, `secrets/*`, `*.pem`, `*.key`, and symlinks. See [Self-packaging](docs/guides/self-packaging.md).
+
+```bash
+flapi pack --in ./demo --out flapi-prod --with-extensions
+```
+
+**C++ Embedding (`flapi::Embedder`):** Link `flapi-lib` to run flAPI's REST and MCP server inside your own C++ process on your host's `duckdb::DuckDB` instance — with custom Crow routes, host-owned MCP authorization (`authorize_mcp_call`), listing filters, async task hooks, audit callbacks, and atomic `reloadEndpoints()`. See [Embedding flAPI in C++](docs/guides/embedding.md).
+
+## 🔐 Security, Observability & FAQ
+
+- **Injection defense & runtime boundary:** Request validators reject invalid inputs (`400`) before SQL runs; bare typed `{{ params.x }}` outside Mustache sections compiles to a DuckDB `?` prepared parameter; `--external-access-floor restricted` (`FLAPI_EXTERNAL_ACCESS_FLOOR`) blocks templates from reading arbitrary files, buckets, or hosts; `template.strict-endpoint-keys: true` turns unknown endpoint keys into load errors.
+- **Auth, roles & secrets:** Separate REST `auth:` and `mcp.auth` supporting Basic (PBKDF2 hashes), Bearer/JWT, and OIDC (`ES256`, `ES384`, `RS256` JWKS); per-tool `allowed-roles`, `response.max-rows`, `redact-columns`, per-tool rate limits, and prompt-injection scanning on descriptions; AWS Secrets Manager user lists with `refresh:` rotation and whitelisted `{{env.*}}`.
+- **Observability:** OpenTelemetry spans (joined to MCP callers via SEP-414 trace context), server-minted `request_id` on every response and log line, JSONL audit logs, `flapii metrics`, `/health/live` (liveness) and `/health` (readiness), and `log-http-requests` for debugging DuckDB HTTP calls. See [Authentication](docs/guides/authentication.md) and [Observability](docs/guides/observability.md).
+
+### FAQ
+
+- **When should I not use flAPI?** When you need arbitrary imperative application logic, complex multi-service workflows, or high-concurrency OLTP transactions — a hand-written service (FastAPI, Go, Node) fits better. Use flAPI when the contract is governed SQL data serving.
+- **Is flAPI open source?** flAPI is **source-available under BSL 1.1**: free for internal production use, modification, and development; offering flAPI as a hosted service or embedding it in a third-party product requires a commercial license. Each version converts to **MPL 2.0** on its Change Date ([LICENSE](LICENSE)).
+- **How does SQL injection protection work?** Defense in depth: validators enforce types, ranges, enums, and regexes before SQL runs, and bare typed `{{ params.x }}` placeholders outside `{{#…}}` sections bind as DuckDB `?` prepared-statement parameters. Inside conditional sections, validators are the primary defense ([Writing SQL templates](docs/guides/sql-templates.md)).
+- **How fresh is DuckLake cache data?** Every read hits the latest committed snapshot immediately; freshness follows `cache.schedule`, `flapii cache refresh <path>`, write-through (`invalidate-on-write` / `refresh-on-write`), or scheduled jobs (`flapi cache refresh -c flapi.yaml --all`). Omit `cache:` for live queries.
+- **Can I embed flAPI in my own C++ product?** Yes — link `flapi-lib` and construct `flapi::Embedder` on your host's `duckdb::DuckDB` instance ([Embedding guide](docs/guides/embedding.md)). Commercial embedding in third-party products requires a license ([contact@data-zoo.de](mailto:contact@data-zoo.de)).
 
 ## 📚 Documentation
 
-**Start at the [documentation index](docs/README.md).** It routes you from what you're trying to do to the right page.
+Start at the **[documentation index](docs/README.md)** (or **[flapi.io/llms.txt](https://flapi.io/llms.txt)** for LLM/agent ingestion).
 
-| I want to… | Guide |
+| Guides | Reference |
 |---|---|
-| Serve my first endpoint | [Getting started](docs/guides/getting-started.md) |
-| Add validation, filters, pagination | [Building a REST endpoint](docs/guides/rest-endpoints.md) |
-| Write templates that are safe and fast | [Writing SQL templates](docs/guides/sql-templates.md) |
-| Connect Postgres, SQLite, BigQuery, Snowflake, files … | [Connecting data sources](docs/guides/data-sources.md) |
-| Let an AI agent call it | [Creating MCP tools for AI agents](docs/guides/mcp-tools.md) |
-| Serve interactive dashboards as MCP Apps | [Dashboards as MCP Apps](docs/guides/mcp-apps.md) |
-| Make a slow query fast | [Caching an expensive query](docs/guides/caching.md) |
-| Require a login, restrict by role, filter rows per caller | [Authentication and authorization](docs/guides/authentication.md) |
-| Read from S3, GCS or Azure | [Reading from cloud storage](docs/guides/cloud-storage.md) |
-| Stop copy-pasting config blocks | [Reusing config and reading the environment](docs/guides/yaml-includes.md) |
-| Deploy one self-contained binary | [Shipping one self-contained binary](docs/guides/self-packaging.md) |
-| Embed flAPI inside a C++ application | [Embedding flAPI in C++](docs/guides/embedding.md) |
-| Run on Cloud Run and other scale-to-zero platforms | [Serverless](docs/guides/serverless.md) |
-| Debug a failed request, probe health, trace, audit | [Observability](docs/guides/observability.md) |
-| Manage a running server from the shell or CI | [Managing flAPI from the command line](docs/guides/cli.md) |
-| Let Claude Code build and run it with me | [Using flAPI with Claude Code](docs/guides/claude-code.md) |
-
-| Reference | Covers |
-|---|---|
-| [Configuration](docs/CONFIG_REFERENCE.md) | every `flapi.yaml` and endpoint key |
-| [CLI](docs/CLI_REFERENCE.md) | server flags and subcommands (`pack`, `cache`, `extensions`, …) |
-| [MCP](docs/MCP_REFERENCE.md) | the MCP protocol as flAPI implements it |
-| [Config Service API](docs/CONFIG_SERVICE_API_REFERENCE.md) | runtime configuration over REST, used by `flapii` |
-| [Observability](docs/OBSERVABILITY.md) | tracing, runtime metrics, audit logging, and log correlation |
-| [Architecture & design](docs/spec/ARCHITECTURE.md) | how it works inside, and why |
-| [Changelog](CHANGELOG.md) | what changed in each release, with upgrade notes |
+| [Getting started](docs/guides/getting-started.md) · [REST endpoints](docs/guides/rest-endpoints.md) · [SQL templates](docs/guides/sql-templates.md) | [Configuration reference](docs/CONFIG_REFERENCE.md) |
+| [Data sources](docs/guides/data-sources.md) · [Cloud storage](docs/guides/cloud-storage.md) · [YAML includes](docs/guides/yaml-includes.md) | [CLI reference](docs/CLI_REFERENCE.md) (`pack`, `cache`, `extensions`, …) |
+| [MCP tools](docs/guides/mcp-tools.md) · [MCP Apps & Dashboards](docs/guides/mcp-apps.md) · [Claude Code](docs/guides/claude-code.md) | [MCP reference](docs/MCP_REFERENCE.md) |
+| [DuckLake caching](docs/guides/caching.md) · [Authentication](docs/guides/authentication.md) · [Observability](docs/guides/observability.md) | [Config Service API](docs/CONFIG_SERVICE_API_REFERENCE.md) · [Observability spec](docs/OBSERVABILITY.md) |
+| [Self-packaging](docs/guides/self-packaging.md) · [Serverless](docs/guides/serverless.md) · [C++ Embedding](docs/guides/embedding.md) · [CLI guide](docs/guides/cli.md) | [Architecture & design](docs/spec/ARCHITECTURE.md) · [Changelog](CHANGELOG.md) |
 
 ### MCP Registry
 
-flAPI is listed in the official [MCP Registry](https://registry.modelcontextprotocol.io) under the name below (this line also serves as the registry's PyPI ownership marker):
+flAPI is listed in the official [MCP Registry](https://registry.modelcontextprotocol.io) under the name below (also the registry's PyPI ownership marker):
 
 mcp-name: io.github.datazoode/flapi
 
-## 🏭 Building from source
+## 🏭 Building from Source
 
-flAPI is C++20 and builds much like [DuckDB](https://duckdb.org/docs/stable/dev/building/overview). The CI workflow [`build.yaml`](.github/workflows/build.yaml) and its build images (`.github/docker/`) are the reference for every platform.
-
-On Linux, you need:
-
-- A C++20 compiler, CMake, Ninja, `git`, `curl`, `zip`/`unzip`, `pkg-config`, `autoconf` and the OpenSSL headers. On Ubuntu:
-  `sudo apt-get install -y build-essential cmake ninja-build git curl zip unzip pkg-config autoconf libssl-dev`
-- [vcpkg](https://vcpkg.io), bootstrapped, with `VCPKG_ROOT` pointing at it. The build does not install vcpkg for you.
+flAPI is C++20 with DuckDB v2.0.1 as a git submodule (see [`build.yaml`](.github/workflows/build.yaml) for every platform). On Ubuntu, install build dependencies (`build-essential cmake ninja-build git curl zip unzip pkg-config autoconf libssl-dev`) and bootstrap [vcpkg](https://vcpkg.io) with `VCPKG_ROOT` set:
 
 ```bash
 git clone --recurse-submodules https://github.com/DataZooDE/flapi.git
@@ -283,13 +286,9 @@ make release            # build/release/flapi
 make test               # C++ unit tests
 ```
 
-DuckDB v2.0.1 is a git submodule. vcpkg provides `crow`, `argparse`, `jwt-cpp`, `fmt`, `libarchive`, `curl`, `zstd`, `lz4`, `catch2`, `aws-sdk-cpp` and `opentelemetry-cpp`; `crow` and `opentelemetry-cpp` use the overlay ports in [`ports/`](ports/). `yaml-cpp` comes in through CMake. The [`Makefile`](Makefile) lists the integration-test targets.
-
 ## 📊 Telemetry
 
-flAPI sends anonymous, aggregate usage events: `server_started` at boot, `$exception` on a failed request, and at most once a minute per route and status a count with durations (REST, MCP tool and auth outcomes). It sends route templates, never filled request paths, query data, SQL, credentials or personal information. [TELEMETRY.md](TELEMETRY.md) lists every property.
-
-**Opt out** (any one is enough):
+flAPI sends anonymous, aggregate usage events (`server_started`, `$exception`, and at most once per minute per route/status a count with durations) — never request paths, query data, SQL, credentials, or personal information. [TELEMETRY.md](TELEMETRY.md) lists every property. Opt out via any one of:
 
 ```bash
 flapi --no-telemetry -c flapi.yaml   # CLI flag
@@ -303,34 +302,23 @@ telemetry:          # flapi.yaml
 
 ## 📄 License
 
-**Business Source License 1.1 (BSL 1.1)**
-
-✅ **Free for production use**: use it inside your business
-✅ **Free to copy, modify and build on**
-✅ **Free for development and research**
-
-❌ **Not offered to third parties on a hosted or embedded basis** without a commercial license
-❌ **No rights to the flAPI or DataZoo trademarks**
-
-🔄 **Converts to MPL 2.0** on each version's Change Date (see [LICENSE](LICENSE))
-
-For a commercial license (embedding flAPI in a product, or offering it as a hosted service), contact [contact@data-zoo.de](mailto:contact@data-zoo.de). The [LICENSE](LICENSE) file has the full terms. Licensor: DataZoo GmbH.
+**Business Source License 1.1 (BSL 1.1)** — Free for internal production use, modification, and development; commercial license required to offer flAPI as a hosted service or embed it in a third-party product ([contact@data-zoo.de](mailto:contact@data-zoo.de)). Converts to **MPL 2.0** on each version's Change Date ([LICENSE](LICENSE)). Licensor: DataZoo GmbH.
 
 ## 🤝 Contributing
 
-We welcome contributions. [Open an issue](https://github.com/DataZooDE/flapi/issues) to discuss a change, or send a pull request. [CLAUDE.md](CLAUDE.md) describes the code layout, conventions and test targets.
+We welcome issues and pull requests ([GitHub Issues](https://github.com/DataZooDE/flapi/issues)). Working in this repo? Start with [CLAUDE.md](CLAUDE.md) (code layout, conventions, and test targets), [docs/README.md](docs/README.md), and `flapi --validate-config`.
 
 ## 📞 Support
 
-- **Documentation**: [docs/](docs/README.md) and [flapi.io](https://flapi.io)
-- **Issues**: [GitHub Issues](https://github.com/DataZooDE/flapi/issues)
-- **Commercial support and licensing**: [contact@data-zoo.de](mailto:contact@data-zoo.de)
+- **Documentation:** [docs/](docs/README.md) · [flapi.io](https://flapi.io) · [llms.txt](https://flapi.io/llms.txt)
+- **Issues:** [GitHub Issues](https://github.com/DataZooDE/flapi/issues)
+- **Commercial support and licensing:** [contact@data-zoo.de](mailto:contact@data-zoo.de)
 
 ## 🎓 Citation
 
 ```bibtex
 @software{flapi,
-  title  = {flAPI: SQL to REST APIs and MCP tools},
+  title  = {flAPI: SQL to Guarded MCP Tools, MCP Apps, and REST APIs},
   author = {Joachim Rosskopf and DataZoo GmbH},
   year   = {2026},
   url    = {https://github.com/DataZooDE/flapi}
@@ -339,20 +327,10 @@ We welcome contributions. [Open an issue](https://github.com/DataZooDE/flapi/iss
 
 ## 🏆 Acknowledgments
 
-Built on [DuckDB](https://duckdb.org), [DuckLake](https://ducklake.select), [Crow](https://github.com/CrowCpp/Crow), [yaml-cpp](https://github.com/jbeder/yaml-cpp), [jwt-cpp](https://github.com/Thalhammer/jwt-cpp), [OpenTelemetry C++](https://github.com/open-telemetry/opentelemetry-cpp) and the [Model Context Protocol](https://modelcontextprotocol.io).
+Built on [DuckDB](https://duckdb.org), [DuckLake](https://ducklake.select), [Crow](https://github.com/CrowCpp/Crow), [yaml-cpp](https://github.com/jbeder/yaml-cpp), [jwt-cpp](https://github.com/Thalhammer/jwt-cpp), [OpenTelemetry C++](https://github.com/open-telemetry/opentelemetry-cpp), and the [Model Context Protocol](https://modelcontextprotocol.io).
 
 ---
 
 ## Feedback
 
-If flAPI misbehaves (an endpoint that won't serve, a cache that won't invalidate, an auth flow that won't complete), please
-[open an issue](https://github.com/DataZooDE/flapi/issues). Deployments differ in ways we
-can't reproduce here, so a report with your config is the fastest way to a fix. A failed
-request answers `500` with a `request_id`. The details are in the server log under that id,
-so quote the matching log lines in the report.
-
-If it saved you time, a star on the repo helps other people find it.
-
-On an interactive start, a small banner says the same thing once a day. Under a container
-or systemd there is no terminal, so it never prints; the startup log line carries the
-pointer instead. Silence both with `DATAZOO_NO_BANNER=1`.
+If flAPI misbehaves, [open an issue](https://github.com/DataZooDE/flapi/issues) with your config and the server log lines matching the `request_id` returned on a `500`. If it saved you time, a star on the repo helps others find it. Interactive starts print a once-a-day banner; silence it with `DATAZOO_NO_BANNER=1`.

@@ -10,6 +10,8 @@ This directory holds ready-to-use deployment assets for **flAPI**:
 
 ## One-Click Deploy
 
+> **Branch pinning:** The buttons below launch from `main`. To pin a specific release tag, replace `revision=main` (Cloud Run) or `/main/` in the template URI (Azure) with your release tag.
+
 | Platform | Deploy |
 |---|---|
 | **Google Cloud Run** | [![Run on Google Cloud](https://deploy.cloud.run/button.svg)](https://deploy.cloud.run/?git_repo=https://github.com/DataZooDE/flapi&revision=main&dir=deploy/one-click/cloud-run) |
@@ -21,11 +23,11 @@ This directory holds ready-to-use deployment assets for **flAPI**:
 
 ## OpenTofu / Terraform Modules
 
-Every module lives under `deploy/opentofu/<module>/`, accepts a shared core interface (`name`, `flapi_image`, `config_dir`, `remote_config_url`, `env_vars`, `enable_config_service`, `config_service_token`, `external_access_floor`, `extensions_offline`), and exports `endpoint_url`, `health_live_url`, and `mcp_url`.
+Every module lives under `deploy/opentofu/<module>/`, accepts a shared core interface (`name`, `flapi_image`, `config_dir`, `remote_config_url`, `env_vars`, `enable_config_service`, `config_service_token` [marked `sensitive = true`], `external_access_floor`, `extensions_offline`), and exports `endpoint_url`, `health_live_url`, and `mcp_url`.
 
 | Module | Platform | Highlights |
 |---|---|---|
-| [`opentofu/gcp-cloud-run/`](./opentofu/gcp-cloud-run/) | Google Cloud Run | GCS FUSE `/config` mount, dedicated SA, `/health/live` startup probe, optional DuckLake refresh job |
+| [`opentofu/gcp-cloud-run/`](./opentofu/gcp-cloud-run/) | Google Cloud Run | GCS FUSE `/config` mount, dedicated SA, `/health/live` startup & liveness probes, optional DuckLake refresh job |
 | [`opentofu/aws-ecs-fargate/`](./opentofu/aws-ecs-fargate/) | AWS ECS Fargate + ALB | Direct GHCR pull, S3 config bucket + IAM task role, HTTP/HTTPS ALB with `/health/live` check |
 | [`opentofu/azure-container-apps/`](./opentofu/azure-container-apps/) | Azure Container Apps | Log Analytics, Blob Storage config upload, `/health/live` liveness & `/health` readiness probes |
 | [`opentofu/hetzner-cloud/`](./opentofu/hetzner-cloud/) | Hetzner Cloud VPS | Firewall + `docker-ce` server with cloud-init Compose & optional Caddy automatic TLS |
@@ -38,9 +40,9 @@ Every module lives under `deploy/opentofu/<module>/`, accepts a shared core inte
 module "flapi" {
   source = "github.com/DataZooDE/flapi//deploy/opentofu/gcp-cloud-run?ref=main"
 
-  project_id = "my-gcp-project"
-  region     = "europe-west1"
-  config_dir = "./my-flapi-config"
+  project_id = "my-gcp-project"     # module-specific (GCP)
+  region     = "europe-west1"       # module-specific (GCP)
+  config_dir = "./my-flapi-config"  # shared across all 6 modules
 }
 ```
 
@@ -49,7 +51,24 @@ tofu init
 tofu apply
 ```
 
-> **Tip:** All modules default to `FLAPI_EXTENSIONS_OFFLINE=1`, `FLAPI_EXTERNAL_ACCESS_FLOOR=restricted`, and probe `/health/live` for liveness (never `/health`, which returns `503` while caches warm).
+### Connect Your Coding Agent (`mcp_url`)
+
+After `tofu apply` succeeds, copy the `mcp_url` output (`https://<your-service>/mcp`) straight into your coding agent (enable `mcp.auth` before exposing a public URL):
+
+- **Claude Code:**
+  ```bash
+  claude mcp add --transport http flapi "$(tofu output -raw mcp_url)"
+  ```
+- **OpenAI Codex (`~/.codex/config.toml`):** set `[mcp_servers.flapi]` with `url = "<mcp_url>"`.
+- **Google Antigravity (`~/.gemini/config/mcp_config.json`):** set `"mcpServers": { "flapi": { "url": "<mcp_url>" } }`.
+
+---
+
+## Operational Notes
+
+- **Health probes (`/health/live` vs `/health`):** Wire **startup and liveness** probes to `/health/live` (returns `200` as soon as the port listens, so cache warm-ups never cause restart loops). Wire **traffic readiness** probes (such as Azure Container Apps' readiness probe) to `/health` (returns `503` while caches warm or if an initial build fails, and `200` once ready for traffic).
+- **Offline extensions (`FLAPI_EXTENSIONS_OFFLINE=1`):** All modules default to `extensions_offline = true` and `external_access_floor = "restricted"`. With `FLAPI_EXTENSIONS_OFFLINE=1`, flAPI fails fast at startup if your config requires a DuckDB extension not shipped in the image. For BigQuery, set `flapi_image = "ghcr.io/datazoode/flapi:v26.12.20-runtime"` (or the matching release `-runtime` tag); for other extensions, pre-install them into a custom image layer with `flapi extensions install --config flapi.yaml` or set `extensions_offline = false`.
+- **DuckLake state on serverless Cloud Run:** Cloud Run containers have ephemeral local storage and scale to zero, so local DuckLake files do not survive cold starts. For cached endpoints on Cloud Run, store the catalog in a shared Postgres database (`ducklake.metadata-path: postgres:...`, password in `PGPASSWORD`) with Parquet files in GCS (`ducklake.data-path: gs://...`), run Cloud Run service replicas with `ducklake.read-only: true`, and set `enable_ducklake_refresh_job = true` to run the scheduled `flapi cache refresh --all` writer job. See [Serverless guide](../docs/guides/serverless.md).
 
 ---
 
