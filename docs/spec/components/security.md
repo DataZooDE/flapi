@@ -8,7 +8,7 @@ flAPI implements defense-in-depth security:
 1. **Authentication** - Verify identity (JWT, Basic, OIDC)
 2. **Authorization** - Check permissions (roles)
 3. **Input Validation** - Sanitize inputs (validators)
-4. **Output Escaping** - Prevent injection (Mustache braces)
+4. **Prepared-Statement Binding & Template Discipline** - Bind typed parameters via `duckdb_bind_*`; neither Mustache brace form escapes SQL quotes
 
 ## Architecture
 
@@ -38,7 +38,7 @@ graph TB
 
     subgraph "Execution Layer"
         STP[SQLTemplateProcessor]
-        Escape[Quote Escaping]
+        Bind[Prepared Binding / Quoting Discipline]
     end
 
     REQ --> AM
@@ -51,7 +51,7 @@ graph TB
     RV --> TypeVal
     RV --> PatternVal
     RV --> STP
-    STP --> Escape
+    STP --> Bind
 ```
 
 ## Authentication
@@ -85,20 +85,12 @@ auth:
   enabled: true
   type: bearer            # or jwt
   jwt-secret: '{{env.JWT_SECRET}}'
-  jwt-issuer: my-app
+  jwt-issuer: my-app      # default "flapi"; set "" to disable issuer check
+  allowed-audiences: [my-api]
+  require-exp: true       # default false; reject tokens missing exp
 ```
 
-**Token validation:**
-```cpp
-bool validateJWT(const std::string& token) {
-    auto decoded = jwt::decode(token);
-    auto verifier = jwt::verify()
-        .allow_algorithm(jwt::algorithm::hs256{jwt_secret_})
-        .with_issuer(jwt_issuer_);
-    verifier.verify(decoded);
-    return true;
-}
-```
+**Token validation:** Both REST (`AuthMiddleware`) and MCP (`MCPAuthHandler`) share the same Basic, Bearer, and OIDC verification helpers in `src/auth_middleware.cpp`, so MCP Basic also runs constant-time dummy PBKDF2 work on unknown usernames, and Bearer validation enforces `jwt-issuer` (default `"flapi"`), `allowed-audiences`, and optional `require-exp` identically across protocols.
 
 **Expected header:**
 ```
@@ -166,12 +158,12 @@ A placeholder still present after substitution is a startup error naming the key
 
 **OIDC components:**
 - `OIDCDiscoveryClient` - Fetches `.well-known/openid-configuration`
-- `OIDCJWKSManager` - Caches and refreshes JWKS keys: RSA, and EC on P-256 / P-384 (`ParseJWKS`)
+- `OIDCJWKSManager` - Caches and refreshes JWKS keys: RSA, and EC on P-256 / P-384 (`ParseJWKS`), with `jwks-cooldown-seconds` (default `30`) throttling repeated refreshes on unknown `kid` misses and preserving `Status::Mismatch` diagnostics when a refresh fails
 - `VerifyJwsSignature` / `JwsAlgorithm` - the explicit `alg` allowlist (RS256, RS384, RS512, ES256,
   ES384). `OIDCAuthHandler::validateToken` checks `alg` against it before looking up the `kid`
-  (so `none` and HS* never reach a key), then checks that the key fits the `alg`
-  (`JWKSKey::algorithmMismatch`), then verifies. ECDSA signatures are the JWS `r||s` form only.
-- `OIDCProviderPresets` - Pre-configured settings for Google, Microsoft, etc.
+  (so `none` and HS* never reach a key), checks that the key fits the `alg`
+  (`JWKSKey::algorithmMismatch`), enforces temporal claims (`exp`, `nbf`, and future `iat` within `clock-skew-seconds`), rejects empty `sub`, and falls back to `sub` when `username-claim` is empty. ECDSA signatures are the JWS `r||s` form only.
+- `OIDCProviderPresets` - Pre-configured settings for Google, Microsoft (`azure`, `azure-ad`, `entra`), Keycloak, Auth0, Okta (with `github` deprecated and warned at load).
 
 ### AWS Secrets Manager Integration
 
@@ -186,9 +178,14 @@ auth:
 Loads Basic-auth users (`{"auth":[{username, password, roles}]}`) from AWS Secrets Manager at startup
 (`AuthMiddleware::initializeAwsSecretsManager` -> `AwsHelper::loadUsers`, `src/auth_middleware.cpp`).
 
-- **Where the users live.** Parsed once into `AwsHelper`'s map, keyed by `secret-name`, behind a mutex. They
+- **Where the users live & rotation.** Parsed into `AwsHelper`'s in-memory map, keyed by `secret-name`, behind `secrets_mutex_`. They
   used to be a table `auth_<name>` in the main DuckDB, readable by every SQL template and listed by the
-  schema API (#254). A secret shared by several endpoints is fetched once; there is no refresh until restart.
+  schema API (#254). A secret shared by several endpoints is fetched once. Secrets support periodic background
+  rotation via `from-aws-secretmanager.refresh` (e.g. `5m`), on-demand refresh via
+  `POST /api/v1/_config/auth/secrets/refresh`, and runtime endpoint changes via
+  `AuthMiddleware::onEndpointsChanged()` (`#257`): updated secrets invalidate cached PBKDF2 verifications,
+  removed/modified secrets are evicted from `AwsHelper::_users` and `_dummy_hashes`, and transient AWS
+  failures retain the previous user list.
 - **Credentials.** `secret-id`/`secret-key` become an `Aws::Auth::SimpleAWSCredentialsProvider`; with neither,
   `DefaultAWSCredentialsProviderChain`. No DuckDB secret and no SQL are involved, so nothing has to be quoted.
   A legacy `init:` runs in `OpenPrivateDuckDb` (`src/vfs_adapter.cpp`: an in-memory instance of its own,
@@ -200,8 +197,8 @@ Loads Basic-auth users (`{"auth":[{username, password, roles}]}`) from AWS Secre
   command as the flAPI user. Whoever can write those files chooses the identity that fetches the user list.
 - **Endpoint and region.** `AwsHelper::resolveEndpointOverride` (`AWS_ENDPOINT_URL_SECRETS_MANAGER` only - not the
   generic `AWS_ENDPOINT_URL`, often MinIO - unless `AWS_IGNORE_CONFIGURED_ENDPOINT_URLS`);
-  `AwsHelper::checkEndpointOverride` refuses plain http to a non-loopback host unless
-  `FLAPI_ALLOW_INSECURE_SECRETS_ENDPOINT` is set, and an active override is a startup warning: that endpoint
+  `AwsHelper::checkEndpointOverride` validates authority boundaries (`/?#`) and rejects leading whitespace
+  or plain `http://` to a non-loopback host unless `FLAPI_ALLOW_INSECURE_SECRETS_ENDPOINT` is set, and an active override is a startup warning: that endpoint
   decides who can log in. `AwsHelper::resolveRegion`: config, `AWS_REGION`, `AWS_DEFAULT_REGION`, the profile's
   region. The client does not probe instance metadata for a region.
 - **Only basic, and consistent.** Only enabled `type: basic` blocks fetch. Blocks sharing a `secret-name` must
@@ -328,9 +325,11 @@ until the request is complete; `FlapiCorsMiddleware` then sets Allow-Origin, All
 (configured list, else the requested headers echoed, else `*` plus `Authorization, Content-Type,
 X-Config-Token, Mcp-Session-Id` when auth is on), `Access-Control-Max-Age: 600` and `Vary: Origin`.
 
-The auditor names REST endpoints with their method (`endpoint GET /orders`) and reports
-`AUTH_EMPTY_JWT_SECRET` for the global block, an endpoint and `mcp.auth`: authentication fails closed and
-every token is refused.
+The auditor names REST endpoints with their method (`endpoint GET /orders`) and reports:
+- `AUTH_EMPTY_JWT_SECRET` for the global block, an endpoint, and `mcp.auth` (authentication fails closed)
+- `MCP_TOOL_NO_ALLOWED_ROLES` when `mcp.auth.enabled: true` and an MCP tool omits `allowed-roles` (fails closed with 403)
+- `MCP_UNAUTHENTICATED_TOOLS` when `mcp.auth.enabled: false` and MCP tools are exposed
+- `MCP_BYPASSES_REST_AUTH_ROLES` when `mcp.auth.enabled: false` and an MCP tool exposes an endpoint whose REST `auth.roles` are non-empty
 
 ## Input Validation
 
@@ -578,13 +577,14 @@ See [observability.md](./observability.md) for the mechanism and
 
 ## Rate Limiting
 
-`RateLimitMiddleware` (src/rate_limit_middleware.cpp) prevents abuse:
+`RateLimitMiddleware` (`src/rate_limit_middleware.cpp`) runs **after** `AuthMiddleware` in `FlapiApp` (`#281`), so `key: user` and `key: user-or-ip` buckets key on verified authenticated principals (rotating valid tokens for the same user share one bucket; forged headers fall back to IP/anonymous rather than minting buckets). When `user` or `user-or-ip` is configured, a **10× pre-auth per-IP backstop** runs before auth verification so unauthenticated floods cannot exhaust PBKDF2/OIDC verification resources. Client IP resolution honors `http.trusted-proxies`.
 
 ```yaml
 rate_limit:
   enabled: true
   max: 100               # Max requests
   interval: 60           # Per minute
+  key: user-or-ip        # ip | user | user-or-ip
 ```
 
 **Per-endpoint override:**
@@ -626,10 +626,17 @@ abort startup, built-in routes (`/health`, `/mcp`, `/api/v1/_config`) cannot be 
 prefix-scoped credentials for flAPI; write access only through your normal review pipeline; object versioning.
 S3 credentials are kept as a redacted DuckDB secret (`zz_flapi_s3`), not as `s3_*` settings that SQL could read back.
 
-### External access for templates (`duckdb-hardening`, #253)
+### External access for templates (`duckdb-hardening`, #253, #262, #266)
 
 A remote config's templates run with **external access off** by default (`duckdb-hardening.external-access: auto`
 = `restricted` when `--config` is remote; [CONFIG_REFERENCE § 2.4.1](../../CONFIG_REFERENCE.md#241-duckdb-hardening-duckdb-hardening)).
+An operator can enforce a process-wide minimum floor via `--external-access-floor restricted` or
+`FLAPI_EXTERNAL_ACCESS_FLOOR=restricted` (`#262`, applied to both the server and `flapi cache refresh`),
+so `flapi.yaml` cannot downgrade the mode to `full`. Under `restricted`, any `http://` or `https://` URL
+carrying RFC 3986 userinfo (`user:pass@host`) in `--config`, `template.path`, `ducklake.data-path`,
+`allowed-directories`, or `allowed-paths` is refused at startup and `--validate-config` (`#266`), and
+`duckdb.allow-unsigned-extensions: true` (the default for custom/third-party extensions) emits a warning
+(set `false` to disallow unsigned extensions).
 `DatabaseManager::applyExternalAccessPolicy` (`src/database_manager.cpp`) runs last in startup, from `main()` before
 the APIServer is built:
 
@@ -656,8 +663,10 @@ flowchart LR
   `VACUUM`/`ANALYZE`, session-scoped `SET`/`RESET`; `EXPLAIN` and `PREPARE` are judged by the statement they wrap.
   Refused: `PRAGMA` (`IMPORT DATABASE` is `PRAGMA import_database`, which executes `<dir>/schema.sql` - a template
   could `COPY` one into an allowed directory first), `EXPORT`, `ATTACH`/`DETACH`, `COPY FROM DATABASE`,
-  `INSTALL`/`LOAD`/`UPDATE EXTENSIONS`, `CREATE`/`DROP SECRET`, `SET`/`RESET GLOBAL` and a bare `SET` that resolves to
-  the global scope (the lock checks the setting's name, not the scope). Unparsable SQL is refused. A denylist gated on
+  `INSTALL`/`LOAD`/`UPDATE EXTENSIONS`, `CREATE`/`DROP SECRET`, `SET`/`RESET GLOBAL`, a bare `SET` that resolves to
+  the global scope (the lock checks the setting's name, not the scope), `SET VARIABLE`/`EXECUTE` bypasses, and
+  `write_log(...)` calls anywhere in the AST (walked across queries, `COPY` options, `CREATE TABLE`/`INDEX`/`SCHEMA`/`TYPE`,
+  `MACRO` default parameters, and `ALTER` statements so templates cannot spoof `duckdb http` log lines). Unparsable SQL is refused. A denylist gated on
   keywords was the first version; `EXPLAIN ANALYZE CREATE SECRET ...` walked past it. DuckDB still downloads from its
   official repositories with external access off, and a temporary secret is shared by the whole instance: measured
   before the fix, a template's `CREATE SECRET (TYPE s3, ENDPOINT '<host>', SCOPE 's3://<config bucket>/')` sent the
@@ -672,8 +681,9 @@ Known limits: allowed directories and paths are writable (a template can `COPY` 
 `flapi.yaml` included, so a local config can be switched to `full` for the next start - `template.path` or the DuckLake
 `data-path`, and with a remote config into its own bucket prefix with flAPI's credentials; as root, the CA bundle too);
 HTTP redirects are followed without re-checking the allow list (`duckdb/src/main/http/http_util.cpp:196-204` checks
-the request URL, `follow_location` defaults to true), so an allowed http(s) origin must not redirect; the mode is
-chosen by whoever writes `flapi.yaml`; connection `init` SQL and the `duckdb:` settings run before the policy.
+the request URL, `follow_location` defaults to true), so an allowed http(s) origin must not redirect; without
+`--external-access-floor` / `FLAPI_EXTERNAL_ACCESS_FLOOR`, the mode is chosen by whoever writes `flapi.yaml`;
+connection `init` SQL and the `duckdb:` settings run before the policy.
 
 ## Security Best Practices
 

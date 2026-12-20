@@ -1260,3 +1260,86 @@ TEST_CASE("ExtendedYamlParser: spaced env references are substituted and whiteli
         REQUIRE(result.node["sql"].Scalar() == "SELECT '{{{ env.OTHER_VAR }}}'");
     }
 }
+
+TEST_CASE("ExtendedYamlParser: findDollarEnvVarWarnings handles comments, quotes, and deduplication",
+          "[extended_yaml_parser][env-warnings]") {
+    SECTION("full-line and trailing inline comments are skipped") {
+        const std::string yaml =
+            "# ${FULL_LINE_VAR}\n"
+            "  # ${INDENTED_COMMENT_VAR}\n"
+            "host: localhost # trailing comment ${INLINE_VAR}\n"
+            "port: 5432\t# tab before comment ${TAB_INLINE_VAR}\n";
+        const auto warnings = ExtendedYamlParser::findDollarEnvVarWarnings(yaml);
+        REQUIRE(warnings.empty());
+    }
+
+    SECTION("quoted strings containing '#' still trigger warnings for ${VAR}") {
+        const std::string yaml =
+            "single: 'prefix # ${SINGLE_Q_VAR}'\n"
+            "double: \"prefix # ${DOUBLE_Q_VAR}\"\n"
+            "mixed1: \"it's # ${MIXED_SINGLE_IN_DOUBLE}\"\n"
+            "mixed2: 'say \"hi\" # ${MIXED_DOUBLE_IN_SINGLE}'\n"
+            "fragment: https://example.com/#${NO_SPACE_HASH_VAR}\n";
+        const auto warnings = ExtendedYamlParser::findDollarEnvVarWarnings(yaml);
+        REQUIRE(warnings.size() == 5);
+        REQUIRE(warnings[0].find("SINGLE_Q_VAR") != std::string::npos);
+        REQUIRE(warnings[0].find("{{env.SINGLE_Q_VAR}}") != std::string::npos);
+        REQUIRE(warnings[1].find("DOUBLE_Q_VAR") != std::string::npos);
+        REQUIRE(warnings[2].find("MIXED_SINGLE_IN_DOUBLE") != std::string::npos);
+        REQUIRE(warnings[3].find("MIXED_DOUBLE_IN_SINGLE") != std::string::npos);
+        REQUIRE(warnings[4].find("NO_SPACE_HASH_VAR") != std::string::npos);
+    }
+
+    SECTION("bare $VAR and valid {{env.VAR}} do not produce warnings") {
+        const std::string yaml =
+            "bare: $BARE_VAR\n"
+            "valid: '{{env.VALID_VAR}}'\n"
+            "spaced: '{{ env.VALID_SPACED }}'\n"
+            "price: $100\n";
+        const auto warnings = ExtendedYamlParser::findDollarEnvVarWarnings(yaml);
+        REQUIRE(warnings.empty());
+    }
+
+    SECTION("multiple occurrences across lines are deduplicated in first-seen order") {
+        const std::string yaml =
+            "a: ${FIRST_VAR}\n"
+            "b: ${SECOND_VAR}\n"
+            "c: ${FIRST_VAR}\n"
+            "d: '${SECOND_VAR}' # ${IGNORED_VAR}\n"
+            "e: ${THIRD_VAR}\n";
+        const auto warnings = ExtendedYamlParser::findDollarEnvVarWarnings(yaml);
+        REQUIRE(warnings.size() == 3);
+        REQUIRE(warnings[0].find("${FIRST_VAR}") != std::string::npos);
+        REQUIRE(warnings[1].find("${SECOND_VAR}") != std::string::npos);
+        REQUIRE(warnings[2].find("${THIRD_VAR}") != std::string::npos);
+    }
+
+    SECTION("block scalar lines starting with '#' are content, not comments") {
+        const std::string yaml =
+            "script: |\n"
+            "  # ${BLOCK_SCALAR_VAR}\n";
+        const auto warnings = ExtendedYamlParser::findDollarEnvVarWarnings(yaml);
+        REQUIRE(warnings.size() == 1);
+        REQUIRE(warnings[0].find("BLOCK_SCALAR_VAR") != std::string::npos);
+    }
+
+    SECTION("substituteEnvironmentVariables records and deduplicates dollar warnings") {
+        ExtendedYamlParser::IncludeConfig cfg;
+        cfg.allow_environment_variables = false;
+        ExtendedYamlParser disabled_parser(cfg);
+
+        const std::string yaml =
+            "host: ${DB_HOST}\n"
+            "pass: ${DB_PASS}\n"
+            "host_again: ${DB_HOST}\n";
+        REQUIRE(disabled_parser.substituteEnvironmentVariables(yaml) == yaml);
+
+        cfg.allow_environment_variables = true;
+        ExtendedYamlParser enabled_parser(cfg);
+        auto result = enabled_parser.parseString(yaml, "/tmp");
+        REQUIRE(result.success);
+        REQUIRE(result.warnings.size() == 2);
+        REQUIRE(result.warnings[0].find("DB_HOST") != std::string::npos);
+        REQUIRE(result.warnings[1].find("DB_PASS") != std::string::npos);
+    }
+}

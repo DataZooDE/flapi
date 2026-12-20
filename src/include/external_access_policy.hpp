@@ -14,6 +14,26 @@ namespace flapi {
 bool ExternalAccessRestricted();
 void SetExternalAccessRestricted(bool restricted);
 
+// Operator-side minimum external-access policy (#262).
+// Set from --external-access-floor or FLAPI_EXTERNAL_ACCESS_FLOOR; flapi.yaml cannot
+// lower it (`restricted` > `full`).
+enum class ExternalAccessFloor { None, Full, Restricted };
+
+// Parse "full" or "restricted" (empty/unknown -> nullopt).
+std::optional<ExternalAccessFloor> ParseExternalAccessFloor(const std::string& value);
+const char* ExternalAccessFloorName(ExternalAccessFloor floor);
+
+// Explicit process-wide override (used by main() after CLI > env resolution).
+// Passing std::nullopt clears the override so CurrentExternalAccessFloor() falls
+// back to FLAPI_EXTERNAL_ACCESS_FLOOR.
+void SetExternalAccessFloorOverride(std::optional<ExternalAccessFloor> floor);
+bool HasExternalAccessFloorOverride();
+
+// Returns the active floor: explicit override if set, otherwise parsed from
+// FLAPI_EXTERNAL_ACCESS_FLOOR (ExternalAccessFloor::None if unset/empty).
+// Throws std::invalid_argument if FLAPI_EXTERNAL_ACCESS_FLOOR is non-empty and invalid.
+ExternalAccessFloor CurrentExternalAccessFloor();
+
 // The statement flAPI refuses in a template while external access is restricted, as
 // "INSTALL", "LOAD", "CREATE SECRET", ... - or nullopt when there is none.
 //

@@ -544,3 +544,113 @@ class TestSessionMaintenance:
 
             # Should have session header in response
             assert 'Mcp-Session-Id' in response.headers or response.status_code == 200
+
+
+@pytest.mark.standalone_server
+class TestCompletionEnumCounts:
+    """completion/complete total must count matching enum values, including past the 50-item cap (#282)."""
+
+    def test_completion_total_counts_only_matching_and_beyond_cap(self, tmp_path):
+        import os
+        import subprocess
+        import time
+        from otel_helpers import flapi_binary, free_port
+
+        sqls = tmp_path / "sqls"
+        sqls.mkdir()
+        (sqls / "enum_tool.sql").write_text("SELECT '{{{ params.color }}}' AS c, '{{{ params.item }}}' AS i\n")
+
+        big_enum = [f"item_{i:02d}" for i in range(60)] + ["other_1", "other_2", "other_3", "other_4", "other_5"]
+        big_enum_yaml = "\n".join(f"          - {v}" for v in big_enum)
+        (sqls / "enum_tool.yaml").write_text(f"""\
+template-source: enum_tool.sql
+connection: [inmem]
+mcp-tool:
+  name: enum_tool
+  description: Tool with enum parameters for completion tests
+request:
+  - field-name: color
+    field-in: query
+    required: false
+    validators:
+      - type: enum
+        allowedValues: [alpha, beta, gamma, delta, epsilon]
+  - field-name: item
+    field-in: query
+    required: false
+    validators:
+      - type: enum
+        allowedValues:
+{big_enum_yaml}
+""")
+        port = free_port()
+        cfg = tmp_path / "flapi.yaml"
+        cfg.write_text(f"""\
+project-name: completion-enum-test
+project-description: completion total count test
+http-port: {port}
+template:
+  path: ./sqls
+connections:
+  inmem:
+    properties:
+      database: ':memory:'
+mcp:
+  enabled: true
+""")
+        log_path = tmp_path / "server.log"
+        log_f = open(log_path, "w")
+        proc = subprocess.Popen(
+            [flapi_binary(), "-c", str(cfg), "--no-telemetry"],
+            cwd=str(tmp_path),
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+        )
+        base = f"http://127.0.0.1:{port}"
+        try:
+            for _ in range(60):
+                if proc.poll() is not None:
+                    pytest.fail(f"flapi exited early: {log_path.read_text()}")
+                try:
+                    if requests.get(f"{base}/mcp/health", timeout=1).status_code < 500:
+                        break
+                except requests.RequestException:
+                    time.sleep(0.2)
+
+            def complete(argument: str, prefix: str) -> dict:
+                r = requests.post(
+                    f"{base}/mcp/jsonrpc",
+                    headers={"Content-Type": "application/json"},
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": "cmp",
+                        "method": "completion/complete",
+                        "params": {"ref": "enum_tool", "argument": argument, "value": prefix},
+                    },
+                    timeout=10,
+                )
+                assert r.status_code == 200, r.text
+                return r.json()["result"]["completion"]
+
+            # 1 of 5 matches
+            c1 = complete("color", "a")
+            assert c1["values"] == ["alpha"], c1
+            assert c1["total"] == 1, c1
+            assert c1["hasMore"] is False, c1
+
+            # 0 of 5 matches
+            c0 = complete("color", "zzz")
+            assert c0["values"] == [], c0
+            assert c0["total"] == 0, c0
+            assert c0["hasMore"] is False, c0
+
+            # 60 of 65 match "item_", capped at 50 values, hasMore=True, total=60
+            c60 = complete("item", "item_")
+            assert len(c60["values"]) == 50, len(c60["values"])
+            assert c60["hasMore"] is True, c60
+            assert c60["total"] == 60, c60
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=10)
+            log_f.close()

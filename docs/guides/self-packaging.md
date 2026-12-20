@@ -59,9 +59,25 @@ sha256sum a b   # identical
 ```
 
 **12-factor env vars.** `FLAPI_CONFIG` falls back for `-c` /
-`--config`; `FLAPI_LOG_LEVEL` falls back for `--log-level`. CLI
-flag wins over env var wins over built-in default. Invalid log
-levels exit non-zero with a single-line error.
+`--config`; `FLAPI_LOG_LEVEL` falls back for `--log-level`;
+`FLAPI_EXTERNAL_ACCESS_FLOOR` falls back for `--external-access-floor`
+(`restricted` or `full`, enforcing a minimum hardening floor that the bundled
+config cannot downgrade). CLI flag wins over env var wins over built-in
+default. Invalid log levels or floor values exit non-zero with a single-line
+error.
+
+**Bundling extensions (`--with-extensions`).** Pass `--with-extensions` to
+`flapi pack` to install the config's DuckDB extensions (defaults, core,
+community, and HTTP(S) URL repositories such as `INSTALL 'erpl' FROM
+'http://...'`) for the host platform and embed them under `.flapi/extensions/`.
+At runtime the packed binary extracts them once to
+`$TMPDIR/flapi-extensions/ext-<hash>/` and runs offline (`FLAPI_EXTENSIONS_OFFLINE=0`
+overrides).
+
+**Dashboards and UI assets.** `flapi pack` automatically bundles `dashboards/`
+and any configured `dashboards.ui-assets-dir` (including an external directory
+outside `--in`, mapped under `ui-assets/` in the archive), applying the same
+secret and symlink refusals. See [MCP Apps & Dashboards](./mcp-apps.md).
 
 **macOS notes.** The reserved-segment size is 16 MiB by default
 (knob `FLAPI_RESERVED_BUNDLE_MIB` at CMake configure time);

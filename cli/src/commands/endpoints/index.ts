@@ -10,6 +10,8 @@ import { validateEndpointConfig, reloadEndpointConfig, reloadEndpointFile } from
 import { registerWizardCommand } from './wizard';
 import chalk from 'chalk';
 import * as fs from 'node:fs/promises';
+import * as nodePath from 'node:path';
+import { dump as dumpYaml } from 'js-yaml';
 
 export function registerEndpointCommands(program: Command, ctx: CliContext) {
   const endpoints = program
@@ -106,13 +108,40 @@ export function registerEndpointCommands(program: Command, ctx: CliContext) {
     endpoints
       .command('create')
       .description('Create a new endpoint')
+      .option('--allow-missing-template', 'Create endpoint even if its SQL template file does not exist yet')
   )
-    .action(async (options: { file?: string; stdin?: boolean }) => {
+    .action(async (options: { file?: string; stdin?: boolean; allowMissingTemplate?: boolean }) => {
       const spinner = Console.spinner('Creating endpoint...');
       try {
         const payload = await resolvePayload(options);
-        await ctx.client.post('/api/v1/_config/endpoints', payload);
+        let requestBody: unknown = payload;
+        let headers: Record<string, string> | undefined;
+        if (options.file && ['.yaml', '.yml'].includes(nodePath.extname(options.file).toLowerCase())) {
+          requestBody = await fs.readFile(nodePath.resolve(options.file), 'utf-8');
+          headers = { 'Content-Type': 'application/yaml' };
+        }
+        const response = await ctx.client.post('/api/v1/_config/endpoints', requestBody, headers ? { headers } : undefined);
+        const warnings: string[] = Array.isArray(response.data?.warnings) ? response.data.warnings : [];
+        const missingWarning = warnings.find((w) => w.includes('Template file does not exist'));
+        if (missingWarning && !options.allowMissingTemplate) {
+          const createdPath = response.data?.['url-path'] ?? response.data?.slug ?? response.data?.endpoint;
+          const createdMethod = typeof (payload as Record<string, unknown>)?.method === 'string'
+            ? String((payload as Record<string, unknown>).method)
+            : undefined;
+          if (createdPath) {
+            try {
+              await ctx.client.delete(buildEndpointUrl(String(createdPath), '', createdMethod));
+            } catch (rollbackError) {
+              const detail = rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
+              throw new Error(`${missingWarning} (rollback DELETE also failed: ${detail})`);
+            }
+          }
+          throw new Error(missingWarning);
+        }
         spinner.succeed(chalk.green('✓ Endpoint created successfully'));
+        if (warnings.length > 0) {
+          warnings.forEach((w) => Console.warn(w));
+        }
       } catch (error) {
         spinner.fail(chalk.red('✗ Failed to create endpoint'));
         handleError(error, ctx.config);
@@ -130,8 +159,14 @@ export function registerEndpointCommands(program: Command, ctx: CliContext) {
       const spinner = Console.spinner(`Updating endpoint ${path}...`);
       try {
         const payload = await resolvePayload(options);
+        let requestBody: unknown = payload;
+        let headers: Record<string, string> | undefined;
+        if (options.file && ['.yaml', '.yml'].includes(nodePath.extname(options.file).toLowerCase())) {
+          requestBody = await fs.readFile(nodePath.resolve(options.file), 'utf-8');
+          headers = { 'Content-Type': 'application/yaml' };
+        }
         const endpointUrl = buildEndpointUrl(path, '', options.method);
-        await ctx.client.put(endpointUrl, payload);
+        await ctx.client.put(endpointUrl, requestBody, headers ? { headers } : undefined);
         spinner.succeed(chalk.green(`✓ Endpoint ${path} updated successfully`));
       } catch (error) {
         spinner.fail(chalk.red(`✗ Failed to update endpoint ${path}`));
@@ -147,7 +182,7 @@ export function registerEndpointCommands(program: Command, ctx: CliContext) {
     .option('--force', 'Skip confirmation prompt')
     .action(async (path: string, options: { method?: string; force?: boolean }) => {
       if (!options.force && !ctx.config.yes) {
-        Console.warn(`Use --force or --yes to delete endpoint ${path}`);
+        Console.error(`Use --force or --yes to delete endpoint ${path}`);
         process.exitCode = 1;
         return;
       }
@@ -171,40 +206,66 @@ export function registerEndpointCommands(program: Command, ctx: CliContext) {
     .option('--method <method>', 'HTTP method, when several endpoints share the path (GET + POST /orders)')
     .option('--output <format>', 'Output format: json or table')
     .action(async (path: string, options: { file?: string; method?: string; output?: 'json' | 'table' }) => {
-      const spinner = Console.spinner(`Validating endpoint ${path}...`);
+      const resolved = applyOutputOverride(ctx.config, options.output);
+      const isJsonOutput = resolved.output === 'json';
+      const spinner = isJsonOutput ? undefined : Console.spinner(`Validating endpoint ${path}...`);
       try {
-        let yamlContent: string;
-        
-        if (options.file) {
+        let yamlContent = '';
+
+        if (options.file && options.file !== '-') {
           // Read YAML content from file
           yamlContent = await fs.readFile(options.file, 'utf-8');
-        } else {
-          // Read from stdin
+        } else if (options.file === '-') {
           yamlContent = await new Promise((resolve) => {
             const chunks: Buffer[] = [];
             process.stdin.on('data', (chunk) => chunks.push(chunk));
             process.stdin.on('end', () => resolve(Buffer.concat(chunks).toString('utf-8')));
           });
+        } else {
+          if (!process.stdin.isTTY) {
+            yamlContent = await new Promise((resolve) => {
+              const chunks: Buffer[] = [];
+              process.stdin.on('data', (chunk) => chunks.push(chunk));
+              process.stdin.on('end', () => resolve(Buffer.concat(chunks).toString('utf-8')));
+            });
+          }
+          if (yamlContent.trim().length === 0) {
+            // Without --file and with empty/TTY stdin, fetch the live endpoint configuration
+            const endpointUrl = buildEndpointUrl(path, '', options.method);
+            const epRes = await ctx.client.get(endpointUrl);
+            yamlContent = dumpYaml(epRes.data);
+          }
         }
 
         if (yamlContent.trim().length === 0) {
           // Answered "valid: false" with no errors at all before.
-          spinner.fail(chalk.red(`✗ Endpoint ${path} is invalid`));
+          spinner?.fail(chalk.red(`✗ Endpoint ${path} is invalid`));
           Console.error('No YAML given: pass --file <path> or pipe the YAML on stdin');
+          if (isJsonOutput) {
+            renderJson({ valid: false, errors: ['No YAML given: pass --file <path> or pipe the YAML on stdin'], warnings: [] });
+          }
           process.exitCode = 1;
           return;
         }
 
         const result = await validateEndpointConfig(ctx.client, path, yamlContent, options.method);
-        
+
+        if (isJsonOutput) {
+          renderJson(result);
+          if (!result.valid) {
+            process.exitCode = 1;
+          }
+          return;
+        }
+
         if (result.valid) {
-          spinner.succeed(chalk.green(`✓ Endpoint ${path} is valid`));
+          spinner?.succeed(chalk.green(`✓ Endpoint ${path} is valid`));
           if (result.warnings.length > 0) {
             Console.warn('Warnings:');
             result.warnings.forEach(w => Console.warn(`  - ${w}`));
           }
         } else {
-          spinner.fail(chalk.red(`✗ Endpoint ${path} is invalid`));
+          spinner?.fail(chalk.red(`✗ Endpoint ${path} is invalid`));
           Console.error('Errors:');
           result.errors.forEach(e => Console.error(`  - ${e}`));
           if (result.warnings.length > 0) {
@@ -213,13 +274,8 @@ export function registerEndpointCommands(program: Command, ctx: CliContext) {
           }
           process.exitCode = 1;
         }
-
-        const resolved = applyOutputOverride(ctx.config, options.output);
-        if (resolved.output === 'json') {
-          renderJson(result);
-        }
       } catch (error) {
-        spinner.fail(chalk.red(`✗ Failed to validate endpoint ${path}`));
+        spinner?.fail(chalk.red(`✗ Failed to validate endpoint ${path}`));
         handleError(error, ctx.config);
         process.exitCode = 1;
       }

@@ -26,6 +26,7 @@
 #include "open_api_doc_generator.hpp"
 #include "open_api_page.hpp"
 #include "swagger_ui_assets.hpp"
+#include "dashboard_app_handler.hpp"
 #include "rate_limit_middleware.hpp"
 #include "mcp_session_manager.hpp"
 #include "mcp_client_capabilities.hpp"
@@ -115,13 +116,18 @@ APIServer::APIServer(std::shared_ptr<ConfigManager> cm,
     }
     if (mcpRouteHandlers) {
         mcpRouteHandlers->setCallAuthorizer(std::move(host.authorize_mcp_call), host.host_authorizes_mcp_calls);
+        mcpRouteHandlers->setCallFinished(std::move(host.mcp_call_finished));
+        mcpRouteHandlers->setAuthFailed(std::move(host.mcp_auth_failed));
         mcpRouteHandlers->setPublicToolError(std::move(host.public_tool_error));
         mcpRouteHandlers->setTaskHooks(std::move(host.mcp_task_hooks));
         mcpRouteHandlers->setListFilter(std::move(host.mcp_list_filter));
-    } else if (host.authorize_mcp_call || host.mcp_list_filter) {
-        // The host asked to decide every MCP call or listing; without the handlers there are none to decide.
+    } else if (host.authorize_mcp_call || host.mcp_list_filter || host.mcp_call_finished || host.mcp_auth_failed) {
+        // The host asked to decide or audit MCP calls or listings; without the handlers there are none.
         throw std::runtime_error(std::string("the MCP route handlers did not initialize, so the host's MCP ")
-                                 + (host.authorize_mcp_call ? "call authorizer" : "list filter") + " cannot be installed");
+                                 + (host.authorize_mcp_call ? "call authorizer"
+                                    : host.mcp_list_filter ? "list filter"
+                                    : "audit hook")
+                                 + " cannot be installed");
     }
 
     CROW_LOG_INFO << "APIServer MCP Route Handlers status: " << (mcpRouteHandlers ? "initialized" : "failed to initialize");
@@ -147,6 +153,28 @@ void APIServer::createApp()
     app.get_middleware<RequestContextMiddleware>().setConfigManager(configManager);
     app.get_middleware<RateLimitMiddleware>().setConfig(configManager);
     app.get_middleware<AuthMiddleware>().initialize(configManager, dbManager);
+    app.get_middleware<AuthMiddleware>().setRateLimiter(&app.get_middleware<RateLimitMiddleware>());
+    if (configService) {
+        configService->setAuthSecretsRefreshCallback([this]() {
+            const SecretsRefreshReport report = app.get_middleware<AuthMiddleware>().refreshSecretsNow();
+            crow::json::wvalue body;
+            body["success"] = (report.failed == 0);
+            body["refreshed"] = static_cast<std::uint64_t>(report.refreshed);
+            body["updated"] = static_cast<std::uint64_t>(report.updated);
+            body["failed"] = static_cast<std::uint64_t>(report.failed);
+            auto secrets_list = crow::json::wvalue::list();
+            for (const auto& s : report.secrets) {
+                secrets_list.push_back(s);
+            }
+            body["secrets"] = std::move(secrets_list);
+            auto failed_list = crow::json::wvalue::list();
+            for (const auto& s : report.failed_secrets) {
+                failed_list.push_back(s);
+            }
+            body["failed_secrets"] = std::move(failed_list);
+            return body;
+        });
+    }
 }
 
 void APIServer::setupRoutes(const std::function<void(FlapiApp&)>& host_routes, bool service_routes) {
@@ -259,6 +287,36 @@ void APIServer::setupRoutes(const std::function<void(FlapiApp&)>& host_routes, b
         });
 
     }
+
+    // Dashboard MCP App static assets (/ui-assets/<version>/<asset_path>), registered
+    // BEFORE the catch-all /<path> route so assets always resolve safely.
+    CROW_ROUTE(app, "/ui-assets/<path>")
+        .methods("GET"_method)
+        ([this](const std::string& rel_path) {
+            const auto slash = rel_path.find('/');
+            if (slash == std::string::npos || slash == 0 || slash + 1 >= rel_path.size()) {
+                return crow::response(404);
+            }
+            const std::string req_version = rel_path.substr(0, slash);
+            const std::string asset_path = rel_path.substr(slash + 1);
+            const auto& dash_cfg = configManager->getDashboardsGlobalConfig();
+            if (dash_cfg.ui_assets_dir.empty() || dash_cfg.ui_assets_version.empty()) {
+                return crow::response(404);
+            }
+            auto provider = FileProviderFactory::CreateProvider(dash_cfg.ui_assets_dir);
+            const auto asset = DashboardAppHandler::resolveAsset(
+                dash_cfg.ui_assets_dir, dash_cfg.ui_assets_version, req_version, asset_path, *provider);
+            if (!asset.found) {
+                return crow::response(404);
+            }
+            crow::response res(200);
+            res.set_header("Content-Type", asset.content_type);
+            res.set_header("Cache-Control", "public, max-age=31536000, immutable");
+            res.set_header("X-Content-Type-Options", "nosniff");
+            res.set_header("Content-Security-Policy", "default-src 'none'; sandbox");
+            res.body = std::move(asset.body);
+            return res;
+        });
 
     // Register MCP routes BEFORE the catch-all route
     // This ensures /mcp/jsonrpc matches before the catch-all /<path> route
@@ -1182,6 +1240,10 @@ void APIServer::stop() {
             }
         }
         heartbeatWorker->stop();
+        if (mcpRouteHandlers) {
+            mcpRouteHandlers->shutdown();
+        }
+        app.get_middleware<AuthMiddleware>().stop();
 
     // Before app.stop(), not after. The pool's shutdown drains rather than
     // drops, and that promise is only worth anything while the io_services

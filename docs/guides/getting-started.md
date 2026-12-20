@@ -130,6 +130,8 @@ built into the binary (served from `/doc/assets/`), so `/doc` works offline and 
 |---|---|
 | Add validation, pagination, more parameter types | [REST endpoints](./rest-endpoints.md) |
 | Let an AI agent call this | [MCP tools](./mcp-tools.md) |
+| Serve interactive dashboards over MCP Apps | [MCP Apps & Dashboards](./mcp-apps.md) |
+| Embed flAPI inside a C++ host process | [Embedding flAPI](./embedding.md) |
 | Make a slow query fast | [Caching](./caching.md) |
 | Require a token | [Authentication](./authentication.md) |
 | Ship it as one binary | [Self-packaging](./self-packaging.md) |

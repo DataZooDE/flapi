@@ -7,11 +7,11 @@ connection:
 auth:
   enabled: true
   type: basic
+  # Users are fetched from AWS Secrets Manager using the AWS SDK default
+  # credential chain (or explicit `secret-id` / `secret-key` via {{env.*}}).
+  # Rotate immediately via POST /api/v1/_config/auth/secrets/refresh, or let
+  # `refresh:` poll automatically in the background.
   from-aws-secretmanager:
     secret-name: flapi_endpoint_users
-    secret-table: taxi_auth
-    init: |
-      CREATE OR REPLACE SECRET flapi_endpoint_users (
-        TYPE S3,
-        PROVIDER CREDENTIAL_CHAIN
-      );
+    region: us-east-1
+    refresh: 5m

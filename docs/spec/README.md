@@ -18,6 +18,7 @@ This directory contains architecture and design documentation for flAPI.
 | [components/query-execution.md](./components/query-execution.md) | SQL template processing and DuckDB integration |
 | [components/caching.md](./components/caching.md) | DuckLake caching system and HeartbeatWorker |
 | [components/mcp-protocol.md](./components/mcp-protocol.md) | MCP server implementation and JSON-RPC dispatch |
+| [components/dashboards-contract.md](./components/dashboards-contract.md) | Dashboards as MCP Apps, planner/linter contract, and fallback rendering |
 | [components/security.md](./components/security.md) | Authentication, authorization, validators, and telemetry egress |
 | [components/observability.md](./components/observability.md) | Request identity, span tree, capture tiers, exporters |
 

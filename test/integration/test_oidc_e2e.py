@@ -299,6 +299,17 @@ class TestOidcRestRefuses:
     def test_garbage(self, server):
         assert server.get("not.a.jwt").status_code == 401
 
+    def test_a_not_yet_valid_nbf_token_is_refused(self, server, issuer):
+        future = int(time.time()) + 3600
+        assert server.get(issuer.token(nbf=future, exp=future + 600)).status_code == 401
+
+    def test_a_future_iat_token_is_refused(self, server, issuer):
+        future = int(time.time()) + 3600
+        assert server.get(issuer.token(iat=future, exp=future + 600)).status_code == 401
+
+    def test_an_empty_sub_is_refused(self, server, issuer):
+        assert server.get(issuer.token(sub="")).status_code == 401
+
 
 class TestOidcMcp:
     def test_tools_call_with_a_valid_token(self, server, issuer):
@@ -333,3 +344,147 @@ class TestOidcMcp:
         r = server.mcp("tools/call", {"name": "whoami", "arguments": {}})
         assert r.status_code == 401, f"{r.status_code} {r.text[:300]}"
         assert "error" in r.json() and "result" not in r.json()
+
+
+class TestOidcHardeningEdgeCases:
+    """#281 OIDC regressions: dotted claims, trailing slash, sub preservation, client-id fallback, warnings."""
+
+    def _start_custom(self, issuer_obj, extra_oidc_yaml: str):
+        tmp = tempfile.mkdtemp(prefix="flapi_oidc_h_")
+        port = free_port()
+        base_url = f"http://127.0.0.1:{port}"
+        log_path = os.path.join(tmp, "server.log")
+        sqls = os.path.join(tmp, "sqls")
+        os.makedirs(sqls)
+        with open(os.path.join(sqls, "whoami.yaml"), "w") as f:
+            f.write(
+                "url-path: /whoami\nmethod: GET\ntemplate-source: whoami.sql\nconnection: [inmem]\n"
+                "auth:\n  enabled: true\n  type: oidc\n  roles: [analyst]\n"
+            )
+        with open(os.path.join(sqls, "whoami.sql"), "w") as f:
+            f.write("SELECT '{{{ auth.username }}}' AS username, '{{{ auth.roles }}}' AS roles\n")
+        with open(os.path.join(tmp, "flapi.yaml"), "w") as f:
+            f.write(
+                "project-name: oidc-hardening\n"
+                f"http-port: {port}\n"
+                "template:\n  path: ./sqls\n"
+                "connections:\n  inmem:\n    properties:\n      database: ':memory:'\n"
+                "auth:\n  enabled: true\n  type: oidc\n  oidc:\n"
+                f"    client-id: {CLIENT_ID}\n"
+                f"{extra_oidc_yaml}"
+            )
+        proc = subprocess.Popen(
+            [flapi_binary(), "-c", os.path.join(tmp, "flapi.yaml"), "-p", str(port), "--no-telemetry"],
+            cwd=tmp,
+            stdout=open(log_path, "w"),
+            stderr=subprocess.STDOUT,
+            env={**os.environ, "DATAZOO_DISABLE_TELEMETRY": "1"},
+            preexec_fn=os.setsid,
+        )
+        deadline = time.time() + 60
+        while True:
+            if proc.poll() is not None or time.time() > deadline:
+                log_txt = open(log_path).read()
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                pytest.fail(f"flapi failed to start:\n{log_txt[-3000:]}")
+            try:
+                if requests.get(f"{base_url}/health/live", timeout=2).status_code == 200:
+                    break
+            except requests.RequestException:
+                pass
+            time.sleep(0.2)
+        return proc, tmp, base_url, log_path
+
+    def _stop_custom(self, proc, tmp):
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait(timeout=30)
+
+    def test_dotted_roles_claim_trailing_slash_sub_preservation_and_client_id_aud(self, issuer):
+        # issuer-url with trailing slash vs token iss without (and vice versa),
+        # keycloak preset + explicit username-claim: sub,
+        # dotted flat roles-claim (Auth0 style),
+        # no allowed-audiences (falls back to client-id),
+        # unused OIDC keys emit load warnings.
+        extra = (
+            f"    provider-type: keycloak\n"
+            f"    issuer-url: {issuer.url}/\n"
+            f"    username-claim: sub\n"
+            f"    roles-claim: https://app.example.com/roles\n"
+            f"    groups-claim: custom_groups\n"
+            f"    scopes: [openid, profile]\n"
+            f"    client-secret: dummy-secret\n"
+            f"    enable-client-credentials: true\n"
+            f"    enable-refresh-tokens: true\n"
+        )
+        proc, tmp, base_url, log_path = self._start_custom(issuer, extra)
+        try:
+            tok_ok = issuer.token(
+                sub="sub-user-1",
+                aud=CLIENT_ID,
+                preferred_username="should-not-win",
+                **{"https://app.example.com/roles": ["analyst"]},
+            )
+            r_ok = requests.get(
+                f"{base_url}/whoami",
+                headers={"Authorization": f"Bearer {tok_ok}"},
+                timeout=10,
+            )
+            assert r_ok.status_code == 200, r_ok.text
+            row = r_ok.json()["data"][0]
+            assert row["username"] == "sub-user-1"
+            assert "analyst" in row["roles"]
+
+            # Without allowed-audiences, aud != client-id must be rejected!
+            tok_wrong_aud = issuer.token(
+                sub="sub-user-1",
+                aud="someone-elses-client",
+                **{"https://app.example.com/roles": ["analyst"]},
+            )
+            r_bad = requests.get(
+                f"{base_url}/whoami",
+                headers={"Authorization": f"Bearer {tok_wrong_aud}"},
+                timeout=10,
+            )
+            assert r_bad.status_code == 401, r_bad.text
+
+            log = open(log_path).read()
+            for key in (
+                "groups-claim",
+                "scopes",
+                "client-secret",
+                "enable-client-credentials",
+                "enable-refresh-tokens",
+            ):
+                assert key in log, f"expected warning mentioning unused OIDC key {key!r} in log:\n{log}"
+        finally:
+            self._stop_custom(proc, tmp)
+
+    def test_github_preset_logs_deprecation_warning(self, issuer):
+        extra = "    provider-type: github\n"
+        proc, tmp, _, log_path = self._start_custom(issuer, extra)
+        try:
+            log = open(log_path).read()
+            assert "github" in log.lower() and ("opaque" in log.lower() or "deprecated" in log.lower()), log
+        finally:
+            self._stop_custom(proc, tmp)
+
+    def test_empty_username_claim_falls_back_to_sub(self, issuer):
+        extra = (
+            f"    issuer-url: {issuer.url}\n"
+            f"    username-claim: preferred_username\n"
+        )
+        proc, tmp, base_url, _ = self._start_custom(issuer, extra)
+        try:
+            tok = issuer.token(sub="fallback-sub", aud=CLIENT_ID, preferred_username="", roles=["analyst"])
+            r = requests.get(f"{base_url}/whoami", headers={"Authorization": f"Bearer {tok}"}, timeout=10)
+            assert r.status_code == 200, r.text
+            row = r.json()["data"][0]
+            assert row["username"] == "fallback-sub"
+        finally:
+            self._stop_custom(proc, tmp)

@@ -1,0 +1,57 @@
+# Northwind Products Search Endpoint (POST Read + Prepared-Statement Binding)
+#
+# Demonstrates:
+#   - `operation.type: read` on a POST endpoint so complex JSON filter bodies run
+#     on the read path (with full validation and pagination, without write transactions)
+#   - Typed JSON body parameters (`field-in: body`) bound via DuckDB prepared
+#     statements (`?` placeholders) when used outside Mustache sections
+
+url-path: /northwind/products/search
+method: POST
+description: Search Northwind products using a JSON filter body on the read path
+
+operation:
+  type: read
+
+request:
+  - field-name: min_price
+    field-in: body
+    description: Minimum unit price (inclusive); defaults to 0
+    required: false
+    default: "0"
+    validators:
+      - type: double
+        min: 0
+
+  - field-name: category_id
+    field-in: body
+    description: Optional exact category ID filter
+    required: false
+    validators:
+      - type: int
+        min: 1
+
+  - field-name: name_contains
+    field-in: body
+    description: Optional substring match on ProductName
+    required: false
+    validators:
+      - type: string
+        min: 1
+        max: 100
+        preventSqlInjection: true
+
+  - field-name: in_stock_only
+    field-in: body
+    description: When true, return only products with UnitsInStock > 0
+    required: false
+    default: "false"
+    validators:
+      - type: boolean
+
+template-source: products-search.sql
+connection:
+  - northwind-sqlite
+
+# Paginated by default (?limit=&offset=); do not add LIMIT inside the SQL template.
+with-pagination: true

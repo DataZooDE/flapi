@@ -1,5 +1,6 @@
 #include "include/oidc_jwks_manager.hpp"
 #include "include/http_client.hpp"
+#include "redaction.hpp"
 #include <crow/logging.h>
 #include <openssl/bn.h>
 #include <openssl/core_names.h>
@@ -338,17 +339,18 @@ OIDCJWKSManager::KeyLookup OIDCJWKSManager::SelectKey(
             }
         }
     }
+    const std::string safe_kid = sanitizeLogToken(kid);
     const std::string alg_name = JwsAlgorithmName(alg);
     if (fitting.size() == 1) {
         out.status = KeyLookup::Status::Found;
         out.key = fitting.front();
     } else if (fitting.size() > 1) {
         out.status = KeyLookup::Status::Ambiguous;
-        out.problem = "JWKS has " + std::to_string(fitting.size()) + " keys with kid '" + kid +
+        out.problem = "JWKS has " + std::to_string(fitting.size()) + " keys with kid '" + safe_kid +
                       "' that fit " + alg_name + "; refusing the token rather than guessing";
     } else if (with_kid.empty()) {
         out.status = KeyLookup::Status::NotFound;
-        out.problem = "Key not found in JWKS: '" + kid + "' is not published by the issuer, or was "
+        out.problem = "Key not found in JWKS: '" + safe_kid + "' is not published by the issuer, or was "
                       "skipped when the JWKS was loaded (a warning at load names the reason)";
     } else {
         out.status = KeyLookup::Status::Mismatch;
@@ -358,7 +360,7 @@ OIDCJWKSManager::KeyLookup OIDCJWKSManager::SelectKey(
             described += (described.empty() ? "" : "; ") + key->describe();
             reasons += (reasons.empty() ? "" : "; ") + key->algorithmMismatch(alg);
         }
-        out.problem = "JWT alg '" + alg_name + "' does not match JWKS key '" + kid + "' (" +
+        out.problem = "JWT alg '" + alg_name + "' does not match JWKS key '" + safe_kid + "' (" +
                       described + "): " + reasons;
     }
     return out;
@@ -369,39 +371,93 @@ OIDCJWKSManager::KeyLookup OIDCJWKSManager::getKey(
     JwsAlgorithm alg,
     const std::string& jwks_url) {
 
-    KeyLookup lookup;
-    bool cached = false;
-    {
-        std::lock_guard<std::mutex> lock(cache_mutex_);
-        auto it = jwks_cache_.find(jwks_url);
-        if (it != jwks_cache_.end() &&
-            std::chrono::steady_clock::now() - it->second.refreshed_at < std::chrono::hours(cache_ttl_hours_)) {
-            lookup = SelectKey(it->second.keys, kid, alg);
-            cached = true;
-        }
-    }
-    // Found, or two fitting keys (a refetch would not make that less
-    // ambiguous): answer from the cache.
-    if (cached && (lookup.status == KeyLookup::Status::Found ||
-                   lookup.status == KeyLookup::Status::Ambiguous)) {
-        return lookup;
+    const std::string safe_kid = sanitizeLogToken(kid);
+    std::optional<KeyLookup> cached_mismatch;
+    const auto check_cache_or_cooldown =
+        [&](bool& out_in_cooldown, std::chrono::steady_clock::time_point now) -> std::optional<KeyLookup> {
+            std::lock_guard<std::mutex> lock(cache_mutex_);
+            cached_mismatch.reset();
+            auto it = jwks_cache_.find(jwks_url);
+            if (it != jwks_cache_.end() &&
+                now - it->second.refreshed_at < std::chrono::hours(cache_ttl_hours_)) {
+                KeyLookup lookup = SelectKey(it->second.keys, kid, alg);
+                if (lookup.status == KeyLookup::Status::Found ||
+                    lookup.status == KeyLookup::Status::Ambiguous) {
+                    return lookup;
+                }
+                if (lookup.status == KeyLookup::Status::Mismatch) {
+                    cached_mismatch = std::move(lookup);
+                }
+            }
+            if (miss_cooldown_ > std::chrono::milliseconds::zero()) {
+                auto cd_it = miss_cooldown_until_.find(jwks_url);
+                if (cd_it != miss_cooldown_until_.end() && now < cd_it->second) {
+                    out_in_cooldown = true;
+                    if (cached_mismatch) {
+                        return *cached_mismatch;
+                    }
+                    KeyLookup throttled;
+                    throttled.problem =
+                        "Key not found in JWKS: '" + safe_kid + "' (miss cooldown active)";
+                    return throttled;
+                }
+            }
+            out_in_cooldown = false;
+            return std::nullopt;
+        };
+
+    bool in_cooldown = false;
+    if (auto fast = check_cache_or_cooldown(in_cooldown, std::chrono::steady_clock::now())) {
+        return *fast;
     }
 
-    // No fitting key cached: refetch once (key rotation), then decide.
-    CROW_LOG_DEBUG << "No cached JWKS key fits kid '" << kid << "', refreshing";
-    if (!refreshJWKS(jwks_url)) {
-        KeyLookup failed;
-        failed.problem = "Key not found in JWKS: '" + kid + "'; the JWKS could not be fetched from " + jwks_url;
-        return failed;
+    // Serialize refreshes per JWKS URL so concurrent unknown-kid requests coalesce into one fetch.
+    std::shared_ptr<std::mutex> url_mutex;
+    {
+        std::lock_guard<std::mutex> map_lock(refresh_map_mutex_);
+        auto& slot = refresh_mutexes_[jwks_url];
+        if (!slot) {
+            slot = std::make_shared<std::mutex>();
+        }
+        url_mutex = slot;
     }
+    std::lock_guard<std::mutex> refresh_lock(*url_mutex);
+
+    if (auto second = check_cache_or_cooldown(in_cooldown, std::chrono::steady_clock::now())) {
+        return *second;
+    }
+
+    // No fitting key cached and cooldown expired/absent: refetch once (key rotation).
+    CROW_LOG_DEBUG << "No cached JWKS key fits kid '" << safe_kid << "', refreshing";
+    const bool refreshed = refreshJWKS(jwks_url);
+
     std::lock_guard<std::mutex> lock(cache_mutex_);
     auto it = jwks_cache_.find(jwks_url);
-    if (it == jwks_cache_.end()) {
+    if (!refreshed || it == jwks_cache_.end()) {
+        if (miss_cooldown_ > std::chrono::milliseconds::zero()) {
+            miss_cooldown_until_[jwks_url] = std::chrono::steady_clock::now() + miss_cooldown_;
+        }
+        if (cached_mismatch) {
+            return *cached_mismatch;
+        }
         KeyLookup failed;
-        failed.problem = "Key not found in JWKS: '" + kid + "'";
+        failed.problem = refreshed
+            ? ("Key not found in JWKS: '" + safe_kid + "'")
+            : ("Key not found in JWKS: '" + safe_kid + "'; the JWKS could not be fetched from " + jwks_url);
         return failed;
     }
-    return SelectKey(it->second.keys, kid, alg);
+
+    KeyLookup lookup = SelectKey(it->second.keys, kid, alg);
+    if (lookup.status == KeyLookup::Status::Found) {
+        // Key rotation resolved cleanly: do not penalize subsequent lookups.
+        miss_cooldown_until_.erase(jwks_url);
+    } else if (lookup.status == KeyLookup::Status::NotFound ||
+               lookup.status == KeyLookup::Status::Mismatch) {
+        if (miss_cooldown_ > std::chrono::milliseconds::zero()) {
+            miss_cooldown_until_[jwks_url] = std::chrono::steady_clock::now() + miss_cooldown_;
+        }
+    }
+    return lookup;
 }
 
 bool OIDCJWKSManager::needsRefresh(const std::string& jwks_url) const {
@@ -418,12 +474,14 @@ bool OIDCJWKSManager::needsRefresh(const std::string& jwks_url) const {
 void OIDCJWKSManager::clearCache(const std::string& jwks_url) {
     std::lock_guard<std::mutex> lock(cache_mutex_);
     jwks_cache_.erase(jwks_url);
+    miss_cooldown_until_.erase(jwks_url);
     CROW_LOG_DEBUG << "Cleared JWKS cache for: " << jwks_url;
 }
 
 void OIDCJWKSManager::clearAllCaches() {
     std::lock_guard<std::mutex> lock(cache_mutex_);
     jwks_cache_.clear();
+    miss_cooldown_until_.clear();
     CROW_LOG_DEBUG << "Cleared all JWKS caches";
 }
 

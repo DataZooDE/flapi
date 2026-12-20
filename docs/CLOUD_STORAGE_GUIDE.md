@@ -114,9 +114,8 @@ connections:
     properties:
       bucket: my-data-bucket
       base_path: s3://my-data-bucket/data/
-
-duckdb:
-  access_mode: READ_ONLY
+# Note: omit `access_mode: READ_ONLY` unless `duckdb.db_path` points to an existing
+# on-disk DuckDB file; `:memory:` cannot be opened READ_ONLY in DuckDB.
 ```
 
 ### Example 3: Mixed Local/Remote

@@ -40,6 +40,7 @@ struct MCPRequest {
     SpanContextIds meta_trace_context;
     std::vector<std::string> meta_extensions;  // client-declared extension ids
     bool meta_has_client_capabilities = false; // required in modern era
+    bool meta_supports_mcp_app = false;        // ext-apps UI extension in _meta clientCapabilities
 };
 
 struct MCPResponse {
@@ -56,6 +57,16 @@ struct MCPResponse {
     std::string www_authenticate;
 };
 
+struct MCPClientCapabilities {
+    bool supports_sampling = false;
+    bool supports_roots = false;
+    bool supports_logging = false;
+    bool supports_mcp_app = false;
+    std::vector<std::string> supported_protocols;
+
+    MCPClientCapabilities() = default;
+};
+
 // Session management
 struct MCPSession {
     std::string session_id;
@@ -64,6 +75,7 @@ struct MCPSession {
     std::chrono::steady_clock::time_point created_at;
     std::chrono::steady_clock::time_point last_activity;
     std::unordered_map<std::string, std::string> capabilities;
+    MCPClientCapabilities client_capabilities;
 
     // Authentication context (optional)
     struct AuthContext {
@@ -117,15 +129,6 @@ struct MCPSession {
 
     MCPSession() : created_at(std::chrono::steady_clock::now()),
                    last_activity(created_at) {}
-};
-
-struct MCPClientCapabilities {
-    bool supports_sampling = false;
-    bool supports_roots = false;
-    bool supports_logging = false;
-    std::vector<std::string> supported_protocols;
-
-    MCPClientCapabilities() = default;
 };
 
 // Streaming response for SSE support

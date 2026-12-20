@@ -44,6 +44,13 @@ EndpointConfigParser::ParseResult EndpointConfigParser::parseFromFile(
         
         // Parse the endpoint configuration with path resolution
         parseEndpointFromYaml(yaml_node, endpoint_dir, result, yaml_file_path.string());
+
+        if (!parse_result.warnings.empty()) {
+            result.config.unknown_key_warnings.insert(
+                result.config.unknown_key_warnings.end(),
+                parse_result.warnings.begin(),
+                parse_result.warnings.end());
+        }
         
         // Store the config file path for reloading
         if (result.success) {
@@ -74,6 +81,12 @@ EndpointConfigParser::ParseResult EndpointConfigParser::parseFromString(
         std::filesystem::path endpoint_dir;
         
         parseEndpointFromYaml(yaml_node, endpoint_dir, result);
+
+        const auto dollar_warnings = ExtendedYamlParser::findDollarEnvVarWarnings(yaml_content);
+        result.config.unknown_key_warnings.insert(
+            result.config.unknown_key_warnings.end(),
+            dollar_warnings.begin(),
+            dollar_warnings.end());
         
     } catch (const std::exception& e) {
         result.success = false;
@@ -667,6 +680,14 @@ void EndpointConfigParser::parseCommonFields(
     
     // Parse operation configuration (can override method-based defaults)
     parseOperationConfig(yaml_node, config);
+
+    if (config.operation.type == OperationConfig::Write && config.cache.enabled &&
+        (!config.cache.template_file || config.cache.template_file->empty())) {
+        const std::string endpoint_name = !config.urlPath.empty() ? config.urlPath : config.getIdentifier();
+        throw std::runtime_error(
+            "Write endpoint '" + endpoint_name + "' has cache.enabled: true without cache.template-file; "
+            "specify cache.template-file so cache refreshes do not run the write template");
+    }
 }
 
 void EndpointConfigParser::parseOperationConfig(

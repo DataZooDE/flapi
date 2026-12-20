@@ -155,6 +155,14 @@ public:
     bool needsRefresh(const std::string& jwks_url) const;
 
     /**
+     * Configure the cooldown applied after a refresh fails to resolve an unknown kid.
+     */
+    void setMissCooldown(std::chrono::milliseconds cooldown) {
+        std::lock_guard<std::mutex> lock(cache_mutex_);
+        miss_cooldown_ = cooldown;
+    }
+
+    /**
      * Clear cache for a specific URL
      */
     void clearCache(const std::string& jwks_url);
@@ -192,7 +200,11 @@ private:
 
     mutable std::mutex cache_mutex_;
     std::unordered_map<std::string, JWKSCache> jwks_cache_;
+    std::unordered_map<std::string, std::chrono::steady_clock::time_point> miss_cooldown_until_;
+    std::mutex refresh_map_mutex_;
+    std::unordered_map<std::string, std::shared_ptr<std::mutex>> refresh_mutexes_;
     int cache_ttl_hours_ = 24;
+    std::chrono::milliseconds miss_cooldown_{std::chrono::seconds(30)};
 };
 
 } // namespace flapi

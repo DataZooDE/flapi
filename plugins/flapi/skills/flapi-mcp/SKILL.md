@@ -26,16 +26,23 @@ REST endpoint too. One SQL template serves both.
 
 - **`tools/list`, `resources/list` and `prompts/list` follow endpoint changes.** Every
   create/update/delete/reload (config service, `flapii`, the plugin hook or a `flapi_*`
-  tool) rebuilds them; no restart. Clients are not notified (`listChanged` stays
-  `false`), so re-list after a change; a pagination cursor from before it is rejected.
+  tool) rebuilds them; no restart. `listChanged` is `true`, and over plain HTTP clients
+  subscribed via `GET /mcp` (`Accept: text/event-stream`, `q>0`, not `*/*`) receive
+  `notifications/{tools,resources,prompts}/list_changed` (SSE is disabled when TLS is
+  enabled: `GET /mcp` returns `405`); a pagination cursor from before the change is rejected.
   **Exception: a remote `template.path` (bucket or http).** Endpoint files there are read-only through
   the config service and the `flapi_*` tools (they answer 501); edit the files in the bucket, then
   restart flAPI. SQL templates are re-read on each request (within `storage.cache.ttl`), YAML only at boot.
 - **An MCP call has no default row limit.** REST pages at 100 rows. A `tools/call` with no
   `limit` argument returns every row the SQL produces (1500 rows in the customers
-  fixture). Declare a `limit` request field with an `int` validator and a `default`, and/or
-  set `mcp-tool.response.max-rows`. `max-rows` stops the query within about one chunk (~2048 rows) of the cap and
-  says so: `structuredContent.truncated` (and `_meta.truncated` when rows were cut).
+  fixture). Set `mcp-tool.response.max-rows` to bound rows safely; `max-rows` stops the
+  query within about one chunk (~2048 rows) of the cap and says so in
+  `structuredContent.truncated` (and `_meta.truncated` when rows were cut). On a paginated
+  REST GET endpoint (`with-pagination: true`, the default), **never declare a `limit`
+  request field** — REST pagination reserves `?limit=`/`?offset=` (callers can still pass
+  `limit`/`offset` directly). Only MCP-only tools (no `url-path`) or endpoints with
+  `with-pagination: false` may declare a `limit` request field with an `int` validator and
+  `default:`.
 - **Do not write `LIMIT` in the template.** flAPI wraps the query in `LIMIT/OFFSET`, both for
   REST pagination and for an MCP `limit` argument. See `flapi-rest`.
 - **The tool's argument types come from validators only.** `int` -> `integer`,
@@ -54,9 +61,6 @@ REST endpoint too. One SQL template serves both.
   without it is JSON-RPC `-32001 Authentication required for tool: ...`. Without
   `--config-service` they are not listed. Startup warns about a token under 16 characters.
 - **There is no `mcp.port` or `mcp.host`.** Setting either only logs a warning.
-- **The `customers.parquet` fixture ignores filters on `c_mktsegment`.** `c_mktsegment =
-  'BUILDING'` returns 0 rows in DuckDB itself. Filter on `c_nationkey` or `c_custkey` in
-  examples and tests.
 
 ## One endpoint, REST and MCP
 
@@ -66,6 +70,7 @@ The tool below is also `GET /customer-lookup`.
 # flapi: endpoint group=lookup allow=MCP_UNAUTHENTICATED_TOOLS file=customer_lookup.yaml
 url-path: /customer-lookup          # drop this line for an MCP-only tool
 method: GET
+with-pagination: false              # required when declaring a `limit` field on GET; paginated GETs reserve ?limit=/?offset=
 mcp-tool:
   name: customer_lookup             # [a-z0-9_]; what the agent calls
   description: >
@@ -88,7 +93,7 @@ request:
     field-in: query
     description: Maximum rows to return, 1-100. Default 10.
     required: false
-    default: 10                      # applies to MCP calls; REST pages still default to 100
+    default: 10                      # only declare `limit` on MCP-only tools or `with-pagination: false` endpoints
     validators:
       - type: int
         min: 1
@@ -141,7 +146,7 @@ become `string` with `format`. A string validator's `regex` becomes `pattern`, a
 | `allowed-roles` | unset | Roles that may call it. **Required on every tool once `mcp.auth.enabled: true`**: a tool without it is denied. `[]` denies everyone. Ignored while MCP auth is off |
 | `response.max-rows` | unset | Cap rows returned to the agent (at least 1). The query stops within about one chunk (~2048 rows) of the cap; the result carries `structuredContent.truncated` |
 | `response.redact-columns` | `[]` | Replace these columns' values with `"<redacted>"` (the key stays) |
-| `response.sample` | `false` | Return only `{sampled, row_count, columns}`, never rows |
+| `response.sample` | `false` | Return only `{sampled, row_count, columns}`, never rows (`structuredContent` keeps `rows: []`) |
 | `rate-limit` | off | `{enabled, max, interval}`: per tool, per principal (anonymous callers share one bucket) |
 | `tracing.capture` | global | `off`/`metadata`/`payload` for this tool's spans |
 | `async` | `false` | Run as an MCP task: return a task id at once (modern clients only) |
@@ -327,13 +332,52 @@ Real `tools/call` result (trimmed):
   Integer is greater than the maximum allowed value (max 24)`. An unknown tool is JSON-RPC `-32602`
   `Tool not found: x`.
 - **Dry-run:** add `"_dryRun": true` to `arguments`. Validators, roles and rate limits still
-  run; the SQL does not. The result text is `{"dry_run":true,"tool_name":...,"rendered_sql":...,"bindings":[...],"parameters":{...}}`:
+  run; the SQL does not. On `async` tools, `_dryRun: true` runs inline (no background task
+  is enqueued). The result text is `{"dry_run":true,"tool_name":...,"rendered_sql":...,"bindings":[...],"parameters":{...}}`:
   typed params are `?` in `rendered_sql` with their values in `bindings`, and `parameters`
-  are typed (`3`, not `"3"`). `structuredContent.rows` is `[]`.
+  are typed (`3`, not `"3"`). `structuredContent` holds the same preview object without `rows` or `row_count`.
   The SQL is withheld if it would expose a secret too short to redact.
-- Other methods: `resources/list`, `resources/read` (`{"uri":"flapi://segment_summary"}`),
-  `prompts/list`, `prompts/get` (`{"name":..,"arguments":{..}}`), `ping`,
-  `logging/setLevel`, `completion/complete`.
+- Other methods: `resources/list`, `resources/read` (`{"uri":"flapi://segment_summary"}`,
+  plus dashboard URIs below), `prompts/list`, `prompts/get` (`{"name":..,"arguments":{..}}`),
+  `ping`, `logging/setLevel`, `completion/complete` (returns `completion.values`,
+  `hasMore`, and `total`).
+
+## Dashboards
+
+A `.yaml` file under `template.path` (or `dashboards/`) with a top-level `dashboard:` block
+publishes an interactive multi-panel dashboard over MCP:
+
+```yaml
+dashboard:
+  id: sales-overview
+  source: ./sales_overview.md       # dashboard definition file
+  connection: [northwind]           # connection(s) whose DuckDB catalogs/properties queries use
+  allowed-roles: [analyst]          # enforced when mcp.auth.enabled: true
+  vars: [region, start_date]        # query variables exposed to the dashboard view
+  max-rows: 500                     # per-panel row cap
+  timeout-s: 30                     # per-panel query timeout (1-3600)
+  redact-columns: [customer_email]  # replaced with "<redacted>"
+```
+
+In `flapi.yaml`, configure optional UI hosting under `dashboards:`:
+
+```yaml
+dashboards:
+  ui-assets-dir: ./ui-assets        # local built UI bundle directory (auto-bundled by `flapi pack`)
+  public-origin: https://api.example.com   # public origin for CSP / external asset links
+```
+
+- **Resources (`flapi://` vs `ui://`):** each dashboard is exposed as
+  `flapi://dashboards/<id>`. When a session negotiates the `io.modelcontextprotocol/ui`
+  extension on `initialize`, flAPI also exposes the interactive UI resource at
+  `ui://flapi/dashboards/<id>`.
+- **Four built-in dashboard tools:** when any dashboard is configured (and visible to the
+  caller), `tools/list` advertises `open_dashboard`, `set_dashboard_view`,
+  `dashboard_panel`, and `render_dashboard_view` (Wasm-blocked SVG fallback), taking
+  `{"dashboard":"<id>","view":{"tab":...,"vars":{...},"selection":{...}}}` (or panel args).
+- **RBAC filtering:** when `mcp.auth.enabled: true`, `tools/list` and `resources/list`
+  filter dashboards by `allowed-roles` (hiding the dashboard tools altogether if the caller
+  has access to no dashboards, and omitting unauthorized dashboard resources).
 
 Async tasks (modern 2026-07-28 era, headers, `tasks/get`, `tasks/cancel`), error codes and a
 Python client: [references/jsonrpc.md](references/jsonrpc.md).
@@ -386,7 +430,10 @@ so both the data tools and the `flapi_*` tools work on one connection. See `flap
 1. Write or reuse a REST endpoint (`flapi-rest`). No `LIMIT` in the SQL.
 2. Add `mcp-tool:` with a `name` and a description that says what comes back and when to
    use it. Give every request field a `description` and a typed validator.
-3. Add a `limit` field with `default:` and/or `response.max-rows`.
+3. Bound rows with `mcp-tool.response.max-rows`. Never declare a `limit` field on a
+   paginated REST GET endpoint (REST pagination owns `?limit=`/`?offset=`); only MCP-only
+   tools (no `url-path`) or `with-pagination: false` endpoints may declare a `limit` field
+   with `default:`.
 4. `flapi -c flapi.yaml --validate-config`. Fix any `DESCRIPTION_*` warning.
 5. Reload it (`flapii endpoints reload --file <yaml>`, which also loads a new file, or the
    plugin hook does it on save).

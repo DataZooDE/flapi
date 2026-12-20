@@ -1,0 +1,2 @@
+# Placeholder so `template.path: ./sqls` exists in git checkouts.
+# Dashboards are discovered automatically from the sibling `dashboards/` directory.

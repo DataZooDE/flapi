@@ -26,15 +26,19 @@ This document provides a complete reference for all configuration options in flA
    - [2.9 HTTPS Configuration](#29-https-configuration)
    - [2.9.1 CORS](#291-cors)
    - [2.9.2 Audit Log](#292-audit-log)
+   - [2.9.3 Trusted Proxies (`http`)](#293-trusted-proxies-http)
    - [2.10 Heartbeat Configuration](#210-heartbeat-configuration)
    - [2.11 Storage Configuration (VFS)](#211-storage-configuration-vfs)
    - [2.12 Telemetry Configuration](#212-telemetry-configuration)
+   - [2.13 Dashboards Configuration (`dashboards`)](#213-dashboards-configuration-dashboards)
+   - [2.14 CLI Configuration (`cli`)](#214-cli-configuration-cli)
 3. [Endpoint Configuration](#3-endpoint-configuration)
    - [3.1 REST Endpoints](#31-rest-endpoints)
    - [3.2 MCP Tools](#32-mcp-tools)
    - [3.3 MCP Resources](#33-mcp-resources)
    - [3.4 MCP Prompts](#34-mcp-prompts)
    - [3.5 Configuration Includes](#35-configuration-includes)
+   - [3.6 Dashboards (`dashboard`)](#36-dashboards-dashboard)
 4. [Request Parameters](#4-request-parameters)
    - [4.1 Field Definition](#41-field-definition)
    - [4.2 Parameter Locations](#42-parameter-locations)
@@ -141,7 +145,6 @@ SELECT * FROM read_parquet('{{{ conn.path }}}')
 {{#params.id}}
 WHERE id = {{ params.id }}
 {{/params.id}}
-LIMIT 100
 ```
 
 ---
@@ -161,6 +164,7 @@ should not bake in.
 | `FLAPI_CONFIG_SERVICE_TOKEN` | startup | Bearer token for the management API (fallback for `--config-service-token`) | CLI > env > auto-generate |
 | `FLAPI_NO_TELEMETRY` | startup | Disable PostHog telemetry (fallback for `--no-telemetry`) | CLI > env > config-file > enabled |
 | `FLAPI_LOG_HTTP_REQUESTS` | startup | `1`/`true`/`yes`/`on` logs every DuckDB HTTP request (see `log-http-requests`); `0`/`false`/`no`/`off` turns it off. Also covers what is read before the config key: the fetch of a remote `--config` and the YAML includes of a local one | env > `log-http-requests` config > off |
+| `FLAPI_EXTERNAL_ACCESS_FLOOR` | startup | `full` or `restricted`: minimum `duckdb-hardening.external-access` policy that `flapi.yaml` cannot lower (`restricted` > `full`); invalid values exit non-zero | `--external-access-floor` > env; effective = stricter of floor and config |
 | `FLAPI_NO_CONNECTION_REUSE` | startup | `1`: a fresh DuckDB connection per query instead of per-thread reuse with cached prepared statements | env > reuse on |
 | `AWS_ENDPOINT_URL_SECRETS_MANAGER` | startup | Secrets Manager endpoint for `auth.from-aws-secretmanager` (warned about; `AWS_ENDPOINT_URL` is not used for it) | env > AWS; `AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=true` ignores it |
 | `FLAPI_ALLOW_INSECURE_SECRETS_ENDPOINT` | startup | `1`/`true`/`yes`: accept a plain-`http://` Secrets Manager endpoint that is not loopback | refused without it |
@@ -280,7 +284,7 @@ template:
   A line starting with `#` *inside* a block scalar (`key: |`) is text, not a comment, so a variable
   on it is substituted or refused like any other.
 - The `path` is relative to the main configuration file location.
-- `${NAME}` is **not** a supported syntax; write `{{env.NAME}}`. In YAML files, spaces inside the braces are accepted (`{{ env.NAME }}`); the triple-brace `{{{ env.NAME }}}` form is SQL-template syntax and is left for the template pass.
+- `${NAME}` is **not** a supported syntax; write `{{env.NAME}}`. flAPI logs a startup / `--validate-config` warning when YAML values contain `${NAME}` (skipping comments and treating `#` inside YAML `|` / `>` block scalars as literal text, not inline comments). In YAML files, spaces inside the braces are accepted (`{{ env.NAME }}`); the triple-brace `{{{ env.NAME }}}` form is SQL-template syntax and is left for the template pass.
 
 > **Implementation:** `src/config_manager.cpp` (`applyEnvironmentPolicy`), `src/extended_yaml_parser.cpp`, `src/sql_template_processor.cpp` | **Tests:** `test/integration/test_environment_whitelist.py`, `test/cpp/extended_yaml_parser_test.cpp`, `test/cpp/sql_template_processor_test.cpp`
 
@@ -413,6 +417,7 @@ A **cache populate** that reads the source takes the same lock for the duration 
 write to a SQLite source issued during a slow populate waits for it (and the populate is never run against a
 concurrent writer). Lock order is always the DuckLake catalog write lock first, the source lock second; a
 write releases its source lock before any `refresh-on-write` / `invalidate-on-write` refresh starts.
+- **SQLite startup validation (fail-fast):** When a connection `init` attaches a SQLite database (`ATTACH ... (TYPE sqlite)`), flAPI validates local file paths and `file:` URIs (non-memory paths) at startup so missing or unreadable SQLite files fail fast with a clear error instead of silently creating an empty database or failing at first request.
 - Use environment variable substitution for sensitive values
 
 > **Implementation:** `src/config_manager.cpp`, `src/database_manager.cpp` | **Tests:** `test/cpp/config_manager_test.cpp`
@@ -429,6 +434,7 @@ Configures the embedded DuckDB database engine.
 | `duckdb.max_memory` | string | auto | Memory limit (e.g., `4GB`, `512MB`) |
 | `duckdb.default_order` | string | - | Default sort order: `ASC` or `DESC`. With `ducklake.enabled` it is set per flAPI connection, not globally, because DuckLake's own catalog queries need the ascending default |
 | `duckdb.default-extensions` | list | `[httpfs, ducklake, fts, json, postgres, sqlite, parquet]` | Extensions installed and loaded at startup. Extensions built into the binary (`core_functions`, `parquet`, `json`, `icu`) are skipped: nothing is downloaded for them. `[]` loads none. A scalar is refused. |
+| `duckdb.allow-unsigned-extensions` | boolean | `true` | Passed as DuckDB's `allow_unsigned_extensions` at engine initialization. Defaults to `true` so custom/third-party extensions (such as ERPL or URL-repository extensions) can load; emits a startup/`--validate-config` warning when `true` while `external-access: restricted`. Set `false` to disallow unsigned extensions. |
 | `duckdb.TimeZone` | string | `UTC` | The session time zone (IANA name). Defaults to `UTC` whatever the host `TZ` is; the key is matched case-insensitively (`timezone:` works). Applied with `SET GLOBAL` once the engine is open (the setting belongs to ICU, which is not loaded when the config is read) and logged at startup as `DuckDB TimeZone: UTC`. If that fails, each connection retries with its own `SET` and a warning says so |
 | `duckdb.<setting>` | any | - | Any DuckDB configuration setting |
 
@@ -514,6 +520,7 @@ scalar there is handed to DuckDB as a setting).
 | `duckdb-hardening.allowed-paths` | list | `[]` | Extra single files, same rules without the trailing `/` |
 
 An unknown key inside the block, a scalar where a list belongs, or an empty entry stops startup.
+An operator can enforce a minimum restriction floor with `--external-access-floor <full|restricted>` or `FLAPI_EXTERNAL_ACCESS_FLOOR` (CLI overrides env; effective mode is `max(floor, config)` where `restricted` > `full`). Under `restricted` (by config, `auto` on remote, or floor), any `http://` or `https://` URL containing userinfo (`user@host` or `user:pass@host`) in `allowed-directories`, `allowed-paths`, `template.path`, `ducklake.data-path`, or `--config` is refused at startup and `--validate-config` without disclosing the password.
 
 ```yaml
 duckdb-hardening:
@@ -554,7 +561,8 @@ allowed directories), transactions, `CALL` of table functions (`CHECKPOINT` is o
 `SET` of a setting that defaults to the session (`USE`, `schema`, `search_path`). Everything else is refused with
 `... is not allowed in a template: external access is restricted (duckdb-hardening.external-access)`:
 `PRAGMA` (including `IMPORT DATABASE`, which runs `<dir>/schema.sql` verbatim), `EXPORT DATABASE`, `ATTACH`/`DETACH`,
-`COPY FROM DATABASE`, `INSTALL`/`LOAD`/`UPDATE EXTENSIONS`, `CREATE`/`DROP SECRET`, `SET GLOBAL`/`RESET GLOBAL`, and a
+`COPY FROM DATABASE`, `INSTALL`/`LOAD`/`UPDATE EXTENSIONS`, `CREATE`/`DROP SECRET`, `SET GLOBAL`/`RESET GLOBAL`,
+`write_log(...)` calls (preventing templates from spoofing `duckdb http` log entries), and a
 bare `SET` of a global-default setting (`SET default_order`, `SET TimeZone`: write `SET SESSION`). Wrapping does not
 help: `EXPLAIN ANALYZE` and `PREPARE` are checked by their inner statement. SQL flAPI cannot parse is refused.
 Why: DuckDB still lets `INSTALL ... FROM core` reach the official repository with external access off, and a
@@ -584,12 +592,13 @@ The policy is logged once at startup:
   with flAPI's credentials). That includes **`flapi.yaml` itself** when the config directory is local: a template can
   overwrite it with `external-access: full` for the next start. With a process running as root, the allowed CA
   bundle is writable as well. Keep flAPI's credentials and files read-only where the deployment allows it.
+- **Symlinked `data/` directories:** flAPI normalises local entries in `allowed-directories` lexically without resolving symlinks, while DuckDB's file access check resolves symlinks against the real target path. If `data/` (or a sub-path read by templates) is a symlink pointing outside the config or working directory, reads under `restricted` fail with `Permission Error` unless the symlink target directory is also listed in `duckdb-hardening.allowed-directories`.
 - **HTTP redirects are followed without re-checking the allow list** (DuckDB checks the first URL only). Do not
   allow an http(s) origin that redirects, or one whose redirects you do not control.
 - An endpoint YAML `{{include}}` outside the config/template prefix fails on a hot reload under `restricted` (the
   reload reads through the restricted database).
 - With a **local** `flapi.yaml` and a remote `template.path`, `auto` is `full`; set `restricted` yourself.
-- Whoever writes `flapi.yaml` chooses the mode: with the config in a bucket, the bucket writer can set `full`.
+- Whoever writes `flapi.yaml` chooses the mode unless the operator sets a process floor with `--external-access-floor restricted` or `FLAPI_EXTERNAL_ACCESS_FLOOR=restricted`, which prevents `flapi.yaml` (including a remote bucket config) from lowering the policy to `full`.
 - Connection `init` SQL and the `duckdb:` settings run at startup, before the policy, with full access.
 
 > **Implementation:** `src/database_manager.cpp` (`applyExternalAccessPolicy`), `src/external_access_policy.cpp` |
@@ -706,6 +715,11 @@ Configures the Model Context Protocol (MCP) server.
 | `mcp.instructions` | string | - | Inline instructions for LLM clients |
 | `mcp.instructions-file` | string | - | Path to instructions markdown file |
 | `mcp.strict-descriptions` | boolean | `false` | Reject tool descriptions containing control characters, JSON-breakout patterns, or role-override phrases ("ignore previous instructions") at config-load time |
+| `mcp.page-size` | integer | `0` (disabled) | Cursor page size for `tools/list`, `resources/list`, `resources/templates/list`, and `prompts/list`. `0` returns all items on one page |
+| `mcp.tasks.workers` | integer | `2` | Background worker threads for MCP Tasks (`async: true` tools) |
+| `mcp.tasks.queue-depth` | integer | `32` | Maximum queued MCP tasks before rejecting new submissions |
+| `mcp.tasks.default-ttl-ms` | integer | `3600000` | Default retention TTL (ms) for completed/failed/cancelled tasks measured from completion; non-positive values clamp to `3600000` with a warning |
+| `mcp.tasks.poll-interval-ms` | integer | `1000` | Suggested `pollInterval` (ms) returned to MCP clients on task responses |
 | `mcp.sessions.max-count` | int | `1000` | Most legacy MCP sessions (`Mcp-Session-Id`) held at once. Creating one more drops the least recently active. At least `1` |
 | `mcp.sessions.idle-timeout-s` | int | `1800` | A session unused this long is removed by a timer (every half this, at most every 60 s), whether or not requests arrive. At least `1` |
 
@@ -723,9 +737,17 @@ Configures the Model Context Protocol (MCP) server.
 |-----------|------|---------|-------------|
 | `mcp.auth.enabled` | boolean | `false` | Enable MCP authentication |
 | `mcp.auth.type` | string | - | Auth type: `basic`, `bearer` (alias `jwt`), `oidc`. Anything else fails to load when `mcp.auth.enabled` (`AUTH_UNKNOWN_TYPE`) |
+| `mcp.auth.users` | array | - | Basic-auth user list (`username`, `password`, `roles`) when `mcp.auth.type: basic`; supports `$pbkdf2-sha256$` hashes and `{{env.VAR}}` |
+| `mcp.auth.jwt-secret` | string | - | HS256 signing key when `mcp.auth.type: bearer` / `jwt` |
+| `mcp.auth.jwt-issuer` | string | `flapi` | Expected JWT `iss` claim; set `""` to disable issuer verification |
+| `mcp.auth.allowed-audiences` | array[string] | `[]` | Acceptable JWT `aud` claims when non-empty |
+| `mcp.auth.require-exp` | boolean | `false` | Reject bearer JWTs missing the `exp` claim |
+| `mcp.auth.oidc` | object | - | OIDC provider settings when `mcp.auth.type: oidc` (same schema as §7.4 `auth.oidc`) |
+| `mcp.auth.canonical-resource-uri` | string | derived from request host + `mcp.path` | Explicit RFC 9728 `resource` URI advertised at `/.well-known/oauth-protected-resource` |
+| `mcp.auth.scopes-supported` | array[string] | `[]` | OAuth scopes advertised in `/.well-known/oauth-protected-resource` (`scopes_supported`) |
 | `mcp.auth.methods.<method>.required` | boolean | `true` | Per-method authentication requirement |
 
-> **Deny-by-default RBAC:** when `mcp.auth.enabled: true`, every MCP tool MUST declare `mcp-tool.allowed-roles`. A tool without that list refuses every call with `Permission denied`. This prevents a freshly-added tool from being callable by any authenticated user. Endpoints without `mcp.auth.enabled` keep working without role config — the `flapii project init` demo path stays simple.
+> **Deny-by-default RBAC & Startup Auditor:** when `mcp.auth.enabled: true`, every MCP tool MUST declare `mcp-tool.allowed-roles`. A tool without that list refuses every call with `Permission denied`, and the startup security auditor emits `MCP_TOOL_NO_ALLOWED_ROLES`. Conversely, when `mcp.auth.enabled: false` and an endpoint exposes an MCP tool alongside REST `auth.roles`, the auditor emits `MCP_BYPASSES_REST_AUTH_ROLES` (in addition to `MCP_UNAUTHENTICATED_TOOLS`) because unauthenticated MCP callers bypass REST role checks. Endpoints without `mcp.auth.enabled` keep working without role config — the `flapii project init` demo path stays simple.
 
 **Example:**
 
@@ -757,7 +779,7 @@ mcp:
 **Notes:**
 - MCP server is auto-enabled when endpoints define `mcp-tool`, `mcp-resource`, or `mcp-prompt`
 - Use `instructions-file` for large instruction sets, `instructions` for inline content
-- `tools/list`, `resources/list` and `prompts/list` are rebuilt whenever an endpoint is created, updated, deleted or reloaded (over REST or MCP); no restart is needed. Cursors from an older list are rejected. The server does not send a `list_changed` notification, so clients re-list on their own
+- `tools/list`, `resources/list` and `prompts/list` are rebuilt whenever an endpoint or dashboard is created, updated, deleted or reloaded (over REST, MCP, or `Embedder::reloadEndpoints()`); no restart is needed. Cursors from an older list are rejected. Over plain HTTP, connected SSE clients (`GET /mcp` or `GET /mcp/jsonrpc` with `Accept: text/event-stream`) receive `notifications/tools/list_changed`, `notifications/resources/list_changed`, and `notifications/prompts/list_changed` pushes (and `initialize` advertises `listChanged: true`). Under direct TLS (`enforce-https.enabled: true`), SSE streaming is disabled (`GET` returns `405` and `listChanged` is `false`), so clients re-list on their own
 - The top-level REST `auth:` block does not protect MCP; MCP uses `mcp.auth`
 
 > **Implementation:** `src/mcp_server.cpp`, `src/mcp_route_handlers.cpp`, `src/mcp_authorization_policy.cpp`, `src/mcp_description_scanner.cpp`, `src/mcp_dry_run.cpp`, `src/mcp_response_shaper.cpp`, `src/mcp_tool_rate_limiter.cpp` | **Tests:** `test/integration/test_mcp_rbac.py`, `test_mcp_dry_run.py`, `test_mcp_description_hygiene.py`, `test_mcp_response_shaping.py`, `test_mcp_per_tool_rate_limit.py`
@@ -771,7 +793,9 @@ Global authentication settings that apply to all endpoints unless overridden.
 | `auth.enabled` | boolean | `true` if the block sets `type`, `roles`, `users`, `jwt-secret`, `jwt-issuer`, `oidc` or `from-aws-secretmanager`, else `false` | Enable authentication for every REST endpoint without its own `auth:` block. The same default applies inside an endpoint's `auth:` block; only `enabled: false` turns it off |
 | `auth.type` | string | - | Default auth type: `basic`, `bearer` (alias `jwt`), `oidc`. Anything else fails to load (`AUTH_UNKNOWN_TYPE`) |
 | `auth.jwt-secret` | string | - | JWT signing key |
-| `auth.jwt-issuer` | string | - | Expected JWT issuer claim |
+| `auth.jwt-issuer` | string | `flapi` | Expected JWT issuer claim; set `""` to disable issuer verification |
+| `auth.allowed-audiences` | array[string] | `[]` | Acceptable JWT `aud` claims when non-empty |
+| `auth.require-exp` | boolean | `false` | Reject bearer JWTs missing the `exp` claim |
 | `auth.users` | array | - | User list for basic auth |
 | `auth.roles` | array[string] | `[]` | Roles a caller must hold (any one of them). Empty = any authenticated caller |
 
@@ -835,7 +859,7 @@ Global rate limiting settings.
 | `rate_limit.enabled` | boolean | `false` | Enable rate limiting globally |
 | `rate_limit.max` | integer | `100` | Maximum requests per interval |
 | `rate_limit.interval` | integer | `60` | Time window in seconds |
-| `rate_limit.key` | string | `ip` | Bucket key: `ip` (legacy, per-IP), `user` (authenticated principal only), or `user-or-ip` (principal when present, IP fallback). With `user`/`user-or-ip` every request ALSO counts against its client IP with a ceiling of 10x the limit, so rotating invalid credentials cannot mint fresh buckets; many legitimate users behind one address share that ceiling. Buckets are per endpoint **route** and HTTP method (`/items/:id` is one bucket, `GET` and `POST` on one path are limited separately). |
+| `rate_limit.key` | string | `ip` | Bucket key: `ip` (legacy, per-IP), `user` (verified authenticated principal, `anonymous` fallback), or `user-or-ip` (verified principal when authenticated, IP fallback). Auth runs before rate limiting, so rotating valid tokens for the same user share one bucket and unauthenticated/forged headers fall back rather than minting buckets; `user`/`user-or-ip` also keep a 10x per-IP backstop ceiling. Buckets are per endpoint **route** and HTTP method (`/items/:id` is one bucket, `GET` and `POST` on one path are limited separately). |
 
 **Example:**
 
@@ -920,7 +944,7 @@ Per-request JSONL audit log. Records the principal, method, target (REST path or
 |-----------|------|---------|-------------|
 | `audit.enabled` | boolean | `false` | Off by default — operators opt in |
 | `audit.sink` | string | `stdout` | `stdout` for container log collectors or `file` for a JSONL file |
-| `audit.path` | string | - | Required when `sink: file`. Created if missing |
+| `audit.path` | string | - | Required when `sink: file`. Created when serving (not during `--validate-config`) |
 | `audit.redact` | array | `[]` | Parameter names to replace with `<redacted>` (e.g. `[ssn, jwt]`) |
 
 **Example:**
@@ -937,15 +961,32 @@ audit:
 
 Each event is a single JSON line of the shape:
 ```json
-{"timestamp":"2026-05-17T05:32:11Z","request_id":"…","trace_id":"…","span_id":"…","principal":"alice","method":"tools/call","target":"customer_lookup","status":"success","row_count":1,"latency_ms":12,"params":{"id":"42"}}
+{"timestamp":"2026-05-17T05:32:11Z","request_id":"…","trace_id":"…","span_id":"…","principal":"alice","client_ip":"203.0.113.10","method":"tools/call","target":"customer_lookup","status":"success","row_count":1,"latency_ms":12,"params":{"id":"42"}}
 ```
 
 `status` is `success`, `denied` (REST 401/403), `rate_limited` (429), `dry_run` (MCP `_dryRun`),
 `error:<HTTP status>` (other REST failures) or `error:<reason>` (MCP, e.g. `error:invalid_arguments`).
 `trace_id` / `span_id` appear when the request has a
-trace. `row_count` is `-1` when the row count is not known (REST requests today).
+trace. `row_count` records returned rows on REST GETs, `rows_affected` on REST writes, and MCP tool rows; `-1` when not applicable (middleware rejections, errors). `client_ip` records the peer IP (or right-most untrusted `X-Forwarded-For` hop when behind `http.trusted-proxies`).
 
-> **Implementation:** `src/audit_logger.cpp` | **Tests:** `test/cpp/audit_logger_test.cpp`, `test/integration/test_audit_log.py`
+> **Implementation:** `src/audit_logger.cpp` | **Tests:** `test/cpp/audit_logger_test.cpp`, `test/integration/test_audit_log.py`, `test/integration/test_observability_279.py`
+
+### 2.9.3 Trusted Proxies (`http`)
+
+By default flAPI ignores `X-Forwarded-For` so direct callers cannot spoof their IP. Configure `http.trusted-proxies` to resolve client IPs behind a reverse proxy or load balancer:
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `http.trusted-proxies` | array[string] | `[]` | IPv4/IPv6 addresses or CIDR ranges (`127.0.0.1/32`, `10.0.0.0/8`, `::1/128`). When the direct peer IP matches, the right-most untrusted IP in `X-Forwarded-For` drives `key: ip` / `ip-backstop` rate limiting and audit `client_ip`. Invalid entries stop startup |
+
+```yaml
+http:
+  trusted-proxies:
+    - 127.0.0.1/32
+    - 10.0.0.0/8
+```
+
+> **Implementation:** `src/request_context.cpp`, `src/config_manager.cpp`, `src/rate_limit_middleware.cpp` | **Tests:** `test/cpp/rate_limit_middleware_test.cpp`, `test/integration/test_observability_279.py`
 
 ### 2.10 Heartbeat Configuration
 
@@ -1202,9 +1243,6 @@ connections:
     properties:
       bucket: my-data-bucket
       path: s3://my-data-bucket/data/
-
-duckdb:
-  access_mode: READ_ONLY
 ```
 
 ```yaml
@@ -1249,6 +1287,27 @@ telemetry:
 
 > **Implementation:** `src/flapi_telemetry.cpp`, `src/include/flapi_telemetry.hpp` | **Tests:** `test/cpp/test_flapi_telemetry.cpp`
 
+### 2.13 Dashboards Configuration (`dashboards`)
+
+Configures global settings for Dashboards as MCP Apps (`#307`–`#313`). Individual dashboards are defined in `dashboard:` YAML files under `template.path` or a sibling `dashboards/` directory (see [§3.6](#36-dashboards-dashboard)).
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `dashboards.ui-assets-dir` | string | auto-detected (`./ui-assets` if present, or bundled `ui-assets/`) | Directory containing versioned dashboard UI bundle assets (`manifest.json` + entry script/styles) served under `/ui-assets/<version>/...`. Must be a non-empty path without `..` |
+| `dashboards.public-origin` | string | derived from request `Host`/scheme (respecting `http.trusted-proxies`) | Explicit public origin (`https://host[:port]`, no path/query/userinfo) used for `ui://flapi/dashboards/<id>` asset URLs and Content-Security-Policy (`script-src`, `style-src`, `connect-src`) headers when running behind a reverse proxy or CDN |
+
+```yaml
+dashboards:
+  ui-assets-dir: ./ui-assets
+  public-origin: https://analytics.example.com
+```
+
+> **Implementation:** `src/config_manager.cpp`, `src/dashboard_app_handler.cpp`, `src/dashboard_loader.cpp` | **See also:** [Dashboards as MCP Apps](guides/mcp-apps.md), [Dashboards Contract](spec/components/dashboards-contract.md)
+
+### 2.14 CLI Configuration (`cli`)
+
+Optional top-level block reserved for `flapii` client metadata (for example, generated by `flapii project init` to store default connection or project preferences). The `flapi` server accepts `cli:` as a known top-level key without emitting an unknown-key warning and ignores its contents at runtime.
+
 ---
 
 ## 3. Endpoint Configuration
@@ -1268,7 +1327,7 @@ REST endpoints expose SQL queries as HTTP APIs.
 | `template-source` | string | **required** | Path to SQL template file |
 | `connection` | array[string] | **required** | Connection name(s) from flapi.yaml |
 | `with-pagination` | boolean | `true` | Wrap the query in `?limit=` (default `100`) / `?offset=` paging; the body is `{"next", "total_count", "data"}` plus `X-Total-Count`/`X-Limit`/`X-Offset`/`X-Next` headers. `limit`/`offset` are reserved; do not use them in the template. `limit=0` returns no rows and an empty `next` (the count only). `false` returns a bare JSON array |
-| `total-count` | boolean | `true` | `false`: paginated responses carry no `total_count` and no `X-Total-Count`, and flAPI never runs the `COUNT` query for them; `next` is found by reading one row past the page. For endpoints whose clients only page forward. With `true`, the `COUNT` runs only for a full page or an empty page past the end: a shorter page gives the total itself. On a DuckLake-cached endpoint whose query reads only DuckLake tables, the count is reused until the catalog's next snapshot (exact; see [caching.md](spec/components/caching.md#total_count-of-a-cached-endpoint-242)) |
+| `total-count` | boolean | `true` | `false`: paginated responses carry no `total_count` and no `X-Total-Count`, and flAPI never runs the `COUNT` query for them; `next` is found by reading one row past the page. For endpoints whose clients only page forward. With `true`, the `COUNT` runs only for a full page or an empty page past the end: a shorter page gives the total itself. For remote-URI GET queries (e.g., `s3://`, `gs://`, `az://`, `http(s)://`), `RunPaginated` uses a single-pass `COUNT(*) OVER()` window query to avoid scanning remote storage twice. On a DuckLake-cached endpoint whose query reads only DuckLake tables, the count is reused until the catalog's next snapshot (exact; see [caching.md](spec/components/caching.md#total_count-of-a-cached-endpoint-242)) |
 | `request-fields-validation` | boolean | `false` | Reject (400) a query parameter that is not a declared `field-name`. `limit`, `offset` and `format` are always allowed |
 
 A query parameter given more than once (`?x=1&x=2`) is rejected with 400
@@ -1405,6 +1464,16 @@ MCP tools expose SQL queries as callable tools for AI models.
 | `mcp-tool.name` | string | **required** | Unique tool name (alphanumeric, underscores) |
 | `mcp-tool.description` | string | **required** | Tool description for AI models |
 | `mcp-tool.result-mime-type` | string | `application/json` | Result MIME type |
+| `mcp-tool.allowed-roles` | array[string] | - | Required roles to call this tool (required when `mcp.auth.enabled: true`; `["*"]` permits any authenticated caller) |
+| `mcp-tool.async` | boolean | `false` | Enable MCP 2026-07-28 Tasks execution (`task`-augmented `tools/call` runs on background worker threads) |
+| `mcp-tool.async-after-ms` | integer | `0` | Wait up to this many milliseconds synchronously before promoting an `async: true` call to a background task |
+| `mcp-tool.response.max-rows` | integer (`>= 1`) | - | Stream-cap returned rows; sets `structuredContent.truncated` and `_meta.truncated` when cut |
+| `mcp-tool.response.redact-columns` | array[string] | `[]` | Column names replaced with `"<redacted>"` in returned rows and traced payloads |
+| `mcp-tool.response.sample` | boolean | `false` | Return only summary metadata (`row_count`, `columns`, `sampled: true`), never row values |
+| `mcp-tool.rate-limit.enabled` | boolean | `true` when block present | Enable per-tool rate limiting (keyed by verified principal, anonymous fallback) |
+| `mcp-tool.rate-limit.max` | integer | `100` | Maximum invocations per interval |
+| `mcp-tool.rate-limit.interval` | integer | `60` | Rate-limit window in seconds |
+| `mcp-tool.tracing.capture` | string | inherits `tracing.capture` | Per-tool OpenTelemetry capture tier override (`minimal`, `metadata`, `payload`, `full`) |
 
 **Example:**
 
@@ -1438,6 +1507,7 @@ MCP resources expose data as readable resources for AI models.
 | `mcp-resource.description` | string | **required** | Resource description |
 | `mcp-resource.mime-type` | string | `application/json` | Content MIME type |
 | `mcp-resource.uri-template` | string | - | `flapi://customers/{id}`: a parameterised resource, listed in `resources/templates/list` only. Each `{var}` must be a `request:` field; its validators run on `resources/read` |
+| `mcp-resource.allowed-roles` | array[string] | - | Required roles to read this resource when `mcp.auth.enabled: true` (`["*"]` permits any authenticated caller) |
 | `mcp-resource.response.max-rows` | integer (>= 1) | the file's `mcp-tool.response.max-rows`, else `1000` | Cap the rows a read returns. The read stops within about one chunk (~2048 rows) of the cap; a capped read carries `_meta.truncated` and `_meta.max_rows` (no total: counting it would be the full read the cap avoids) |
 | `mcp-resource.response.redact-columns` | array[string] | the file's `mcp-tool.response.redact-columns` | Columns replaced by `"<redacted>"` |
 
@@ -1467,6 +1537,7 @@ MCP prompts provide template-based prompts for AI models.
 | `mcp-prompt.description` | string | **required** | Prompt description |
 | `mcp-prompt.template` | string | **required** | Mustache template content (inline) |
 | `mcp-prompt.arguments` | array[string] | `[]` | Template argument names |
+| `mcp-prompt.allowed-roles` | array[string] | - | Required roles to retrieve this prompt when `mcp.auth.enabled: true` (`["*"]` permits any authenticated caller) |
 
 **Example:**
 
@@ -1552,6 +1623,36 @@ server log for it.
 
 > **Implementation:** `src/endpoint_config_parser.cpp`, `src/request_handler.cpp` | **Tests:** `test/cpp/endpoint_config_parser_test.cpp`, `test/cpp/extended_yaml_parser_test.cpp`
 
+### 3.6 Dashboards (`dashboard`)
+
+Dashboard files define interactive SQL-backed MCP Apps discovered under `template.path` or a sibling `dashboards/` directory. A dashboard YAML file contains only a single top-level `dashboard:` block; unknown top-level or `dashboard.*` keys stop startup.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `dashboard.id` | string | **required** | Unique dashboard identifier (`[A-Za-z0-9_-]+`); exposed at `flapi://dashboards/<id>` and `ui://flapi/dashboards/<id>` |
+| `dashboard.source` | string | **required** | Path to the dashboard SQL script (relative to the YAML file or project base, or remote/bundle path; must not escape project base) |
+| `dashboard.connection` | string or array[string] | **required** | Connection name(s) from `flapi.yaml` used to execute panel queries |
+| `dashboard.allowed-roles` | array[string] | - | Roles permitted to view/query this dashboard when `mcp.auth.enabled: true` (deny-by-default when absent; `["*"]` admits any authenticated caller) |
+| `dashboard.vars` | array[string] | all planned vars | Optional allowlist restricting which dashboard variables clients may override |
+| `dashboard.max-rows` | integer (`>= 1`) | - | Maximum rows returned per panel execution |
+| `dashboard.timeout-s` | integer (`1..3600`) | - | Per-panel execution timeout in seconds |
+| `dashboard.redact-columns` | array[string] | `[]` | Column names replaced with `"<redacted>"` in panel results |
+
+```yaml
+# dashboards/sales.yaml
+dashboard:
+  id: sales-overview
+  source: sales.sql
+  connection: [warehouse]
+  allowed-roles: [analyst, admin]
+  vars: [region, period]
+  max-rows: 500
+  timeout-s: 15
+  redact-columns: [customer_email]
+```
+
+> **Implementation:** `src/dashboard_loader.cpp`, `src/dashboard_executor.cpp`, `src/dashboard_app_handler.cpp` | **See also:** [Dashboards as MCP Apps](guides/mcp-apps.md), [Dashboards Contract](spec/components/dashboards-contract.md)
+
 ---
 
 ## 4. Request Parameters
@@ -1568,6 +1669,7 @@ Each request parameter is defined with the following properties:
 | `required` | boolean | `false` | Whether parameter is mandatory |
 | `default` | string | - | Default value if not provided |
 | `validators` | array | - | Array of validator configurations |
+| `mcp-header` | string | - | MCP `2026-07-28` `x-mcp-header` annotation: emits `"x-mcp-header": "<name>"` in the tool's JSON Schema so MCP clients mirror this argument into an HTTP request header. Must be a valid header name, unique per endpoint, and used on a compatible field (validated at config load) |
 | `field-type` | string | - | **No effect**: nothing reads it, and loading warns. Constrain the value with a validator (`- type: int`) instead |
 
 **Example:**
@@ -1830,10 +1932,7 @@ parameter, so the value can never change the SQL — but only when all of these 
 - the field is declared under `request:` and has a validator whose `type` is one of `int`/`integer`,
   `number`/`float`/`double`, `boolean`/`bool`, `date`, `time`, `string`, `uuid`, `email` or `enum`. A
   field without such a validator is rendered as text;
-- the reference is **not** inside a SQL string literal. flAPI replaces the tag with `?` wherever it
-  stands, so `'{{ params.x }}'` becomes the literal `'?'`, not a placeholder, and the request fails with
-  `500` (the server log, under the response's `request_id`, says `Failed to bind parameter`). Write `WHERE name = {{ params.name }}`, without quotes; the bound value
-  is typed (`VARCHAR` for string-like validators), so no quotes are needed.
+- the reference is **not** inside a SQL string literal, comment, or non-value identifier/keyword position (`FROM`, `JOIN`, `ORDER BY`, etc.) (`#277`). `PreparedTemplateRewriter` applies these site-safety checks to double-brace `{{ params.x }}` as well as `{{{ params.x }}}`, so `'{{ params.x }}'` and `FROM {{ params.tbl }}` stay **unrewritten** and are rendered via Mustache instead of becoming `'?'`. (Inside a DuckLake time-travel clause `AT (VERSION|TIMESTAMP => ...)`, triple-brace tags and quoted literals stay raw literals, whereas bare typed double-brace tags such as `AT (TIMESTAMP => {{ params.day }})` with `type: date` or `AT (VERSION => {{ params.version }})` with `type: int` bind as typed parameters.) Because `{{ }}` HTML-escapes characters like `'` and `<` when rendered as text, write `WHERE name = {{ params.name }}` (unquoted) to bind as a prepared parameter (`VARCHAR` for string-like validators) or `'{{{ params.name }}}'` when a literal string site is required (which also binds via `bindLiteral` outside sections/time-travel). flAPI logs a warning when double braces appear in quoted/non-bound sites where HTML escaping may corrupt string values.
 
 ```sql
 -- bound: outside a section, typed field, no quotes
@@ -2183,7 +2282,9 @@ JSON Web Token authentication.
 | `auth.enabled` | boolean | Enable authentication |
 | `auth.type` | string | `jwt` — an alias of `bearer` (§7.3); both behave identically |
 | `auth.jwt-secret` | string | Secret key for JWT validation |
-| `auth.jwt-issuer` | string | Expected issuer claim |
+| `auth.jwt-issuer` | string | Expected issuer claim (default `flapi`; `""` disables issuer verification) |
+| `auth.allowed-audiences` | array[string] | Acceptable `aud` claims when non-empty |
+| `auth.require-exp` | boolean | Reject tokens missing `exp` (default `false`) |
 
 **Example:**
 
@@ -2197,14 +2298,16 @@ auth:
 
 ### 7.3 Bearer Authentication
 
-Bearer token authentication with an HS256-signed JWT. `type: jwt` is the same method under another name.
+Bearer token authentication with an HS256-signed JWT (`roles` optional; `email` populates `auth.email`). `type: jwt` is the same method under another name.
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | `auth.enabled` | boolean | Enable authentication |
 | `auth.type` | string | Must be `bearer` |
 | `auth.jwt-secret` | string | Secret key for token validation |
-| `auth.jwt-issuer` | string | Expected issuer claim |
+| `auth.jwt-issuer` | string | Expected issuer claim (default `flapi`; `""` disables issuer verification) |
+| `auth.allowed-audiences` | array[string] | Acceptable `aud` claims when non-empty |
+| `auth.require-exp` | boolean | Reject tokens missing `exp` (default `false`) |
 
 **Example:**
 
@@ -2224,23 +2327,24 @@ OpenID Connect authentication with external identity providers.
 |-----------|------|---------|-------------|
 | `auth.oidc.issuer-url` | string | preset / **required** for `generic` | OIDC provider URL. May contain `{tenant}`, `{realm}`, `{domain}` placeholders |
 | `auth.oidc.client-id` | string | **required** | OAuth client ID |
-| `auth.oidc.client-secret` | string | - | OAuth client secret |
-| `auth.oidc.provider-type` | string | `generic` | Provider: `google`, `microsoft` (aliases `azure`, `azure-ad`, `entra`), `keycloak`, `auth0`, `okta`, `github`, `generic` |
+| `auth.oidc.client-secret` | string | - | OAuth client secret (parsed; unused by JWT validation, warns at load) |
+| `auth.oidc.provider-type` | string | `generic` | Provider: `google`, `microsoft` (aliases `azure`, `azure-ad`, `entra`), `keycloak`, `auth0` (`https://{domain}.auth0.com/`), `okta`, `github` (deprecated: opaque OAuth tokens, warns at load), `generic` |
 | `auth.oidc.tenant-id` | string | - | Substituted for `{tenant}` in `issuer-url` (alias key `tenant`). Microsoft's default issuer is `https://login.microsoftonline.com/{tenant}/v2.0` |
 | `auth.oidc.realm` | string | - | Substituted for `{realm}`. Keycloak's default issuer is `https://{domain}/realms/{realm}` |
 | `auth.oidc.domain` | string | - | Substituted for `{domain}` (Keycloak host, Auth0/Okta tenant name) |
-| `auth.oidc.allowed-audiences` | array[string] | - | Acceptable `aud` claims |
-| `auth.oidc.verify-expiration` | boolean | `true` | Verify token expiration |
-| `auth.oidc.clock-skew-seconds` | integer | `300` | Allowed clock skew |
-| `auth.oidc.username-claim` | string | `sub` | Claim for username |
+| `auth.oidc.allowed-audiences` | array[string] | - | Acceptable `aud` claims; falls back to `client-id` when empty and `client-id` is set |
+| `auth.oidc.verify-expiration` | boolean | `true` | Verify token temporal claims (`exp`, `nbf`, and future `iat`) within `clock-skew-seconds` |
+| `auth.oidc.clock-skew-seconds` | integer | `300` | Allowed clock skew for `exp`, `nbf`, and future `iat` checks |
+| `auth.oidc.username-claim` | string | `sub` | Claim for username (explicit values are preserved by presets; if the configured claim is missing or empty, falls back to `sub`; tokens with an empty `sub` are rejected) |
 | `auth.oidc.email-claim` | string | `email` | Claim for email |
-| `auth.oidc.roles-claim` | string | `roles` | Claim for roles |
-| `auth.oidc.groups-claim` | string | `groups` | Claim for groups |
-| `auth.oidc.role-claim-path` | string | - | Path for nested claims |
-| `auth.oidc.enable-client-credentials` | boolean | `false` | Enable client credentials flow |
-| `auth.oidc.enable-refresh-tokens` | boolean | `false` | Enable refresh tokens |
-| `auth.oidc.scopes` | array[string] | - | OAuth scopes |
+| `auth.oidc.roles-claim` | string | `roles` | Claim for roles (checks flat dotted key first, then nested dot paths) |
+| `auth.oidc.groups-claim` | string | `groups` | Claim for groups (parsed; unused by RBAC, warns at load) |
+| `auth.oidc.role-claim-path` | string | - | Path for nested or dotted claims (takes precedence over `roles-claim`) |
+| `auth.oidc.enable-client-credentials` | boolean | `false` | Client credentials flow flag (parsed; unused by validation, warns at load) |
+| `auth.oidc.enable-refresh-tokens` | boolean | `false` | Refresh tokens flag (parsed; unused by validation, warns at load) |
+| `auth.oidc.scopes` | array[string] | - | OAuth scopes (parsed; unused by validation, warns at load) |
 | `auth.oidc.jwks-cache-hours` | integer | `24` | JWKS cache duration |
+| `auth.oidc.jwks-cooldown-seconds` | integer | `30` | Cooldown after an unresolved unknown-`kid` JWKS miss |
 
 **Example:**
 
@@ -2285,14 +2389,13 @@ The secret's `SecretString` is `{"auth": [{"username": "...", "password": "...",
 |-----------|------|-------------|
 | `auth.from-aws-secretmanager.secret-name` | string | AWS secret name or ARN (required) |
 | `auth.from-aws-secretmanager.region` | string | AWS region; else `AWS_REGION`, else `AWS_DEFAULT_REGION`, else the active AWS profile's region, else a startup error |
-| `auth.from-aws-secretmanager.secret-id` | string | AWS access key ID. Set together with `secret-key`, or neither (the AWS SDK's default credential chain) |
-| `auth.from-aws-secretmanager.secret-key` | string | AWS secret access key |
+| `auth.from-aws-secretmanager.secret-id` | string | AWS access key ID. Set together with `secret-key`, or neither (the AWS SDK's default credential chain). Over Config Service, only `'{{env.VAR}}'` references are accepted; raw plaintext keys are rejected (`400`) |
+| `auth.from-aws-secretmanager.secret-key` | string | AWS secret access key (Config Service accepts `'{{env.VAR}}'` references only) |
+| `auth.from-aws-secretmanager.refresh` | string | Optional background refresh interval (e.g. `'30s'`, `'5m'`, `'1h'`). Re-fetches the secret on schedule, invalidates the PBKDF2 cache when users change, and retains prior users on transient AWS failures |
 | `auth.from-aws-secretmanager.secret-table` | string | **Ignored** (a startup warning says so). The user list is held in flAPI's memory, not in a table |
 | `auth.from-aws-secretmanager.init` | string | Deprecated: SQL creating a DuckDB S3 secret named after `secret-name` (non-alphanumerics → `_`). Runs in a private DuckDB, never the one templates use, so it has no side effects there |
 
-- Read by `type: basic` blocks only. The secret is fetched **once, at startup**, per `secret-name`, however many
-  endpoints share it; blocks sharing a name must agree on region, credentials and `init`. To rotate users, update
-  the secret and restart flAPI.
+- Read by `type: basic` blocks only. Fetched at startup per `secret-name`, and synced off the request path on endpoint reloads or Config Service endpoint creation/updates; blocks sharing a name must agree on region, credentials and `init`. Rotate users immediately with `POST /api/v1/_config/auth/secrets/refresh` or automatically via `refresh:`.
 - `AWS_ENDPOINT_URL_SECRETS_MANAGER` replaces AWS's endpoint unless `AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=true`
   (startup warns while it is active). `AWS_ENDPOINT_URL` is not used for it. Plain `http://` only to a loopback
   host, or with `FLAPI_ALLOW_INSECURE_SECRETS_ENDPOINT=1`.
@@ -2322,28 +2425,28 @@ Specifies how database operations are executed.
 
 ### 8.1 Read Operations
 
-Read operations (queries) are the default for `GET`, `HEAD`, and `OPTIONS` methods.
+Read operations (queries) are the default for `GET`, `HEAD`, and `OPTIONS` methods. Setting `operation.type: Read` explicitly on a `POST`, `PUT`, `PATCH`, or `DELETE` endpoint also runs the read path: `field-in: body` JSON parameters are extracted alongside query/path/header parameters, validators and pagination apply as usual, and no write transaction or write-cache maintenance runs. Malformed JSON request bodies on a `POST`-read (or write) endpoint are rejected with HTTP `400` rather than silently treated as empty. For paginated `POST`-read endpoints, the generated `next` link carries only URL-encoded query parameters (body parameters are never serialized into the `next` URL).
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `operation.type` | string | `Read` | Operation type (auto-detected) |
+| `operation.type` | string | `Read` | Operation type (auto-detected from method; set `Read` on `POST` etc. for JSON-body reads) |
 
 ### 8.2 Write Operations
 
-Write operations are auto-detected for `POST`, `PUT`, `PATCH`, and `DELETE` methods. All four run the
+Write operations are auto-detected for `POST`, `PUT`, `PATCH`, and `DELETE` methods unless `operation.type: Read` is set. All four run the
 write path: parameters are extracted and validated, the template is rendered and executed, and the
-response is `{"rows_affected": n}` with status `201` for `POST` and `200` for `PUT`/`PATCH`/`DELETE`; rows a
-`RETURNING` sends back come under `data` (`returns-data: true` makes `data` present, `[]`, even when there are none). `n` is the number
+response is `{"rows_affected": n}` with status `201` for `POST` and `200` for `PUT`/`PATCH`/`DELETE`; rows from a
+`RETURNING` clause (`INSERT`, `UPDATE`, `DELETE`, or `MERGE ... RETURNING`) or a single/trailing `SELECT` (including `WITH ... SELECT`) come under `data` (`returns-data: true` returns `data` for single-statement `SELECT` templates and keeps `"data": []` even when no rows matched). `n` is the number
 of rows changed - DuckDB's count, summed over the template's statements; for a `RETURNING` statement, the rows
 it returned - so an `UPDATE` of five rows answers 5 and a `DELETE` that matched nothing answers 0. A `DELETE`
 endpoint is no different — its template is the `DELETE FROM …` statement, and as an MCP tool it is a write
 too (cache maintenance after it, write result). With `returns-data: true` the body always has `data`:
-`[]` when the `RETURNING` matched no row.
+`[]` when the query matched no row.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `operation.type` | string | `Write` | Operation type |
-| `operation.returns-data` | boolean | `false` | Whether operation returns results (RETURNING clause) |
+| `operation.returns-data` | boolean | `false` | Whether operation returns results (`RETURNING` clause or single/trailing `SELECT`) |
 | `operation.transaction` | boolean | `true` | Wrap in transaction |
 | `operation.validate-before-write` | boolean | `true` | Apply strict validation |
 
@@ -2360,7 +2463,8 @@ operation:
   validate-before-write: true
 
 # The cache this write refreshes: name the read endpoint's table and populate template.
-# A write refreshes only the cache its OWN block names; without `table` nothing is refreshed.
+# A write endpoint with `cache.enabled: true` MUST declare `cache.template-file` (startup
+# and `--validate-config` reject configs missing it). Without `table` nothing is refreshed.
 cache:
   enabled: true
   table: products_cache
@@ -2393,10 +2497,11 @@ SELECT * FROM table
 WHERE id = {{ params.id }}        -- with `validators: [{type: int}]` → bound as int64
 ```
 
-The placeholder is only used **outside** `{{#...}}`/`{{^...}}` sections and **outside** SQL string
-literals: inside a section the value is rendered as text, and `'{{ params.x }}'` turns into the literal
-`'?'` (the request then fails with `500`; the server log says `Failed to bind parameter`). See
-[§5.9](#59-the-sql-injection-screen-is-a-safety-net-not-the-defence).
+The placeholder is only used **outside** `{{#...}}`/`{{^...}}` sections, **outside** SQL string
+literals, comments, and non-value identifier/keyword
+positions (`#277`). Inside any of those sites (such as `'{{ params.x }}'` or `FROM {{ params.tbl }}`), `{{ params.x }}`
+stays unrewritten and is rendered by Mustache as HTML-escaped text (flAPI warns when double braces risk
+HTML-escaping in SQL). Inside `AT (VERSION|TIMESTAMP => ...)`, bare typed `{{ params.x }}` (e.g. `type: date` or `type: int`) still binds as a typed parameter while triple-brace and quoted forms stay raw literals. See [§5.9](#59-the-sql-injection-screen-is-a-safety-net-not-the-defence).
 
 **Triple Braces `{{{ }}}`** - Renders the raw value with no HTML entity escaping. For a typed field at a plain value site outside every section (`= {{{ params.x }}}`, `= '{{{ params.x }}}'`, `LIKE '%{{{ params.x }}}%'`) the rewriter binds the value just like `{{ }}` does (see [§5.9](#59-the-sql-injection-screen-is-a-safety-net-not-the-defence)); everywhere else (inside sections, identifiers, typed literals such as `DATE '...'`, `AT (VERSION|TIMESTAMP => ...)`) it is raw text:
 
@@ -2512,7 +2617,7 @@ WHERE name LIKE '%{{{ params.name }}}%'
 WHERE name = '{{{ params.name }}}'
 ```
 
-Use triple braces (`{{{ params.X }}}`) inside sections and when the value is part of the SQL text — an identifier (validate it with `enum`), a typed literal (`DATE '{{{ params.d }}}'`), or an `AT (VERSION|TIMESTAMP => ...)` argument; those sites are rendered raw. A bare double-brace `{{ params.x }}` inside `AT (...)` stays bound: that works for `int` and `date` fields, but DuckLake cannot take a bound string there, so write `AT (TIMESTAMP => CAST('{{{ params.ts }}}' AS TIMESTAMP))` with a strict `pattern:` validator on `ts`.
+Use triple braces (`{{{ params.X }}}`) inside sections and when the value is part of the SQL text — an identifier (validate it with `enum`), a typed literal (`DATE '{{{ params.d }}}'`), or an `AT (VERSION|TIMESTAMP => ...)` argument; those sites are rendered raw (both `{{ params.x }}` and `{{{ params.x }}}` stay unrewritten inside `AT (...)` per `#277`, and triple braces avoid HTML-escaping). For a DuckLake timestamp, write `AT (TIMESTAMP => CAST('{{{ params.ts }}}' AS TIMESTAMP))` with a strict `pattern:` validator on `ts`.
 
 **3. Provide Default Values:**
 
@@ -2780,14 +2885,27 @@ flAPI supports both hyphenated and camelCase naming for backward compatibility:
 |---------------|---------------|
 | `http-port` | `8080` |
 | `http-host` | `"0.0.0.0"` |
+| `http.trusted-proxies` | `[]` |
+| `cors.reject-disallowed-origins` | `false` |
+| `max-request-body-bytes` | `16777216` (16 MiB) |
+| `template.strict-endpoint-keys` | `false` |
 | `duckdb.db_path` | `:memory:` |
 | `duckdb.access_mode` | `READ_WRITE` |
+| `duckdb.allow-unsigned-extensions` | `true` |
 | `ducklake.alias` | `"cache"` |
 | `ducklake.enabled` | `false` |
 | `ducklake.scheduler.enabled` | `true` |
 | `ducklake.scheduler.scan-interval` | `min(heartbeat.worker-interval, shortest cache.schedule)`, at least 1 s |
 | `ducklake.compaction.enabled` | `false` |
 | `mcp.enabled` | `true` |
+| `mcp.path` | `"/mcp"` |
+| `mcp.page-size` | `0` (disabled) |
+| `mcp.sessions.max-count` | `1000` |
+| `mcp.sessions.idle-timeout-s` | `1800` |
+| `mcp.tasks.workers` | `2` |
+| `mcp.tasks.queue-depth` | `32` |
+| `mcp.tasks.default-ttl-ms` | `3600000` |
+| `mcp.tasks.poll-interval-ms` | `1000` |
 | `mcp.auth.enabled` | `false` |
 | `auth.enabled` | `true` when the `auth:` block configures authentication, else `false` |
 | `auth.roles` | `[]` (any authenticated caller) |
@@ -2811,6 +2929,8 @@ flAPI supports both hyphenated and camelCase naming for backward compatibility:
 | `preventSqlInjection` | `true` |
 | `mcp-tool.result-mime-type` | `application/json` |
 | `mcp-resource.mime-type` | `application/json` |
+| `auth.jwt-issuer` | `"flapi"` |
+| `auth.require-exp` | `false` |
 | `auth.oidc.verify-expiration` | `true` |
 | `auth.oidc.clock-skew-seconds` | `300` |
 | `auth.oidc.username-claim` | `sub` |
@@ -2818,6 +2938,7 @@ flAPI supports both hyphenated and camelCase naming for backward compatibility:
 | `auth.oidc.roles-claim` | `roles` |
 | `auth.oidc.groups-claim` | `groups` |
 | `auth.oidc.jwks-cache-hours` | `24` |
+| `auth.oidc.jwks-cooldown-seconds` | `30` |
 
 ---
 

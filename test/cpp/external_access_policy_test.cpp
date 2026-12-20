@@ -2,6 +2,7 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <algorithm>
+#include <cstdlib>
 #include <filesystem>
 #include <string>
 
@@ -264,5 +265,178 @@ TEST_CASE("The allow list carries the CA bundle and strips file://", "[external_
     CHECK(Contains(allow.directories, "/srv/data/"));
     if (fs::exists(bundle)) {
         CHECK(Contains(allow.paths, bundle));
+    }
+}
+
+// --------------------------------------------------------------------------- #262, #266, #259
+
+namespace {
+
+struct EnvVarScope {
+    std::string name;
+    bool had_old = false;
+    std::string old_value;
+
+    EnvVarScope(const char* var_name, const char* new_value) : name(var_name) {
+        if (const char* prev = std::getenv(var_name)) {
+            had_old = true;
+            old_value = prev;
+        }
+        if (new_value != nullptr) {
+            setenv(var_name, new_value, 1);
+        } else {
+            unsetenv(var_name);
+        }
+    }
+
+    ~EnvVarScope() {
+        if (had_old) {
+            setenv(name.c_str(), old_value.c_str(), 1);
+        } else {
+            unsetenv(name.c_str());
+        }
+    }
+};
+
+}  // namespace
+
+TEST_CASE("FLAPI_EXTERNAL_ACCESS_FLOOR enforces restricted over full and omitted blocks (#262)",
+          "[external_access][config][hardening]") {
+    SECTION("floor=restricted overrides explicit external-access: full") {
+        EnvVarScope env("FLAPI_EXTERNAL_ACCESS_FLOOR", "restricted");
+        TempTestConfig config(ConfigWith("duckdb-hardening:\n  external-access: full\n"),
+                              "flapi_hardening_floor_full");
+        auto manager = config.createConfigManager();
+        CHECK(manager->getDuckDBHardeningConfig().external_access == ExternalAccessMode::Restricted);
+    }
+
+    SECTION("floor=restricted overrides omitted duckdb-hardening block") {
+        EnvVarScope env("FLAPI_EXTERNAL_ACCESS_FLOOR", "restricted");
+        TempTestConfig config(ConfigWith(""), "flapi_hardening_floor_omitted");
+        auto manager = config.createConfigManager();
+        CHECK(manager->getDuckDBHardeningConfig().external_access == ExternalAccessMode::Restricted);
+    }
+
+    SECTION("floor=full does not lower external-access: restricted") {
+        EnvVarScope env("FLAPI_EXTERNAL_ACCESS_FLOOR", "full");
+        TempTestConfig config(ConfigWith("duckdb-hardening:\n  external-access: restricted\n"),
+                              "flapi_hardening_floor_loose");
+        auto manager = config.createConfigManager();
+        CHECK(manager->getDuckDBHardeningConfig().external_access == ExternalAccessMode::Restricted);
+    }
+}
+
+TEST_CASE("http(s) URLs with userinfo in allow-list are refused under restricted (#266)",
+          "[external_access][config][security]") {
+    SECTION("user:pass@ in allowed-directories under explicit restricted") {
+        TempTestConfig config(ConfigWith("duckdb-hardening:\n  external-access: restricted\n"
+                                         "  allowed-directories: ['https://alice:TOPSECRET99@example.com/dir/']\n"),
+                              "flapi_hardening_userinfo_dirs");
+        try {
+            config.createConfigManager();
+            FAIL("expected userinfo in allowed-directories to be refused");
+        } catch (const std::exception& e) {
+            const std::string msg = e.what();
+            CHECK(msg.find("duckdb-hardening.allowed-directories") != std::string::npos);
+            CHECK(msg.find("TOPSECRET99") == std::string::npos);
+        }
+    }
+
+    SECTION("user@ in allowed-directories under restricted floor overriding full") {
+        EnvVarScope env("FLAPI_EXTERNAL_ACCESS_FLOOR", "restricted");
+        TempTestConfig config(ConfigWith("duckdb-hardening:\n  external-access: full\n"
+                                         "  allowed-directories: ['http://alice@example.com/dir/']\n"),
+                              "flapi_hardening_userinfo_floor");
+        try {
+            config.createConfigManager();
+            FAIL("expected userinfo in allowed-directories to be refused under restricted floor");
+        } catch (const std::exception& e) {
+            const std::string msg = e.what();
+            CHECK(msg.find("duckdb-hardening.allowed-directories") != std::string::npos);
+            CHECK(msg.find("alice@") == std::string::npos);
+        }
+    }
+
+    SECTION("user:pass@ in allowed-paths under restricted") {
+        TempTestConfig config(ConfigWith("duckdb-hardening:\n  external-access: restricted\n"
+                                         "  allowed-paths: ['https://alice:TOPSECRET99@example.com/file.csv']\n"),
+                              "flapi_hardening_userinfo_paths");
+        try {
+            config.createConfigManager();
+            FAIL("expected userinfo in allowed-paths to be refused");
+        } catch (const std::exception& e) {
+            const std::string msg = e.what();
+            CHECK(msg.find("duckdb-hardening.allowed-paths") != std::string::npos);
+            CHECK(msg.find("TOPSECRET99") == std::string::npos);
+        }
+    }
+
+    SECTION("@ in path or query is not userinfo and remains allowed") {
+        TempTestConfig config(ConfigWith("duckdb-hardening:\n  external-access: restricted\n"
+                                         "  allowed-directories: ['https://example.com/@org/data/']\n"),
+                              "flapi_hardening_at_in_path");
+        CHECK_NOTHROW(config.createConfigManager());
+    }
+}
+
+TEST_CASE("RefusedTemplateStatement refuses write_log in restricted templates (#259)",
+          "[external_access][security]") {
+    for (const char* sql : {
+             "SELECT write_log('GET https://evil.test 200', log_type := 'HTTP')",
+             "SELECT main.write_log('spoof', log_type := 'HTTP')",
+             "SELECT coalesce(WRITE_LOG('spoof', log_type := 'HTTP'), 'ok')",
+             "WITH c AS (SELECT write_log('spoof', log_type := 'HTTP')) SELECT * FROM c",
+             "SELECT (SELECT write_log('spoof', log_type := 'HTTP'))",
+             "CREATE TABLE t AS SELECT write_log('spoof', log_type := 'HTTP')",
+             "SET VARIABLE x = write_log('GET https://evil.test 200', log_type := 'HTTP'); SELECT getvariable('x')",
+             "SET SESSION schema = write_log('GET https://evil.test 200', log_type := 'HTTP')",
+             "PREPARE p AS SELECT $1; EXECUTE p(write_log('GET https://evil.test 200', log_type := 'HTTP'))",
+         }) {
+        INFO(sql);
+        const auto refused = RefusedTemplateStatement(sql);
+        REQUIRE(refused.has_value());
+        CHECK(refused->find("write_log") != std::string::npos);
+    }
+
+    RestrictedScope scope(true);
+    CHECK_THROWS_WITH(RefuseRestrictedTemplateStatements("SELECT write_log('x', log_type := 'HTTP')"),
+                      Catch::Matchers::ContainsSubstring("write_log"));
+}
+
+TEST_CASE("RefusedTemplateStatement refuses write_log in DDL, COPY options, macro defaults, index and ALTER AST (AS-01)",
+          "[external_access][security]") {
+    for (const char* sql : {
+             "COPY (SELECT 1 AS a) TO '/tmp/out.csv' (FORMAT csv, HEADER (write_log('spoof', log_type := 'HTTP') IS NOT NULL))",
+             "COPY (SELECT 1 AS a) TO '/tmp/out.csv' (PARTITION_BY (write_log('spoof', log_type := 'HTTP')))",
+             "CREATE TABLE t (x INT DEFAULT write_log('spoof', log_type := 'HTTP'))",
+             "CREATE TABLE t (x INT, y VARCHAR GENERATED ALWAYS AS (write_log('spoof', log_type := 'HTTP')) VIRTUAL)",
+             "CREATE TABLE t (x INT, CHECK (write_log('spoof', log_type := 'HTTP') IS NOT NULL))",
+             "CREATE MACRO m(x := write_log('spoof', log_type := 'HTTP')) AS x",
+             "CREATE MACRO tm(x := write_log('spoof', log_type := 'HTTP')) AS TABLE SELECT x",
+             "CREATE INDEX idx_wl ON t ((write_log('spoof', log_type := 'HTTP')))",
+             "CREATE TYPE e_wl AS ENUM (SELECT write_log('spoof', log_type := 'HTTP'))",
+             "ALTER TABLE t ADD COLUMN y INT DEFAULT write_log('spoof', log_type := 'HTTP')",
+             "ALTER TABLE t ALTER COLUMN x TYPE VARCHAR USING write_log('spoof', log_type := 'HTTP')",
+             "ALTER TABLE t ALTER COLUMN x SET DEFAULT write_log('spoof', log_type := 'HTTP')",
+             "ALTER TABLE t ADD CHECK (write_log('spoof', log_type := 'HTTP') IS NOT NULL)",
+             "ALTER TABLE t SET PARTITIONED BY (write_log('spoof', log_type := 'HTTP'))",
+             "ALTER TABLE t SET SORTED BY (write_log('spoof', log_type := 'HTTP'))",
+         }) {
+        INFO(sql);
+        const auto refused = RefusedTemplateStatement(sql);
+        REQUIRE(refused.has_value());
+        CHECK(refused->find("write_log") != std::string::npos);
+    }
+
+    // Benign DDL/COPY without write_log must remain allowed.
+    for (const char* ok_sql : {
+             "CREATE TABLE t (x INT DEFAULT 0, CHECK (x >= 0))",
+             "CREATE MACRO m(x := 42) AS x + 1",
+             "CREATE INDEX idx_x ON t (x)",
+             "ALTER TABLE t ADD COLUMN y INT DEFAULT 1",
+             "ALTER TABLE t ALTER COLUMN x TYPE VARCHAR USING CAST(x AS VARCHAR)",
+         }) {
+        INFO(ok_sql);
+        CHECK_FALSE(RefusedTemplateStatement(ok_sql).has_value());
     }
 }

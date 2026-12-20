@@ -149,7 +149,7 @@ WHERE 1=1
 
 **Tradeoffs:**
 - (+) Simple, declarative templates
-- (+) Security: triple braces escape quotes
+- (+) Prepared-statement binding for typed `{{ params.x }}` and plain-value `{{{ params.x }}}` sites outside sections (note: neither brace form performs SQL quote escaping; validators and binding provide the defence)
 - (+) Familiar syntax
 - (-) Limited logic capabilities
 - (-) No loops or complex conditionals
@@ -215,28 +215,21 @@ cache:
   request rejected before the handler.
 
 **Implementation:**
-```cpp
-// src/include/flapi_app.hpp - the ONE spelling of the app type
-using FlapiApp = crow::App<RequestContextMiddleware,
-                           crow::CORSHandler,
-                           FlapiCorsMiddleware,
-                           RateLimitMiddleware,
-                           AuthMiddleware>;
-```
 
-**Spell the alias, never `crow::App<...>`.** Two literal spellings produce two
-*distinct, valid* `crow::App` instantiations — a second middleware tuple,
-default-constructed and never configured. It presents as "MCP spans are missing",
-which is a long way from the cause. `scripts/check_crow_app_alias.sh` fails the
-build on a bare `crow::App<`.
+`FlapiApp` is defined once in `src/include/flapi_app.hpp` (with compile-time `static_assert` checks on middleware positions) and never spelled out again elsewhere. Spelling a second Crow app template instantiation anywhere else produces a distinct, valid C++ type with a default-constructed, unconfigured middleware tuple — which presents as "MCP spans are missing" or missing auth/CORS. `scripts/check_crow_app_alias.sh` fails CI on any bare instantiation outside `flapi_app.hpp`.
 
-**Middleware order:**
+**Middleware order (`FlapiApp`):**
 1. `RequestContextMiddleware` — request identity, SERVER span, audit line. Leftmost
-   so that requests rejected later are still observed.
-2. `crow::CORSHandler` — CORS headers
-3. `FlapiCorsMiddleware` — flAPI's origin handling
-4. `RateLimitMiddleware` — request rate limiting
-5. `AuthMiddleware` — JWT/Basic/OIDC authentication
+   so that requests rejected later (401, 403, 429) are still observed.
+2. `FlapiCorsMiddleware` — flAPI's origin allowlist and `cors.reject-disallowed-origins` policy.
+   Declared *before* `crow::CORSHandler` because `after_handle` runs in reverse order, giving
+   `FlapiCorsMiddleware` the last word to overwrite or strip Crow's default wildcard headers.
+3. `crow::CORSHandler` — Crow's built-in CORS baseline handling.
+4. `AuthMiddleware` — JWT/Basic/OIDC authentication and role enforcement (with a pre-auth per-IP
+   rate-limit backstop so unauthenticated floods cannot exhaust auth/PBKDF2 workers). Runs before
+   `RateLimitMiddleware` so `user` / `user-or-ip` rate-limit buckets key on verified principals
+   rather than forged or rotated `Authorization` headers.
+5. `RateLimitMiddleware` — request rate limiting (per-IP, verified-principal `user`, or `user-or-ip`).
 
 **Tradeoffs:**
 - (+) Separation of concerns
@@ -296,12 +289,11 @@ MCPResponse dispatchMCPRequest(const MCPRequest& request) {
 
 **Security layers:**
 1. **Validators** - Whitelist validation (type, range, pattern)
-2. **Triple braces** - Quote escaping in templates
-3. **Parameterized queries** - Where applicable
-4. **Input constraints** - Length limits, allowed characters
-5. **Authorisation** - `auth.roles` is enforced (`403`); a top-level `auth:` block protects every
-   endpoint that does not declare its own (§12)
-6. **Opaque server errors** - a `500` carries only a `request_id`; the SQL, paths and database error
+2. **Prepared-statement parameter binding** - Typed `{{ params.x }}` and plain-value `{{{ params.x }}}` sites outside sections bind via `duckdb_bind_*` (neither brace form performs SQL quote escaping; inside sections and identifier slots, validators and quoting discipline are the defence)
+3. **Input constraints** - Length limits, allowed characters, body size limit (`max-request-body-bytes`)
+4. **Authorisation** - `auth.roles` is enforced (`403`); a top-level `auth:` block protects every
+   endpoint that does not declare its own (§12); deny-by-default `allowed-roles` on MCP tools and dashboards
+5. **Opaque server errors** - a `500` carries only a `request_id`; the SQL, paths and database error
    go to the server log under that id, never to the caller
 
 **Implementation:**
@@ -804,11 +796,13 @@ prefix with flAPI's credentials. Keep those credentials and files read-only wher
 **Known limit - redirects:** DuckDB checks the URL of an HTTP request, then follows redirects without checking
 again, so an allowed http(s) origin that redirects reaches anywhere. Allow only origins that do not redirect.
 
-**Not covered:** whoever writes `flapi.yaml` chooses the mode (`full` is one line away for a bucket writer);
-connection `init` SQL and `duckdb:` settings run before the policy (an endpoint's
-`auth.from-aws-secretmanager.init` does not: its private DuckDB is switched off and locked the same way before it
-runs); a local `flapi.yaml` with a remote
-`template.path` is `full` under `auto`.
+**Operator floor and boundaries:** an operator can enforce a minimum restriction floor with
+`--external-access-floor restricted` or `FLAPI_EXTERNAL_ACCESS_FLOOR=restricted` (`#262`), preventing
+`flapi.yaml` (including a remote bucket config) from lowering the policy to `full`. Without a floor,
+whoever writes `flapi.yaml` chooses the mode. Connection `init` SQL and `duckdb:` settings run before
+the policy (an endpoint's `auth.from-aws-secretmanager.init` does not: its private DuckDB is switched
+off and locked the same way before it runs); a local `flapi.yaml` with a remote `template.path` is
+`full` under `auto` unless restricted by config or floor.
 
 **Code:** `src/database_manager.cpp` (`applyExternalAccessPolicy`, `ComputeExternalAccessAllowList`),
 `src/external_access_policy.cpp`, `src/config_manager.cpp` (`parseDuckDBHardeningConfig`), `src/main.cpp`;

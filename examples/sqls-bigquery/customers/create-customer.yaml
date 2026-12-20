@@ -4,7 +4,6 @@ method: POST
 request:
   - field-name: name
     field-in: body
-    field-type: string
     required: true
     validators:
       - type: string
@@ -12,7 +11,7 @@ request:
         max-length: 200
 
 template-source: create-customer.sql
-connection: [bigquery-kaercher]
+connection: [bigquery-demo]
 
 operation:
   type: Write

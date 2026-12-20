@@ -3,15 +3,24 @@
 #include <crow.h>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <set>
+#include <unordered_set>
+#include <vector>
 #include "crow/middlewares/cors.h"
 #include "crow/compression.h"
 
 #include "config_manager.hpp"
+#include "dashboard_config.hpp"
+#include "dashboard_executor.hpp"
+#include "dashboard_view.hpp"
+#include "dashboard_app_handler.hpp"
 #include "cors_middleware.hpp"
 #include "flapi_app.hpp"
 #include "database_manager.hpp"
@@ -50,7 +59,19 @@ public:
                              int port = 8080,
                              bool persist_tasks = true);
 
-    ~MCPRouteHandlers() = default;
+    ~MCPRouteHandlers();
+
+    /**
+     * Close all active SSE notification streams cleanly before Crow stops its io_contexts.
+     */
+    void shutdown();
+
+    class SSEStreamBase {
+    public:
+        virtual ~SSEStreamBase() = default;
+        virtual bool requestClose() = 0;
+        virtual void closeWithoutIo() = 0;
+    };
 
     /**
      * Register all MCP routes with the provided Crow application.
@@ -84,6 +105,10 @@ public:
      * flAPI's per-endpoint allowed-roles checks, the authorizer decides alone.
      */
     void setCallAuthorizer(McpCallAuthorizer authorizer, bool only_authorization = false);
+    // Embedder::Options::mcp_call_finished. Set once, before the server starts serving.
+    void setCallFinished(McpCallFinished callback);
+    // Embedder::Options::mcp_auth_failed. Set once, before the server starts serving.
+    void setAuthFailed(McpAuthFailed callback);
     // Embedder::Options::public_tool_error, handed to the tool handler.
     void setPublicToolError(std::function<std::string(const std::string&, const std::string&)> publisher);
     // Embedder::Options::mcp_task_hooks. Set once, before the server starts serving.
@@ -98,7 +123,6 @@ public:
 
 private:
     // HTTP route handlers
-    crow::response handleInitialize(const crow::request& req);
     crow::response handleToolsList(const crow::request& req);
     crow::response handleToolsCall(const crow::request& req);
     crow::response handleResourcesList(const crow::request& req);
@@ -108,7 +132,30 @@ private:
     // The host's answer for a call that runs something, or nullopt to go on.
     /// A JSON-RPC error object; `message` is escaped.
     static std::string jsonRpcError(int code, const std::string& message);
-    std::optional<MCPResponse> askHostAboutCall(const MCPRequest& request, const crow::request& http_req) const;
+    // Owns the parsed params/principal so McpCall stays valid through execution and mcp_call_finished.
+    struct PreparedHostCall {
+        std::string method;
+        std::string name;
+        McpPrincipal principal;
+        crow::json::rvalue params_storage;
+        bool has_arguments = false;
+        const EndpointConfig* endpoint = nullptr;
+
+        McpCall view(const crow::request& http_req) const {
+            const crow::json::rvalue* args =
+                (has_arguments && params_storage && params_storage.t() == crow::json::type::Object &&
+                 params_storage.has("arguments"))
+                    ? &params_storage["arguments"]
+                    : nullptr;
+            return McpCall{method, name, http_req, principal, args, endpoint};
+        }
+    };
+    PreparedHostCall prepareHostCall(const MCPRequest& request, const crow::request& http_req) const;
+    std::optional<MCPResponse> askHostAboutPreparedCall(const MCPRequest& request,
+                                                        const PreparedHostCall& prepared,
+                                                        const crow::request& http_req) const;
+    void notifyCallFinished(const McpCall& call, const MCPResponse& response, std::int64_t duration_ms) const;
+    void notifyAuthFailed(const crow::request& http_req) const;
     // The caller as flAPI's MCP authentication finds it (McpCall::principal).
     McpPrincipal principalOf(const crow::request& http_req) const;
     // The host's listing filter's answer for one item; an exception is false.
@@ -123,15 +170,21 @@ private:
     MCPResponse handleResourcesReadRequest(const MCPRequest& request, const crow::request& http_req) const;
 
     // Request parsing and validation
-    std::optional<MCPRequest> parseMCPRequest(const crow::request& req) const;
+    std::optional<MCPRequest> parseMCPRequest(const crow::request& req,
+                                              int& out_error_code,
+                                              std::string& out_error_message,
+                                              std::string& out_id_raw) const;
     MCPRequest extractRequestFields(const crow::json::wvalue& json_request) const;
-    bool validateMCPRequest(const MCPRequest& request) const;
+    bool validateMCPRequest(const crow::json::rvalue& raw_json,
+                            const MCPRequest& request,
+                            std::string& out_error_message) const;
 
     // Response creation
     crow::response createJsonRpcResponse(const MCPRequest& request, const MCPResponse& mcp_response,
                                          const std::optional<std::string>& session_id = std::nullopt) const;
     crow::response createJsonRpcErrorResponse(const std::string& id, int code, const std::string& message,
-                                              const std::optional<std::string>& session_id = std::nullopt) const;
+                                              const std::optional<std::string>& session_id = std::nullopt,
+                                              const std::string& id_raw = "") const;
 
     // Session management
     std::optional<std::string> extractSessionIdFromRequest(const crow::request& req) const;
@@ -150,9 +203,10 @@ private:
     // reload) publishes a NEW copy-on-write snapshot, so comparing the pinned
     // snapshot against the one the definitions were built from catches all of
     // them without each mutation site having to remember to notify MCP.
-    void discoverMCPEntitiesImpl() const;
+    void discoverMCPEntitiesImpl(bool notify_changes = false) const;
     // Rediscover iff the endpoint snapshot changed since the last discovery.
     void ensureEntitiesFresh() const;
+    void onEndpointsChanged();
     std::vector<crow::json::wvalue> getToolDefinitionsFromConfig() const;
     std::vector<crow::json::wvalue> getResourceDefinitionsFromConfig() const;
     std::vector<crow::json::wvalue> getToolDefinitionsImpl() const;
@@ -195,11 +249,26 @@ private:
 
     // ========== Helper functions for reducing code duplication ==========
 
-    // Creates a JSON-RPC error string: {"code":<code>,"message":"<message>"}
-    static std::string formatJsonRpcError(int code, const std::string& message);
-
     // Initialize an MCPResponse with the request's ID
     static MCPResponse initResponse(const MCPRequest& request);
+
+    // Populate a 403 Permission denied response with WWW-Authenticate insufficient_scope.
+    void setPermissionDenied(MCPResponse& response,
+                             const crow::request& http_req,
+                             const std::string& message) const;
+
+    // Authenticated principal username (or "anonymous") for task ownership.
+    std::string taskPrincipalOf(const crow::request& http_req) const;
+
+    // Dashboards the caller is authorized to discover in tools/list and resources/list.
+    std::vector<DashboardConfig> getVisibleDashboards(const crow::request& http_req) const;
+
+    // True when plain-HTTP SSE notifications are supported (HTTPS/TLS disables GET SSE).
+    bool isSseSupported() const;
+
+    // Derive the external origin from trusted proxy headers (when remote_ip_address
+    // matches http.trusted-proxies) or a validated Host header.
+    std::string deriveExternalOrigin(const crow::request& http_req) const;
 
     // Layer-2 per-entity RBAC for resources and prompts (mirrors the per-tool
     // policy applied inside MCPToolHandler). Derives the caller's roles from the
@@ -211,6 +280,13 @@ private:
         const crow::request& http_req,
         const std::optional<std::vector<std::string>>& allowed_roles,
         const std::string& entity_label) const;
+
+    bool sessionSupportsMcpApp(const MCPRequest& request, const crow::request& http_req) const;
+    void handleDashboardViewTool(const std::string& tool_name,
+                                 const crow::json::wvalue& arguments,
+                                 const MCPRequest& request,
+                                 const crow::request& http_req,
+                                 MCPResponse& response) const;
 
     // MCP 2026-07-28 mirrored-header validation (modern era only). Checks the
     // MCP-Protocol-Version / Mcp-Method / Mcp-Name headers against the request
@@ -254,10 +330,14 @@ private:
     // Mutable: rebuilt lazily from const request handlers (ensureEntitiesFresh).
     mutable std::vector<crow::json::wvalue> tool_definitions_;
     mutable std::vector<crow::json::wvalue> resource_definitions_;
+    mutable std::vector<std::string> tool_signatures_;
+    mutable std::vector<std::string> resource_signatures_;
+    mutable std::vector<std::string> prompt_signatures_;
     // The endpoint snapshot the definitions above were built from. Held (not
     // just its address) so the vector cannot be freed and a new snapshot
     // allocated at the same address, which would hide a change.
     mutable std::shared_ptr<const std::vector<EndpointConfig>> discovered_snapshot_;
+    mutable std::shared_ptr<const std::vector<DashboardConfig>> discovered_dashboards_snapshot_;
     // Bumped on every rediscovery; embedded in pagination cursors so a cursor
     // minted before a config change is rejected rather than silently paging
     // over a changed list.
@@ -298,8 +378,20 @@ private:
     std::shared_ptr<MCPClientCapabilitiesDetector> capabilities_detector_;
     std::unique_ptr<MCPToolHandler> tool_handler_;
     std::unique_ptr<MCPAuthHandler> auth_handler_;
+    struct SSEStreamRegistry {
+        mutable std::mutex mu;
+        std::condition_variable cv;
+        std::unordered_set<std::shared_ptr<SSEStreamBase>> active_streams;
+        bool shutting_down = false;
+    };
+
     std::unique_ptr<ConfigToolAdapter> config_tool_adapter_;
+    const flapi::FlapiApp* registered_app_ = nullptr;
+    std::shared_ptr<std::atomic<bool>> alive_flag_;
+    std::shared_ptr<SSEStreamRegistry> sse_registry_;
     McpCallAuthorizer call_authorizer_;
+    McpCallFinished call_finished_;
+    McpAuthFailed auth_failed_;
     // The host's authorizer replaces flAPI's per-endpoint role checks.
     bool host_authorizes_calls_ = false;
     // Which items a listing shows to a caller (Embedder::Options::mcp_list_filter).

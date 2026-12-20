@@ -151,6 +151,34 @@ mcp-tool:
             ") AS t(id, name, salary)\n"
         )
 
+    # Tool 4 + Resource: non-alphabetical column order (z_col, a_col, m_col, b_secret)
+    with open(os.path.join(sqls, "ordered.yaml"), "w") as f:
+        f.write("""
+template-source: ordered.sql
+connection: [inmem]
+mcp-tool:
+  name: ordered_redact_tool
+  description: Ordered columns with b_secret redacted
+  allowed-roles: [analyst]
+  response:
+    redact-columns:
+      - b_secret
+mcp-resource:
+  name: ordered_resource
+  description: Ordered resource with b_secret redacted
+  allowed-roles: [analyst]
+  response:
+    redact-columns:
+      - b_secret
+""")
+    with open(os.path.join(sqls, "ordered.sql"), "w") as f:
+        f.write(
+            "SELECT * FROM (VALUES "
+            "(10, 'alice', 50, 'secret1', 'eng', 99), "
+            "(20, 'bob', 60, 'secret2', 'ops', 88)"
+            ") AS t(z_col, a_col, m_col, b_secret, c_dept, d_rank)\n"
+        )
+
     return os.path.join(dirpath, "flapi.yaml")
 
 
@@ -263,7 +291,9 @@ class TestResponseShaping:
         assert "<redacted>" in result_str, result_str
         assert "alice" in result_str, result_str
         # No row should still expose a numeric salary literal.
-        assert "100" not in result_str or "<redacted>" in result_str
+        assert "100" not in result_str, result_str
+        rows = body["result"]["structuredContent"]["rows"]
+        assert len(rows) > 0 and all(row["salary"] == "<redacted>" for row in rows), rows
 
     def test_max_rows_caps_result_set(self, shape_server):
         token = _make_jwt()
@@ -296,3 +326,43 @@ class TestResponseShaping:
         # None of the per-row values should appear anywhere in the response.
         assert "alice" not in r.text, r.text
         assert "bob" not in r.text, r.text
+        # structuredContent must keep rows as an array with sibling row_count & sampled=true (#275).
+        sc = body["result"]["structuredContent"]
+        assert isinstance(sc["rows"], list), sc
+        assert sc["rows"] == [], sc
+        assert sc["row_count"] == 3, sc
+        assert sc["sampled"] is True, sc
+        assert sorted(sc["columns"]) == ["id", "name", "salary"], sc
+
+    def test_redact_preserves_select_column_order_for_tool_and_resource(self, shape_server):
+        token = _make_jwt()
+        sid = _open_session(shape_server, token)
+        r = _tools_call(shape_server, token, sid, "ordered_redact_tool")
+        assert r.status_code == 200, r.text
+        body = r.json()
+        text = body["result"]["content"][0]["text"]
+        expected_cols = ["z_col", "a_col", "m_col", "b_secret", "c_dept", "d_rank"]
+        assert list(json.loads(text)[0].keys()) == expected_cols
+        positions = [text.index(f'"{c}"') for c in expected_cols]
+        assert positions == sorted(positions), text
+
+        res = requests.post(
+            f"{shape_server}/mcp/jsonrpc",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+                "Mcp-Session-Id": sid,
+            },
+            json={
+                "jsonrpc": "2.0",
+                "id": "res-ordered",
+                "method": "resources/read",
+                "params": {"uri": "flapi://ordered_resource"},
+            },
+            timeout=10,
+        )
+        assert res.status_code == 200, res.text
+        res_text = res.json()["result"]["contents"][0]["text"]
+        assert list(json.loads(res_text)[0].keys()) == expected_cols
+        res_positions = [res_text.index(f'"{c}"') for c in expected_cols]
+        assert res_positions == sorted(res_positions), res_text

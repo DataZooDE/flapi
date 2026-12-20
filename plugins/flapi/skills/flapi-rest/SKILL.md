@@ -22,14 +22,23 @@ becomes a route.
 
 ## Critical gotchas
 
-- **`{{ params.x }}` outside a section is a bound `?` parameter**, but only when
-  the field has a typed validator (`int`, `number`, `boolean`, `date`, `time`,
-  `string`, `enum`, `email`, `uuid`). Never quote it: `'{{ params.name }}'`
-  becomes the literal string `'?'`. Inside `{{#...}}...{{/...}}` it is NOT bound;
-  it is pasted in, HTML-escaped and unquoted.
-- **`{{{ params.x }}}` is raw text interpolation, everywhere.** Use it only for
-  values pinned by an `enum` or a strict `regex` (identifiers, sort columns, or
-  quoted literals inside sections).
+- **Typed `{{ params.x }}` and `{{{ params.x }}}` outside sections bind as `?`
+  parameters** when the field has a typed validator (`int`, `number`, `boolean`,
+  `date`, `time`, `string`, `enum`, `email`, `uuid`). Unquoted `{{ params.x }}` and
+  `{{{ params.x }}}` share site-safety checks: neither binds inside sections,
+  comments, unrewritten typed literals (`DATE '...'`), or non-value positions
+  (`FROM`, `ORDER BY`). Inside DuckLake `AT (...)` time-travel clauses,
+  `{{{ params.x }}}` and quoted literals stay raw while bare typed `{{ params.x }}`
+  (e.g. `type: date` or `type: int`) binds as a typed parameter. Unquoted `{{{ params.x }}}`
+  on an `enum` field stays raw for identifier/keyword slots (such as `ORDER BY`).
+  Inside a single-quoted SQL string literal outside sections, `'{{{ params.x }}}'`
+  IS bound as `?` (`bindLiteral` drops the quotes, and `'%{{{ params.x }}}%'`
+  becomes `('%' || ? || '%')`), whereas `'{{ params.x }}'` does **not** turn into
+  `'?'` — it stays unrewritten and `--validate-config` warns on HTML-escaping.
+- **Inside `{{#...}}...{{/...}}` sections nothing is bound**: values are pasted
+  in (`{{ }}` HTML-escaped, `{{{ }}}` raw). Keep section values to `int`, `number`,
+  `enum` or strict-`regex` fields, and use `'{{{ params.x }}}'` for quoted strings
+  there.
 - **Do not write `LIMIT`/`OFFSET` in a template.** `with-pagination` defaults to
   `true`, flAPI always wraps your query in `LIMIT <limit> OFFSET <offset>`
   (default `limit=100`), and an inner LIMIT corrupts `total_count` and makes
@@ -386,18 +395,21 @@ connection: [notes]
 DELETE FROM notesdb.notes WHERE id = {{ params.id }}
 ```
 
-- A write template may hold several `;`-separated statements; each runs as its
-  own prepared statement. With `returns-data: true` and a final `SELECT`, that
-  SELECT's rows become `data`.
+- A write template may hold one or several `;`-separated statements; each runs as its
+  own prepared statement. With `returns-data: true` and a single or trailing `SELECT`
+  (including `WITH ... SELECT`), that `SELECT`'s rows become `data`.
+- To serve a JSON-body read over `POST` (or `PUT`/`PATCH`/`DELETE`) with standard HTTP
+  200 paginated `{data, next, total_count}` responses and `field-in: body` parameters,
+  set `operation: {type: Read}`.
 - A database error (constraint, missing table) is a 500 with the generic body
   and a `request_id`; the detail is only in the server log under that id.
   SQLite/DuckDB lock contention is a 503 + `Retry-After`.
 - The `preventSqlInjection` screen rejects string values that contain SQL
   keywords, `--`, `/*`, `1=1`, or a quote next to an operator/parenthesis. Turn it
   off only for fields used exclusively through bound `{{ }}`.
-- Writes on a cached endpoint: `cache.invalidate-on-write: true` refreshes the
-  cache before the response, `refresh-on-write: true` right after it
-  (asynchronously); see `flapi-cache-design`.
+- Writes on a cached endpoint: `cache.template-file` is required when `cache.enabled: true`;
+  `cache.invalidate-on-write: true` refreshes the cache before the response,
+  `refresh-on-write: true` right after it (asynchronously); see `flapi-cache-design`.
 - **Same `url-path`, several methods** (one YAML per method): config-service routes
   need `?method=` (`flapii endpoints reload <path> --method POST`), else 400
   `Ambiguous`; or reload by file (`--file`). An `mcp-tool:` on a write endpoint makes
@@ -407,8 +419,9 @@ DELETE FROM notesdb.notes WHERE id = {{ params.id }}
 
 `{{include from f.yaml}}` / `{{include:key from f.yaml}}` (optionally `if env.VAR`) splice
 text before parsing, relative to the including file, without recursion. `{{env.VAR}}` works
-in any YAML value only when `VAR` matches `template.environment-whitelist`; `${VAR}` stays
-literal. Runnable example and the rules: [references/includes.md](references/includes.md).
+in any YAML value (including inside included files) only when `VAR` matches
+`template.environment-whitelist`; `${VAR}` stays literal and emits a startup/validation
+warning. Runnable example and the rules: [references/includes.md](references/includes.md).
 
 ## Per-endpoint rate limit
 
@@ -421,7 +434,10 @@ rate-limit:
 ```
 
 Buckets are per route and method. Over the limit: 429, `Retry-After`,
-`X-RateLimit-Limit/Remaining/Reset`; it is checked before auth and validation.
+`X-RateLimit-Limit/Remaining/Reset`. Rate limiting runs a pre-auth IP check (full
+limit for `key: ip`, and a `10×max` per-IP backstop for `key: user` / `user-or-ip`)
+before authentication, and enforces verified-principal (`user` / `user-or-ip`) limits
+after authentication (before validation and SQL execution).
 An endpoint with its own block (even `enabled: false`) ignores the global
 `rate_limit:` block in `flapi.yaml`, which applies to every other endpoint.
 

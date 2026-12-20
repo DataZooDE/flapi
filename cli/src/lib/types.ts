@@ -122,9 +122,8 @@ export interface TableInfo {
 export interface ProjectInitOptions {
   force?: boolean;
   skipValidation?: boolean;
+  examples?: boolean;
   noExamples?: boolean;
-  advanced?: boolean;
-  ai?: boolean;
 }
 
 export interface ConnectionConfigDef {

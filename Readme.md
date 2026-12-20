@@ -25,10 +25,11 @@ Write a SQL template and a few lines of YAML. flAPI serves the result as a REST 
 ## ✨ Key Features
 
 ### 🔌 REST and MCP from one config
-*Guides: [Building a REST endpoint](docs/guides/rest-endpoints.md) · [Creating MCP tools](docs/guides/mcp-tools.md)*
+*Guides: [Building a REST endpoint](docs/guides/rest-endpoints.md) · [Creating MCP tools](docs/guides/mcp-tools.md) · [Dashboards as MCP Apps](docs/guides/mcp-apps.md)*
 
 - **One file, two protocols**: `url-path` makes a REST endpoint, and `mcp-tool` makes the same SQL an MCP tool. `mcp-resource` and `mcp-prompt` complete the set
-- **Current MCP (`2026-07-28`) and older clients on the same endpoint**, with long-running tools (Tasks), typed results and OAuth discovery
+- **Current MCP (`2026-07-28`) and older clients on the same endpoint** (`/mcp`, with `/mcp/jsonrpc` as an alias), with long-running tools (Tasks), typed results, OAuth discovery, and SSE `listChanged` push notifications (`#232`)
+- **Dashboards as MCP Apps (`#307`–`#313`)**: interactive SQL-backed dashboards exposed over `ui://` resources with server-rendered SVG/HTML fallback and versioned UI assets
 - **Agent safety**: roles per tool, dry runs, per-tool rate limits, and a scanner that flags prompt injection in tool descriptions
 - **OpenAPI 3.0** document at `/doc.yaml` and a Swagger UI at `/doc`
 
@@ -55,9 +56,9 @@ Write a SQL template and a few lines of YAML. flAPI serves the result as a REST 
 ### 🔐 Security
 *Guide: [Authentication and authorization](docs/guides/authentication.md)*
 
-- **Auth**: Basic, Bearer/JWT and OIDC, with roles per endpoint, PBKDF2 password hashes, users from AWS Secrets Manager, and `{{env.X}}` for every secret
-- **Hardened by default where it matters**: SQL templates of a remote config run with DuckDB external access restricted (`duckdb-hardening`), so they can't read other files, buckets or hosts
-- CORS allowlist, per-user rate limits, a JSONL audit log, direct TLS, and a config auditor that runs at startup
+- **Auth**: Basic, Bearer/JWT and OIDC, with roles per endpoint, PBKDF2 password hashes, AWS Secrets Manager users with periodic rotation (`refresh:`) and runtime reload, and `{{env.X}}` for every secret
+- **Hardened by default where it matters**: SQL templates of a remote config run with DuckDB external access restricted (`duckdb-hardening`), and `--external-access-floor` / `FLAPI_EXTERNAL_ACCESS_FLOOR` enforce a process-wide restriction floor so templates can't read other files, buckets or hosts
+- CORS allowlist, per-user rate limits, trusted reverse-proxy IP resolution (`http.trusted-proxies`), a JSONL audit log, direct TLS, and a config auditor that runs at startup
 
 ### 🔭 Observability
 *Guide: [Observability](docs/guides/observability.md)*
@@ -132,7 +133,7 @@ docker run --rm -p 8080:8080 -v "$PWD/demo:/config" ghcr.io/datazoode/flapi -c /
 
 This serves the `demo/` project from the [Quick Start](#-quick-start) below. Mount any directory that holds a `flapi.yaml`.
 
-`:latest` and `:v<version>` come from releases; `:main` and `:sha-<commit>` come from main. The image carries the default extensions. The `-runtime` variant (for example `:v26.11.25-runtime` or `:main-runtime`) also carries `bigquery`. One port (8080) serves both REST and MCP (`/mcp/jsonrpc`).
+`:latest` and `:v<version>` come from releases; `:main` and `:sha-<commit>` come from main. The image carries the default extensions. The `-runtime` variant (for example `:v26.11.25-runtime` or `:main-runtime`) also carries `bigquery`. One port (8080) serves both REST and MCP (`/mcp`, with `/mcp/jsonrpc` as an alias).
 
 ## 🚀 Quick Start
 
@@ -178,7 +179,7 @@ curl -s http://localhost:8080/mcp/jsonrpc -H 'Content-Type: application/json' \
 # {"jsonrpc":"2.0","id":1,"result":{"content":[...],"structuredContent":{"rows":[{"id":2,"name":"Gadget",...}],"row_count":1}}}
 ```
 
-The Swagger UI is at [http://localhost:8080/doc](http://localhost:8080/doc). To connect Claude Code to the tool, run `claude mcp add --transport http flapi http://localhost:8080/mcp/jsonrpc`.
+The Swagger UI is at [http://localhost:8080/doc](http://localhost:8080/doc). `/mcp` is the primary MCP endpoint (configurable via `mcp.path`), and `/mcp/jsonrpc` remains available as an alias. To connect Claude Code to the tool, run `claude mcp add --transport http flapi http://localhost:8080/mcp`.
 
 **Next:** [Getting started](docs/guides/getting-started.md) walks through your own data, parameters and validation.
 
@@ -237,11 +238,13 @@ GET endpoints are paginated by default (`?limit=` / `?offset=`, 100 rows per pag
 | Write templates that are safe and fast | [Writing SQL templates](docs/guides/sql-templates.md) |
 | Connect Postgres, SQLite, BigQuery, Snowflake, files … | [Connecting data sources](docs/guides/data-sources.md) |
 | Let an AI agent call it | [Creating MCP tools for AI agents](docs/guides/mcp-tools.md) |
+| Serve interactive dashboards as MCP Apps | [Dashboards as MCP Apps](docs/guides/mcp-apps.md) |
 | Make a slow query fast | [Caching an expensive query](docs/guides/caching.md) |
 | Require a login, restrict by role, filter rows per caller | [Authentication and authorization](docs/guides/authentication.md) |
 | Read from S3, GCS or Azure | [Reading from cloud storage](docs/guides/cloud-storage.md) |
 | Stop copy-pasting config blocks | [Reusing config and reading the environment](docs/guides/yaml-includes.md) |
 | Deploy one self-contained binary | [Shipping one self-contained binary](docs/guides/self-packaging.md) |
+| Embed flAPI inside a C++ application | [Embedding flAPI in C++](docs/guides/embedding.md) |
 | Run on Cloud Run and other scale-to-zero platforms | [Serverless](docs/guides/serverless.md) |
 | Debug a failed request, probe health, trace, audit | [Observability](docs/guides/observability.md) |
 | Manage a running server from the shell or CI | [Managing flAPI from the command line](docs/guides/cli.md) |
@@ -253,6 +256,7 @@ GET endpoints are paginated by default (`?limit=` / `?offset=`, 100 rows per pag
 | [CLI](docs/CLI_REFERENCE.md) | server flags and subcommands (`pack`, `cache`, `extensions`, …) |
 | [MCP](docs/MCP_REFERENCE.md) | the MCP protocol as flAPI implements it |
 | [Config Service API](docs/CONFIG_SERVICE_API_REFERENCE.md) | runtime configuration over REST, used by `flapii` |
+| [Observability](docs/OBSERVABILITY.md) | tracing, runtime metrics, audit logging, and log correlation |
 | [Architecture & design](docs/spec/ARCHITECTURE.md) | how it works inside, and why |
 | [Changelog](CHANGELOG.md) | what changed in each release, with upgrade notes |
 

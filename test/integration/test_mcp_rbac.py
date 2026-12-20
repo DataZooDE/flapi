@@ -295,3 +295,174 @@ class TestPerToolRbac:
             body = r.json()
             assert "error" in body, f"{tool} unexpectedly allowed: {body}"
             assert "Permission denied" in r.text
+
+
+@pytest.mark.standalone_server
+class TestDashboardDiscoveryRbac:
+    """Dashboards V-05: tools/list and resources/list must filter dashboards by allowed-roles."""
+
+    def test_tools_list_and_resources_list_filter_unauthorized_dashboards(self, tmp_path):
+        import json
+
+        sqls = tmp_path / "sqls"
+        sqls.mkdir()
+        (sqls / "secret_dash.sql").write_text("SELECT 100 AS revenue;\n")
+        (sqls / "secret_dash.yaml").write_text("""\
+dashboard:
+  id: secret-exec-dash
+  source: secret_dash.sql
+  connection: [inmem]
+  allowed-roles: [planner]
+  vars: [secret_region]
+""")
+        (sqls / "public_dash.sql").write_text("SELECT 'ok' AS status;\n")
+        (sqls / "public_dash.yaml").write_text("""\
+dashboard:
+  id: public-ops-dash
+  source: public_dash.sql
+  connection: [inmem]
+  allowed-roles: [viewer, planner]
+  vars: [ops_region]
+""")
+        port = _free_port()
+        cfg = tmp_path / "flapi.yaml"
+        cfg.write_text(f"""\
+project-name: dash-rbac-discovery
+project-description: Dashboard discovery RBAC E2E
+http-port: {port}
+template:
+  path: ./sqls
+connections:
+  inmem:
+    properties:
+      database: ':memory:'
+    init: |
+      CREATE OR REPLACE MACRO anofox_lint_dashboard(script_sql) AS '[]';
+      CREATE OR REPLACE MACRO anofox_plan_dashboard(script_sql) AS (
+        CASE WHEN instr(script_sql, 'revenue') > 0 THEN
+          json_object(
+            'version', '1.0',
+            'tabs', json_array(json_object(
+              'id', 'exec_tab',
+              'title', 'Executive Tab',
+              'panels', json_array(json_object(
+                'name', 'secret_revenue_panel',
+                'title', 'Secret Revenue',
+                'sql', 'SELECT 100 AS revenue'
+              ))
+            )),
+            'vars', json_array(json_object('name', 'secret_region', 'type', 'string', 'default', 'ALL'))
+          )::VARCHAR
+        ELSE
+          json_object(
+            'version', '1.0',
+            'tabs', json_array(json_object(
+              'id', 'ops_tab',
+              'title', 'Ops Tab',
+              'panels', json_array(json_object(
+                'name', 'ops_status_panel',
+                'title', 'Ops Status',
+                'sql', 'SELECT ''ok'' AS status'
+              ))
+            )),
+            'vars', json_array(json_object('name', 'ops_region', 'type', 'string', 'default', 'EU'))
+          )::VARCHAR
+        END
+      );
+mcp:
+  enabled: true
+  auth:
+    enabled: true
+    type: bearer
+    jwt-secret: {JWT_SECRET}
+    jwt-issuer: {JWT_ISSUER}
+""")
+        log_path = tmp_path / "server.log"
+        log_f = open(log_path, "w")
+        proc = subprocess.Popen(
+            [_flapi_binary(), "-c", str(cfg), "--no-telemetry"],
+            cwd=str(tmp_path),
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+        )
+        base = f"http://127.0.0.1:{port}"
+        try:
+            for _ in range(60):
+                if proc.poll() is not None:
+                    pytest.fail(f"flapi exited early: {log_path.read_text()}")
+                try:
+                    if requests.get(f"{base}/mcp/health", timeout=1).status_code < 500:
+                        break
+                except requests.RequestException:
+                    time.sleep(0.2)
+
+            viewer_tok = _make_jwt(sub="viewer-user", roles=["viewer"])
+            norole_tok = _make_jwt(sub="nobody", roles=[])
+
+            def _post_rpc(token: str, method: str, params: dict | None = None, headers: dict | None = None):
+                hdrs = {"Authorization": f"Bearer {token}", "Content-Type": "application/json", **(headers or {})}
+                return requests.post(
+                    f"{base}/mcp/jsonrpc",
+                    headers=hdrs,
+                    json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}},
+                    timeout=10,
+                )
+
+            # 1. Viewer sees public-ops-dash in tools/list, NEVER secret-exec-dash metadata.
+            r_tools = _post_rpc(viewer_tok, "tools/list")
+            assert r_tools.status_code == 200, r_tools.text
+            tools_blob = json.dumps(r_tools.json())
+            assert "public-ops-dash" in tools_blob
+            assert "secret-exec-dash" not in tools_blob, tools_blob
+            assert "secret_revenue_panel" not in tools_blob, tools_blob
+            assert "secret_region" not in tools_blob, tools_blob
+            assert "exec_tab" not in tools_blob, tools_blob
+
+            # 2. Viewer sees public-ops-dash in resources/list (with MCP App ui:// enabled), NEVER secret-exec-dash.
+            init_app = _post_rpc(
+                viewer_tok,
+                "initialize",
+                {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {"extensions": {"io.modelcontextprotocol/ui": {"mimeTypes": ["text/html;profile=mcp-app"]}}},
+                    "clientInfo": {"name": "app", "version": "1"},
+                },
+            )
+            assert init_app.status_code == 200
+            app_sid = init_app.headers.get("Mcp-Session-Id")
+            r_res = _post_rpc(viewer_tok, "resources/list", {}, headers={"Mcp-Session-Id": app_sid})
+            assert r_res.status_code == 200, r_res.text
+            uris = {res["uri"] for res in r_res.json()["result"]["resources"]}
+            assert "flapi://dashboards/public-ops-dash" in uris
+            assert "ui://flapi/dashboards/public-ops-dash" in uris
+            assert "flapi://dashboards/secret-exec-dash" not in uris, uris
+            assert "ui://flapi/dashboards/secret-exec-dash" not in uris, uris
+
+            # 3. Caller with no authorized dashboards sees zero dashboard tools or resources.
+            r_tools_none = _post_rpc(norole_tok, "tools/list")
+            assert r_tools_none.status_code == 200
+            none_blob = json.dumps(r_tools_none.json())
+            assert "secret-exec-dash" not in none_blob
+            assert "public-ops-dash" not in none_blob
+            none_names = {t["name"] for t in r_tools_none.json()["result"]["tools"]}
+            assert not ({"dashboard_panel", "open_dashboard", "set_dashboard_view", "render_dashboard_view"} & none_names)
+
+            init_none = _post_rpc(
+                norole_tok,
+                "initialize",
+                {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {"extensions": {"io.modelcontextprotocol/ui": {"mimeTypes": ["text/html;profile=mcp-app"]}}},
+                    "clientInfo": {"name": "app", "version": "1"},
+                },
+            )
+            none_sid = init_none.headers.get("Mcp-Session-Id")
+            r_res_none = _post_rpc(norole_tok, "resources/list", {}, headers={"Mcp-Session-Id": none_sid})
+            assert r_res_none.status_code == 200
+            none_uris = {res["uri"] for res in r_res_none.json()["result"]["resources"]}
+            assert not any("dashboards/" in u for u in none_uris), none_uris
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=10)
+            log_f.close()

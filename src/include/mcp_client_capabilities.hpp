@@ -16,6 +16,10 @@ public:
     static bool supportsSampling(const MCPClientCapabilities& caps);
     static bool supportsRoots(const MCPClientCapabilities& caps);
     static bool supportsLogging(const MCPClientCapabilities& caps);
+    static bool supportsMcpApp(const MCPClientCapabilities& caps);
+
+    // Check MCP Apps (`io.modelcontextprotocol/ui` with `text/html;profile=mcp-app`) in capabilities JSON
+    static bool hasMcpAppExtension(const crow::json::rvalue& capabilities);
 
     // Get supported protocols
     static std::vector<std::string> getSupportedProtocols(const MCPClientCapabilities& caps);

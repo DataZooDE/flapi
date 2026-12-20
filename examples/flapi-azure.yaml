@@ -36,15 +36,14 @@ template:
   - AZURE_SQL_PASSWORD
 
 # Storage configuration
+# Azure credentials are read from environment variables at startup:
+# AZURE_STORAGE_CONNECTION_STRING, or AZURE_STORAGE_ACCOUNT + AZURE_STORAGE_KEY,
+# or AZURE_STORAGE_ACCOUNT + AZURE_TENANT_ID + AZURE_CLIENT_ID.
 storage:
   cache:
     enabled: true
     ttl: 300           # 5 minutes
-    max_size: 50MB
-  credentials:
-    azure:
-      type: environment
-      # account: mystorageaccount  # Optional explicit account
+    max_size_mb: 50
 
 # Data connections
 connections:

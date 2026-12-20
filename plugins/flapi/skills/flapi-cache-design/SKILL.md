@@ -51,10 +51,12 @@ triggers a refresh.
   AS SELECT CASE WHEN <bad state> THEN error('...') END;` (recipe:
   [references/template-variables.md](references/template-variables.md#guards-and-proving-a-rollback)).
   A script that runs but leaves no table also fails and rolls back.
-  Without `template-file`, the endpoint's `template-source` is the populate SQL: a
-  single `SELECT` there is materialised (`CREATE OR REPLACE TABLE ... AS`) as a full
-  refresh whatever the inferred mode, and startup warns. Declare `template-file` for
-  incremental modes.
+  Without `template-file`, on a read endpoint `template-source` is used as the populate
+  SQL (a single `SELECT` is materialised via `CREATE OR REPLACE TABLE ... AS` as a full
+  refresh whatever the inferred mode, and startup warns). On a **write endpoint**,
+  `cache.enabled: true` **requires** `cache.template-file` — omitting it is an enforced
+  load/validation error so a refresh can never accidentally re-run the write template.
+  Always declare `template-file` for write endpoints and incremental modes.
 - **No refresh at startup beyond warm-up.** The first scheduled refresh comes one
   `schedule` after the last real refresh (this run's warm-up, else the newest
   snapshot, else process start). A restart does not re-run every cache.
@@ -369,7 +371,8 @@ Details: [references/write-through-and-rebuild.md](references/write-through-and-
 ## Write-through: refresh after a write
 
 Give the POST/PUT/PATCH/DELETE endpoint its own `cache:` block with the same `table`
-and `template-file`, plus `invalidate-on-write: true` (populate runs before the
+and a required `template-file` (enforced load/validation error if omitted on a write
+endpoint), plus `invalidate-on-write: true` (populate runs before the
 response: read-your-write) or `refresh-on-write: true` (after the response,
 coalesced). Example: [references/write-through-and-rebuild.md](references/write-through-and-rebuild.md).
 

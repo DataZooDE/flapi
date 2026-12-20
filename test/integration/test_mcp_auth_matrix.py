@@ -324,3 +324,302 @@ class TestMcpAuthMatrix:
         # protected-resource metadata document is not served.
         r = requests.get(f"{auth_server}/.well-known/oauth-protected-resource", timeout=10)
         assert r.status_code == 404
+
+
+@pytest.mark.standalone_server
+class TestMcpBasicAuthWwwAuthenticate:
+    """mcp.auth.type: basic must challenge with Basic realm=\"flAPI\" (#275)."""
+
+    def test_basic_auth_401_sends_basic_www_authenticate(self, tmp_path):
+        sqls = tmp_path / "sqls"
+        sqls.mkdir()
+        (sqls / "t.sql").write_text("SELECT 1 AS ok\n")
+        (sqls / "t.yaml").write_text(
+            "template-source: t.sql\n"
+            "connection: [inmem]\n"
+            "mcp-tool:\n"
+            "  name: ping_tool\n"
+            "  description: Ping\n"
+            "  allowed-roles: [user]\n"
+        )
+        port = _free_port()
+        cfg = tmp_path / "flapi.yaml"
+        cfg.write_text(f"""\
+project-name: mcp-basic-challenge
+project-description: Basic auth WWW-Authenticate test
+http-port: {port}
+template:
+  path: ./sqls
+connections:
+  inmem:
+    properties:
+      database: ':memory:'
+mcp:
+  enabled: true
+  auth:
+    enabled: true
+    type: basic
+    users:
+      - username: alice
+        password: $pbkdf2-sha256$1000$c2FsdHNhbHRzYWx0c2FsdA$2X/c5x2d0d4y5bN6v7c8z9a0b1c2d3e4f5g6h7i8j9k
+        roles: [user]
+""")
+        log_path = tmp_path / "server.log"
+        log_f = open(log_path, "w")
+        proc = subprocess.Popen(
+            [_flapi_binary(), "-c", str(cfg), "--no-telemetry"],
+            cwd=str(tmp_path),
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+        )
+        base = f"http://127.0.0.1:{port}"
+        try:
+            for _ in range(60):
+                if proc.poll() is not None:
+                    pytest.fail(f"flapi exited early: {log_path.read_text()}")
+                try:
+                    if requests.get(f"{base}/mcp/health", timeout=1).status_code < 500:
+                        break
+                except requests.RequestException:
+                    time.sleep(0.2)
+            r = _post(base, "tools/list", {})
+            assert r.status_code == 401, r.text
+            assert r.headers.get("WWW-Authenticate") == 'Basic realm="flAPI"', dict(r.headers)
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=10)
+            log_f.close()
+
+    def test_basic_auth_unknown_username_performs_dummy_pbkdf2_work(self, tmp_path):
+        """AS-02: unknown MCP Basic usernames must incur dummy PBKDF2 derivation work."""
+        sqls = tmp_path / "sqls"
+        sqls.mkdir()
+        (sqls / "t.sql").write_text("SELECT 1 AS ok\n")
+        (sqls / "t.yaml").write_text(
+            "template-source: t.sql\n"
+            "connection: [inmem]\n"
+            "mcp-tool:\n"
+            "  name: ping_tool\n"
+            "  description: Ping\n"
+            "  allowed-roles: [user]\n"
+        )
+        # 600,000-iteration PBKDF2-SHA256 hash (~150ms CPU per check)
+        salt = b"0123456789abcdef"
+        derived = hashlib.pbkdf2_hmac("sha256", b"correct-pw", salt, 600000, 32)
+        pbkdf2_hash = f"$pbkdf2-sha256$600000${_b64url(salt)}${_b64url(derived)}"
+        port = _free_port()
+        cfg = tmp_path / "flapi.yaml"
+        cfg.write_text(f"""\
+project-name: mcp-basic-timing
+http-port: {port}
+template:
+  path: ./sqls
+connections:
+  inmem:
+    properties:
+      database: ':memory:'
+mcp:
+  enabled: true
+  auth:
+    enabled: true
+    type: basic
+    users:
+      - username: alice
+        password: '{pbkdf2_hash}'
+        roles: [user]
+""")
+        log_path = tmp_path / "server.log"
+        log_f = open(log_path, "w")
+        proc = subprocess.Popen(
+            [_flapi_binary(), "-c", str(cfg), "--no-telemetry"],
+            cwd=str(tmp_path),
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+        )
+        base = f"http://127.0.0.1:{port}"
+        try:
+            for _ in range(60):
+                if proc.poll() is not None:
+                    pytest.fail(f"flapi exited early: {log_path.read_text()}")
+                try:
+                    if requests.get(f"{base}/mcp/health", timeout=1).status_code < 500:
+                        break
+                except requests.RequestException:
+                    time.sleep(0.2)
+
+            unknown_creds = base64.b64encode(b"nonexistent_user:wrong").decode()
+            t0 = time.monotonic()
+            r = requests.post(
+                f"{base}/mcp/jsonrpc",
+                headers={"Content-Type": "application/json", "Authorization": f"Basic {unknown_creds}"},
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+                timeout=10,
+            )
+            elapsed = time.monotonic() - t0
+            assert r.status_code == 401, r.text
+            assert elapsed >= 0.03, f"unknown user returned in {elapsed:.4f}s (expected PBKDF2 dummy work)"
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=10)
+            log_f.close()
+
+
+@pytest.mark.standalone_server
+class TestMcpDeleteAuthAndWwwAuthenticateHardening:
+    """V-04 (trusted-proxies & Host escaping) and V-05 (DELETE /mcp* auth & ownership)."""
+
+    def _start_oidc_server(self, tmp_path, *, trusted_proxies: list[str] | None = None):
+        sqls = tmp_path / "sqls"
+        sqls.mkdir(exist_ok=True)
+        (sqls / "t.sql").write_text("SELECT 1 AS ok\n")
+        (sqls / "t.yaml").write_text(
+            "template-source: t.sql\n"
+            "connection: [inmem]\n"
+            "mcp-tool:\n"
+            "  name: ping_tool\n"
+            "  description: Ping\n"
+            "  allowed-roles: [user]\n"
+        )
+        port = _free_port()
+        http_block = ""
+        if trusted_proxies:
+            entries = "\n".join(f'    - "{p}"' for p in trusted_proxies)
+            http_block = f"http:\n  trusted-proxies:\n{entries}\n"
+        cfg = tmp_path / "flapi.yaml"
+        cfg.write_text(f"""\
+project-name: mcp-www-auth-test
+project-description: WWW-Authenticate and DELETE auth test
+http-port: {port}
+{http_block}template:
+  path: ./sqls
+connections:
+  inmem:
+    properties:
+      database: ':memory:'
+mcp:
+  enabled: true
+  auth:
+    enabled: true
+    type: oidc
+    oidc:
+      provider-type: generic
+      issuer-url: http://127.0.0.1:9/realms/www-test
+      client-id: flapi
+""")
+        log_path = tmp_path / "server.log"
+        log_f = open(log_path, "w")
+        proc = subprocess.Popen(
+            [_flapi_binary(), "-c", str(cfg), "--no-telemetry"],
+            cwd=str(tmp_path),
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+        )
+        base = f"http://127.0.0.1:{port}"
+        for _ in range(60):
+            if proc.poll() is not None:
+                log_f.close()
+                pytest.fail(f"flapi exited early: {log_path.read_text()}")
+            try:
+                if requests.get(f"{base}/mcp/health", timeout=1).status_code < 500:
+                    return proc, base, port, log_f
+            except requests.RequestException:
+                time.sleep(0.2)
+        proc.kill()
+        proc.wait()
+        log_f.close()
+        pytest.fail("flapi did not start in time")
+
+    def test_untrusted_forwarded_headers_ignored_and_host_validated(self, tmp_path):
+        proc, base, port, log_f = self._start_oidc_server(tmp_path, trusted_proxies=None)
+        try:
+            spoof_headers = {
+                "Host": 'evil.example"foo="bar',
+                "X-Forwarded-Proto": "https",
+                "X-Forwarded-Host": "spoofed.attacker.test",
+            }
+            r = requests.post(
+                f"{base}/mcp/jsonrpc",
+                headers={"Content-Type": "application/json", **spoof_headers},
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+                timeout=10,
+            )
+            assert r.status_code == 401
+            www = r.headers.get("WWW-Authenticate", "")
+            assert "spoofed.attacker.test" not in www, www
+            assert "evil.example" not in www, www
+            assert f"http://localhost:{port}/.well-known/oauth-protected-resource" in www, www
+
+            wk = requests.get(f"{base}/.well-known/oauth-protected-resource", headers=spoof_headers, timeout=10)
+            assert wk.status_code == 200
+            assert wk.json()["resource"] == f"http://localhost:{port}/mcp"
+        finally:
+            proc.terminate()
+            proc.wait(timeout=10)
+            log_f.close()
+
+    def test_trusted_proxy_forwarded_headers_honored_consistently(self, tmp_path):
+        proc, base, _port, log_f = self._start_oidc_server(tmp_path, trusted_proxies=["127.0.0.1/32"])
+        try:
+            fwd_headers = {
+                "X-Forwarded-Proto": "https",
+                "X-Forwarded-Host": "api.trusted.example",
+            }
+            r = requests.post(
+                f"{base}/mcp/jsonrpc",
+                headers={"Content-Type": "application/json", **fwd_headers},
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+                timeout=10,
+            )
+            assert r.status_code == 401
+            www = r.headers.get("WWW-Authenticate", "")
+            assert 'resource_metadata="https://api.trusted.example/.well-known/oauth-protected-resource"' in www, www
+
+            wk = requests.get(f"{base}/.well-known/oauth-protected-resource", headers=fwd_headers, timeout=10)
+            assert wk.status_code == 200
+            assert wk.json()["resource"] == "https://api.trusted.example/mcp"
+        finally:
+            proc.terminate()
+            proc.wait(timeout=10)
+            log_f.close()
+
+    def test_delete_mcp_requires_auth_and_session_ownership(self, auth_server):
+        alice_tok = _make_jwt(sub="alice", roles=["admin"])
+        bob_tok = _make_jwt(sub="bob", roles=["admin"])
+        init = requests.post(
+            f"{auth_server}/mcp/jsonrpc",
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {alice_tok}"},
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}},
+            },
+            timeout=10,
+        )
+        assert init.status_code == 200, init.text
+        sid = init.headers.get("Mcp-Session-Id")
+        assert sid
+
+        for path in ("/mcp", "/mcp/jsonrpc"):
+            # Unauthenticated DELETE -> 401 + WWW-Authenticate
+            r_unauth = requests.delete(f"{auth_server}{path}", headers={"Mcp-Session-Id": sid}, timeout=10)
+            assert r_unauth.status_code == 401, f"{path}: {r_unauth.status_code} {r_unauth.text}"
+            assert r_unauth.headers.get("WWW-Authenticate", "").startswith("Bearer")
+
+            # Cross-principal DELETE -> 403
+            r_bob = requests.delete(
+                f"{auth_server}{path}",
+                headers={"Mcp-Session-Id": sid, "Authorization": f"Bearer {bob_tok}"},
+                timeout=10,
+            )
+            assert r_bob.status_code == 403, f"{path}: {r_bob.status_code} {r_bob.text}"
+
+        # Owner DELETE -> 200
+        r_alice = requests.delete(
+            f"{auth_server}/mcp/jsonrpc",
+            headers={"Mcp-Session-Id": sid, "Authorization": f"Bearer {alice_tok}"},
+            timeout=10,
+        )
+        assert r_alice.status_code == 200, r_alice.text

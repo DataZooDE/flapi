@@ -6,12 +6,12 @@ template:
   path: ./sqls-bigquery
 
 connections:
-  bigquery-kaercher:
+  bigquery-demo:
     init: |
       INSTALL 'bigquery' FROM community;
       LOAD 'bigquery';
     properties:
-      project_id: 'd-kaercher-kaadala-mgmt'
+      project_id: 'my-gcp-project'
 
 duckdb:
   db_path: ':memory:'

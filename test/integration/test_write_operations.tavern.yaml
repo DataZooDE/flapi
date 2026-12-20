@@ -21,8 +21,17 @@ stages:
         content-type: "application/json"
       json:
         rows_affected: 1
-        # returns-data: true always answers `data`, [] when nothing came back
-        data: []
+        # returns-data: true captures the trailing SELECT result (#271)
+        data:
+          - id: !anyint
+            name: "Test User"
+            segment: "BUILDING"
+            balance: 0
+            comment: null
+            email: "test@example.com"
+            registration_date: null
+            last_login_time: null
+            uuid: null
 
   - name: Test PUT endpoint updates record
     request:

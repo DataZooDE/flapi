@@ -73,7 +73,7 @@ from pathlib import Path
 
 EXTENSIONS = {".yaml", ".yml", ".sql"}
 TIMEOUT_S = 20
-ENDPOINT_KEYS = re.compile(r"^(url-path|mcp-tool|mcp-resource|mcp-prompt):", re.MULTILINE)
+ENDPOINT_KEYS = re.compile(r"^(url-path|mcp-tool|mcp-resource|mcp-prompt|dashboard):", re.MULTILINE)
 
 
 class TokenRejected(Exception):

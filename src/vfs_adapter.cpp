@@ -154,6 +154,23 @@ std::string PathSchemeUtils::RedactUrl(const std::string& url) {
     return out;
 }
 
+bool PathSchemeUtils::HasUrlUserinfo(const std::string& url) {
+    const auto scheme_end = url.find("://");
+    if (scheme_end == std::string::npos) {
+        return false;
+    }
+    const auto host_start = scheme_end + 3;
+    auto authority_end = url.find_first_of("/?#", host_start);
+    if (authority_end == std::string::npos) {
+        authority_end = url.size();
+    }
+    if (authority_end <= host_start) {
+        return false;
+    }
+    const auto at = url.rfind('@', authority_end - 1);
+    return at != std::string::npos && at >= host_start && at < authority_end;
+}
+
 namespace {
 // Memo of remote reads during a configuration load (see VFSReadMemoScope).
 std::mutex g_memo_mutex;

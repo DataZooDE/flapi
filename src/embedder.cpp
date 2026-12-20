@@ -106,6 +106,8 @@ void Embedder::Impl::build(duckdb::DuckDB& db, const Options& options) {
             APIServer::HostOptions host;
             host.routes = options.register_routes;
             host.authorize_mcp_call = options.authorize_mcp_call;
+            host.mcp_call_finished = options.mcp_call_finished;
+            host.mcp_auth_failed = options.mcp_auth_failed;
             host.host_authorizes_mcp_calls = options.host_authorizes_mcp_calls;
             host.mcp_list_filter = options.mcp_list_filter;
             host.service_routes = options.service_routes;

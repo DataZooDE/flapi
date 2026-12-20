@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cstddef>
 #include <crow.h>
+#include <type_traits>
 #include "crow/middlewares/cors.h"
 #include "crow/compression.h"
 
@@ -31,9 +33,53 @@ namespace flapi {
 // before Crow's handler, which could not undo the `Access-Control-Allow-Origin: *`
 // it then added - so a non-allowlisted origin was still granted access, #189.)
 // RequestContextMiddleware is FIRST, deliberately: Crow runs before_handle in
-// declaration order, so only first position brackets rate limiting and auth and
-// therefore sees the 401/403/429 rejections an operator most often asks about.
-using FlapiApp = crow::App<RequestContextMiddleware, FlapiCorsMiddleware, crow::CORSHandler, RateLimitMiddleware, AuthMiddleware>;
+// declaration order, so first position brackets auth and rate limiting and
+// therefore sees every 401/403/429 rejection. AuthMiddleware runs BEFORE
+// RateLimitMiddleware so `key: user` / `user-or-ip` buckets key on verified
+// authenticated principals rather than forged or rotated raw Authorization headers (#281).
+using FlapiApp = crow::App<RequestContextMiddleware, FlapiCorsMiddleware, crow::CORSHandler, AuthMiddleware, RateLimitMiddleware>;
+
+namespace detail {
+
+template <typename Target, typename AppT>
+struct MiddlewareIndex;
+
+template <typename Target, typename... Middlewares>
+struct MiddlewareIndex<Target, crow::App<Middlewares...>> {
+    static constexpr std::size_t find() {
+        constexpr bool matches[] = {std::is_same_v<Target, Middlewares>...};
+        for (std::size_t i = 0; i < sizeof...(Middlewares); ++i) {
+            if (matches[i]) {
+                return i;
+            }
+        }
+        return sizeof...(Middlewares);
+    }
+    static constexpr std::size_t value = find();
+};
+
+}  // namespace detail
+
+static_assert(detail::MiddlewareIndex<RequestContextMiddleware, FlapiApp>::value == 0,
+              "RequestContextMiddleware must be first in FlapiApp so it brackets auth and rate limiting");
+static_assert(detail::MiddlewareIndex<FlapiCorsMiddleware, FlapiApp>::value <
+                  detail::MiddlewareIndex<crow::CORSHandler, FlapiApp>::value,
+              "FlapiCorsMiddleware must precede crow::CORSHandler so its after_handle runs last");
+static_assert(detail::MiddlewareIndex<AuthMiddleware, FlapiApp>::value <
+                  detail::MiddlewareIndex<RateLimitMiddleware, FlapiApp>::value,
+              "AuthMiddleware must precede RateLimitMiddleware so rate limits key on verified principals");
+
+// Derive the exact crow::Connection specialization from FlapiApp so callers
+// casting res.connection_keepalive stay locked to the middleware list above.
+template <typename AppT>
+struct TcpConnectionForApp;
+
+template <typename... Middlewares>
+struct TcpConnectionForApp<crow::App<Middlewares...>> {
+    using type = crow::Connection<crow::SocketAdaptor, crow::App<Middlewares...>, Middlewares...>;
+};
+
+using FlapiTcpConnection = typename TcpConnectionForApp<FlapiApp>::type;
 
 }  // namespace flapi
 

@@ -88,6 +88,25 @@ public:
         /// covered: a host that must decide every query should set mcp_only.
         /// Empty: flAPI decides alone.
         McpCallAuthorizer authorize_mcp_call;
+        /// Notified once per MCP call that authorize_mcp_call allowed (and for
+        /// non-listing/non-negotiation methods when authorize_mcp_call is
+        /// unset), after the response is built, carrying the McpCall, outcome
+        /// (Ok or Error), any error text, the row count and the elapsed
+        /// duration in milliseconds (>= 0). Does not fire when
+        /// authorize_mcp_call refused or threw, or on HTTP 401 auth failure.
+        /// For `async` tool calls that return a task handle, fires once when
+        /// the submission response is built (rows = 0); for `async-after-ms`
+        /// that finishes inline, reports the inline result; subsequent
+        /// `tasks/get` and `tasks/cancel` calls each fire if allowed.
+        /// Exceptions are caught and logged and never break the response.
+        McpCallFinished mcp_call_finished;
+        /// Notified when MCP authentication rejects a request with HTTP 401
+        /// (on `initialize` or any authenticated MCP method), carrying the
+        /// HTTP request, failure reason and best-effort issuer (`iss` claim
+        /// from an unverified JWT if present, else the configured OIDC issuer
+        /// URL, else empty). Exceptions are caught and logged and never break
+        /// the 401 response.
+        McpAuthFailed mcp_auth_failed;
         /// Make authorize_mcp_call the only authorization of MCP calls: flAPI
         /// then skips its own per-endpoint role checks on MCP - an mcp-tool's,
         /// mcp-resource's or mcp-prompt's `allowed-roles`, including the refusal
@@ -219,9 +238,9 @@ public:
     ///   set.
     /// - MCP sessions stay open; tools/list, resources/list and prompts/list
     ///   answer from the new set, and an older pagination cursor is refused.
-    ///   flAPI cannot push notifications/tools/list_changed (it has no
-    ///   server-to-client stream and advertises listChanged: false), so
-    ///   clients see the change on their next list call.
+    ///   Over plain HTTP, flAPI pushes notifications/tools/list_changed (and
+    ///   resources/prompts list_changed) over GET SSE and advertises
+    ///   listChanged: true (false when TLS is enabled, where SSE GET returns 405).
     /// - Thread-safe; reloads are serialised. May be called before serve(),
     ///   while it runs, after stop() and from authorize_mcp_call.
     ///
@@ -241,9 +260,9 @@ public:
     ///
     /// Not reloaded: flapi.yaml itself (connections, auth, mcp settings), and
     /// state flAPI derives from the endpoints once at startup - CORS's "some
-    /// endpoint authenticates" switch, the AWS Secrets Manager credentials of
-    /// endpoint `auth.from-aws-secretmanager` blocks (a new one answers 401
-    /// until a restart) and the startup security audit.
+    /// endpoint authenticates" switch and the startup security audit. Endpoint
+    /// `auth.from-aws-secretmanager` blocks are synced on reload so new secrets
+    /// are fetched off the request path without a restart.
     EndpointsReloadResult reloadEndpoints();
 
 private:

@@ -1,0 +1,48 @@
+# Modern MCP Tool Showcase (Response Shaping, Per-Tool Rate Limit, Async Tasks)
+#
+# Demonstrates production MCP tool controls:
+#   - `response.max-rows`: hard cap on rows returned to the LLM
+#   - `response.redact-columns`: replaces sensitive columns with `<redacted>`
+#   - `response.sample`: returns summary metadata (`{sampled, row_count, columns}`)
+#     instead of raw rows; set `sample: false` to return shaped & redacted rows
+#   - `rate-limit`: per-tool request quota (independent of REST rate limits)
+#   - `async-after-ms`: promotes slow calls into MCP Tasks (`tasks/get`, `tasks/result`)
+
+mcp-tool:
+  name: northwind_products_catalog
+  description: Query the Northwind product catalog with response shaping, column redaction, per-tool rate limiting, and async task promotion.
+  result-mime-type: application/json
+  # Uncomment when `mcp.auth.enabled: true` (tools without allowed-roles are denied by default):
+  # allowed-roles: [analyst, admin]
+  response:
+    max-rows: 25
+    redact-columns:
+      - supplier_id
+    sample: true
+  rate-limit:
+    enabled: true
+    max: 30
+    interval: 60
+  async-after-ms: 5000
+
+request:
+  - field-name: min_price
+    field-in: query
+    description: Minimum unit price (inclusive); defaults to 0
+    required: false
+    default: "0"
+    validators:
+      - type: double
+        min: 0
+
+  - field-name: category_id
+    field-in: query
+    description: Optional exact category ID filter
+    required: false
+    validators:
+      - type: int
+        min: 1
+
+template-source: products-catalog-mcp.sql
+connection:
+  - northwind-sqlite

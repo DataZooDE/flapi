@@ -2,7 +2,7 @@ import type { Command } from 'commander';
 import type { CliContext } from '../../lib/types';
 import { Console } from '../../lib/console';
 import { handleError } from '../../lib/errors';
-import { renderJson } from '../../lib/render';
+import { renderJson, renderTable } from '../../lib/render';
 import chalk from 'chalk';
 
 export function registerSchemaCommands(program: Command, ctx: CliContext) {
@@ -50,6 +50,15 @@ export function registerSchemaCommands(program: Command, ctx: CliContext) {
           spinner.succeed(chalk.green('✓ Schema information retrieved'));
         }
         const schemaData = response.data;
+        if (schemaData && typeof schemaData === 'object' && schemaData.error) {
+          if (ctx.config.output === 'json') {
+            renderJson(schemaData);
+          } else {
+            Console.error(String(schemaData.error));
+          }
+          process.exitCode = 1;
+          return;
+        }
 
         if (ctx.config.output === 'json') {
           renderJson(schemaData);
@@ -57,7 +66,7 @@ export function registerSchemaCommands(program: Command, ctx: CliContext) {
           Console.info(chalk.cyan('\n🗃️  Database Schema'));
           Console.info(chalk.gray('═'.repeat(60)));
 
-          if (schemaData.connections) {
+          if (schemaData.connections && Array.isArray(schemaData.connections)) {
             Console.info(chalk.bold.blue('Connections:'));
             schemaData.connections.forEach((conn: any) => {
               Console.info(chalk.white(`  • ${conn.name} (${conn.type})`));
@@ -68,16 +77,50 @@ export function registerSchemaCommands(program: Command, ctx: CliContext) {
                 });
               }
             });
-          } else if (schemaData.tables) {
-            Console.info(chalk.bold.blue('Tables:'));
-            schemaData.tables.forEach((table: any) => {
-              Console.info(chalk.white(`  • ${table.name}`));
-              if (table.columns) {
-                table.columns.forEach((col: any) => {
-                  Console.info(chalk.gray(`    - ${col.name}: ${col.type}`));
-                });
+          } else if (schemaData.tables && Array.isArray(schemaData.tables)) {
+            renderTable(
+              schemaData.tables.map((table: any) => ({
+                schema: table.schema ?? '',
+                table: table.name ?? '',
+                columns: Array.isArray(table.columns) ? table.columns.map((c: any) => `${c.name}:${c.type}`).join(', ') : '',
+              })),
+            );
+          } else if (schemaData && typeof schemaData === 'object' && Object.keys(schemaData).length > 0 && !schemaData.error) {
+            const rows: Array<Record<string, unknown>> = [];
+            for (const [schemaName, schemaEntry] of Object.entries<any>(schemaData)) {
+              const tablesObj = schemaEntry?.tables;
+              if (!tablesObj || typeof tablesObj !== 'object') {
+                continue;
               }
-            });
+              for (const [tableName, tableEntry] of Object.entries<any>(tablesObj)) {
+                const colsObj = tableEntry?.columns;
+                const colEntries = colsObj && typeof colsObj === 'object' ? Object.entries<any>(colsObj) : [];
+                if (colEntries.length === 0) {
+                  rows.push({
+                    schema: schemaName,
+                    table: tableName,
+                    column: '-',
+                    type: '-',
+                    nullable: '-',
+                  });
+                } else {
+                  for (const [colName, colMeta] of colEntries) {
+                    rows.push({
+                      schema: schemaName,
+                      table: tableName,
+                      column: colName,
+                      type: colMeta?.type ?? '',
+                      nullable: colMeta?.nullable ? 'YES' : 'NO',
+                    });
+                  }
+                }
+              }
+            }
+            if (rows.length > 0) {
+              renderTable(rows);
+            } else {
+              Console.info(chalk.gray('No schema information available'));
+            }
           } else {
             Console.info(chalk.gray('No schema information available'));
           }
@@ -163,6 +206,15 @@ export function registerSchemaCommands(program: Command, ctx: CliContext) {
           spinner.succeed(chalk.green('✓ Connection information retrieved'));
         }
         const schemaData = response.data;
+        if (schemaData && typeof schemaData === 'object' && schemaData.error) {
+          if (ctx.config.output === 'json') {
+            renderJson(schemaData);
+          } else {
+            Console.error(String(schemaData.error));
+          }
+          process.exitCode = 1;
+          return;
+        }
 
         if (ctx.config.output === 'json') {
           renderJson(schemaData);
@@ -215,6 +267,15 @@ export function registerSchemaCommands(program: Command, ctx: CliContext) {
           spinner.succeed(chalk.green('✓ Table information retrieved'));
         }
         const schemaData = response.data;
+        if (schemaData && typeof schemaData === 'object' && schemaData.error) {
+          if (ctx.config.output === 'json') {
+            renderJson(schemaData);
+          } else {
+            Console.error(String(schemaData.error));
+          }
+          process.exitCode = 1;
+          return;
+        }
 
         if (ctx.config.output === 'json') {
           renderJson(schemaData);
@@ -222,12 +283,12 @@ export function registerSchemaCommands(program: Command, ctx: CliContext) {
           Console.info(chalk.cyan('\n📋 Database Tables'));
           Console.info(chalk.gray('═'.repeat(60)));
 
-          if (schemaData.tables && Array.isArray(schemaData.tables)) {
+          if (schemaData.tables && Array.isArray(schemaData.tables) && schemaData.tables.length > 0) {
             schemaData.tables.forEach((table: any) => {
               Console.info(chalk.bold.blue(`${table.name}`));
               Console.info(chalk.gray(`  Connection: ${table.connection}`));
-              Console.info(chalk.gray(`  Columns: ${table.columns?.length || 0}`));
-              if (table.columns) {
+              if (Array.isArray(table.columns)) {
+                Console.info(chalk.gray(`  Columns: ${table.columns.length}`));
                 table.columns.forEach((col: any) => {
                   Console.info(chalk.gray(`    - ${col.name}: ${col.type}`));
                 });

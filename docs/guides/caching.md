@@ -784,8 +784,10 @@ curl -s -X DELETE localhost:8080/items/1  # {"rows_affected":1}; the refresh fol
 ```
 
 - Without `table` in the write endpoint's block nothing is refreshed, and
-  without `template-file` the "populate" SQL would be the write endpoint's own
-  template. Always copy both from the reading endpoint.
+  `cache.enabled: true` on a write endpoint without `cache.template-file` is
+  rejected at config load, `--validate-config`, and cache refresh (so a write
+  template can never run as a cache populate query). Always copy both `table`
+  and `template-file` from the reading endpoint.
 - The write's latency now includes the populate SQL. With a big table use an
   incremental template, or drop write-through and refresh on a schedule.
 - Endpoints that name the same table share one warm-up and one schedule; put

@@ -74,10 +74,12 @@ Three independent gates: the endpoint's own `auth:` block (REST), `mcp.auth`
   the listed roles gets **403** `{"error":"Forbidden","message":...}`; no or
   wrong credentials stay 401; `roles: []` (or absent) = any authenticated user.
   The global block accepts `roles` too.
-- **Bearer tokens must carry `sub`, an `iss` equal to `jwt-issuer`, and a `roles`
-  array** (it may be empty). Set `jwt-issuer`; an empty one matches no token.
-  An expired `exp` is 401. An empty `jwt-secret` (unset env var) refuses all
-  tokens (`AUTH_EMPTY_JWT_SECRET`).
+- **Bearer tokens must carry `sub`, and `iss` must equal `jwt-issuer`**
+  (default `flapi`; set `jwt-issuer: ""` to skip issuer matching). `roles` is
+  optional, `email` populates `auth.email`, `allowed-audiences` restricts `aud`,
+  `require-exp: true` rejects tokens missing `exp`, and `exp`/`nbf`/`iat` when
+  present are enforced with `0s` leeway. An expired `exp` is 401.
+  An empty `jwt-secret` (unset env var) refuses all tokens (`AUTH_EMPTY_JWT_SECRET`).
 - **Passwords: store a PBKDF2-SHA256 hash** `$pbkdf2-sha256$<iter>$<salt>$<hash>`.
   passlib's `pbkdf2_sha256` output, standard and URL-safe base64 all verify.
   **bcrypt never verifies** (startup warning `AUTH_BCRYPT_UNSUPPORTED`: that user
@@ -101,9 +103,11 @@ Three independent gates: the endpoint's own `auth:` block (REST), `mcp.auth`
   `/mcp/jsonrpc`) answer 204 with Allow-Origin, Allow-Methods, Allow-Headers
   (requested headers echoed unless `cors.allow-headers` is set), Max-Age 600 and
   `Vary: Origin`.
-- **OIDC: `issuer-url` must equal the token's `iss` byte for byte** (Auth0 has a
-  trailing `/`). Preset placeholders `{tenant}`/`{realm}`/`{domain}` are filled
+- **OIDC: trailing slashes on `issuer-url` and `iss` are normalized during comparison**
+  (the Auth0 preset uses `https://{domain}.auth0.com/`). Preset placeholders `{tenant}`/`{realm}`/`{domain}` are filled
   from `tenant-id`/`realm`/`domain`; one left over stops startup naming the key.
+  `exp` (unless `verify-expiration: false`), `nbf`, and `iat` are checked against
+  `clock-skew-seconds` (default 300), and `sub` must be non-empty.
 
 ## Basic auth with global inheritance (runnable)
 
@@ -201,13 +205,16 @@ auth:
   from-aws-secretmanager:
     secret-name: prod/flapi/users      # SecretString: {"auth":[{"username","password","roles":[...]}]}
     region: eu-central-1               # else AWS_REGION, else AWS_DEFAULT_REGION
+    refresh: 5m                        # optional rotation interval (s|m|h|d); clears PBKDF2 cache on change
     # secret-id / secret-key: both or neither; neither = the AWS SDK default credential chain
 ```
 
 - Passwords in the secret take the `users:` formats (PBKDF2 preferred); `roles` gives 403s as usual.
-- Fetched **once at startup** per `secret-name` (shared by every endpoint naming it). Rotate = update the
-  secret and restart. Blocks sharing a `secret-name` must agree (region, credentials, init). Region falls back to
-  `AWS_REGION`, `AWS_DEFAULT_REGION`, then the AWS profile.
+- Fetched at startup per `secret-name`, synced off the request path on reloads / Config Service writes
+  (Config Service accepts IAM roles or verbatim `'{{env.*}}'` only, rejecting plaintext `secret-id`/`secret-key`
+  with `400`). Rotate without restart via `refresh:` or `POST /api/v1/_config/auth/secrets/refresh`; failed
+  refreshes keep the prior user list. Blocks sharing a `secret-name` must agree (region, credentials, init).
+  Region falls back to `AWS_REGION`, `AWS_DEFAULT_REGION`, then the AWS profile.
 - Endpoint override: only `AWS_ENDPOINT_URL_SECRETS_MANAGER` (not `AWS_ENDPOINT_URL`); plain `http://` only to
   loopback unless `FLAPI_ALLOW_INSECURE_SECRETS_ENDPOINT=1`; startup warns while it is set.
 - The users and the AWS credentials never reach the DuckDB templates run on: a template cannot read them.
@@ -251,22 +258,24 @@ auth:
     domain: sso.example.com                      # fills {domain}; issuer https://sso.example.com/realms/sales
     realm: sales                                 # fills {realm}
     client-id: flapi-api
-    allowed-audiences: [flapi-api]               # empty = any audience
+    allowed-audiences: [flapi-api]               # empty = validates aud against client-id
     # optional overrides:
-    username-claim: preferred_username
-    roles-claim: roles
+    username-claim: preferred_username           # explicit `sub` is preserved by presets
+    roles-claim: roles                           # flat dotted key (e.g. Auth0 URL) resolved before dot nesting
     role-claim-path: realm_access.roles          # dotted path, wins over roles-claim
     verify-expiration: true                      # default true
     clock-skew-seconds: 300                      # default 300
     jwks-cache-hours: 24                         # default 24
+    jwks-cooldown-seconds: 30                    # default 30; throttles unknown-kid JWKS refetches
 ```
 
-Keys discovered from `<issuer-url>/.well-known/openid-configuration`; JWKS
-cached. Accepted `alg`: RS256, RS384, RS512 (RSA keys), ES256 (EC P-256) and
-ES384 (EC P-384); `none` and HS* are refused, and an `alg` that does not fit
-the key its `kid` names is refused. Other keys read: `client-secret`, `email-claim`, `groups-claim`,
-`scopes`, `enable-client-credentials`, `enable-refresh-tokens` (groups are not
-merged into roles). A global `auth:` block with `type: oidc` protects every
+Keys discovered from `<issuer-url>/.well-known/openid-configuration` (trailing
+slashes on `issuer-url`/`iss` normalized); JWKS cached. Accepted `alg`: RS256,
+RS384, RS512 (RSA keys), ES256 (EC P-256) and ES384 (EC P-384); `none` and HS*
+are refused, and an `alg` that does not fit the key its `kid` names is refused.
+Setting `client-secret`, `groups-claim`, `scopes`, `enable-client-credentials`,
+or `enable-refresh-tokens` emits a load warning (groups are not merged into roles),
+and `provider-type: github` warns that GitHub opaque OAuth tokens are deprecated. A global `auth:` block with `type: oidc` protects every
 endpoint without its own block (see the gotchas); an endpoint with `type: oidc`
 and no `oidc:` of its own uses the global `auth.oidc`.
 
@@ -276,7 +285,7 @@ and no `oidc:` of its own uses the global `auth.oidc`.
 | `google` | `https://accounts.google.com` | `email` | `roles` |
 | `microsoft` (`azure`, `azure-ad`, `entra`) | `https://login.microsoftonline.com/{tenant}/v2.0` | `preferred_username` | `roles` |
 | `keycloak` | `https://{domain}/realms/{realm}` | `preferred_username` | `realm_access.roles` |
-| `auth0` | `https://{domain}.auth0.com` | `email` | set `roles-claim` / `role-claim-path` (default path `https://your-namespace/roles`) |
+| `auth0` | `https://{domain}.auth0.com/` | `email` | set `roles-claim` / `role-claim-path` (default path `https://your-namespace/roles`) |
 | `okta` | `https://{domain}.okta.com/oauth2/default` | `preferred_username` | `roles` |
 | `github` | `https://github.com` | `login` | `roles` (not real OIDC; logs a warning) |
 
@@ -389,8 +398,9 @@ curl -s -w ' %{http_code}\n' -u agent:reader-pass $MCP -H 'Content-Type: applica
 # header WWW-Authenticate: Bearer error="insufficient_scope"
 ```
 
-- `mcp.auth.type: bearer` reads `jwt-secret` and `jwt-issuer` (default `flapi`);
-  the `roles` claim is optional there. `type: oidc` reads `mcp.auth.oidc` (same
+- `mcp.auth.type: bearer` shares the REST Bearer rules: `jwt-secret`, `jwt-issuer`
+  (default `flapi`, `""` disables), `allowed-audiences`, `require-exp`, optional
+  `roles`, and `email` -> `auth.email`. `type: oidc` reads `mcp.auth.oidc` (same
   keys as above).
 - Every MCP method needs auth, `initialize` included; `server/discover` is
   always public. Relax one method with `mcp.auth.methods.<method>.required: false`
@@ -416,12 +426,12 @@ mcp:
   auth:
     enabled: true
     type: oidc
-    canonical-resource-uri: https://api.example.com/mcp/jsonrpc   # else derived from Host / X-Forwarded-*
+    canonical-resource-uri: https://api.example.com/mcp   # else derived from Host + mcp.path (/mcp); X-Forwarded-* honored only from http.trusted-proxies
     scopes-supported: [flapi.read]
     oidc:
       issuer-url: https://sso.example.com/realms/sales
       client-id: flapi-mcp
-      allowed-audiences: [https://api.example.com/mcp/jsonrpc]
+      allowed-audiences: [https://api.example.com/mcp]
 ```
 
 ## Config-service token
@@ -472,6 +482,8 @@ load error, `AUTH_UNKNOWN_TYPE`, see above.)
 | `AUTH_EMPTY_JWT_SECRET` | bearer endpoint, global block or `mcp.auth` with empty `jwt-secret`: fails closed, every token is refused |
 | `CORS_WILDCARD_WITH_AUTH` | `cors.allow-origins` empty or `"*"` while any auth is enabled |
 | `MCP_UNAUTHENTICATED_TOOLS` | `mcp.enabled` with tools and `mcp.auth.enabled: false` |
+| `MCP_BYPASSES_REST_AUTH_ROLES` | an MCP tool exposes a REST endpoint whose `auth.roles` is set while `mcp.auth.enabled: false` (MCP callers bypass the REST role check) |
+| `MCP_TOOL_NO_ALLOWED_ROLES` | `mcp.auth.enabled: true` and a tool has no `allowed-roles` (fails closed: refuses every caller with 403) |
 | `CREDENTIAL_TOO_SHORT_TO_REDACT` | a credential connection property under 4 chars: error detail is withheld |
 
 ## Canonical auth setup

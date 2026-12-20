@@ -17,9 +17,14 @@ application_stop	not a telemetry event; flAPI sends server_started, rest_endpoin
 Swagger 2.0	/doc.yaml is an OpenAPI 3.0 document
 "protocol_version":"2024-11-05"	/mcp/health reports the current default protocol version, not 2024-11-05
 "version":"0.3.0"	the MCP server reports the build version (FLAPI_VERSION)
-re:(?<![\w-])port: 8081	MCP has no port of its own; it is served on the HTTP port at /mcp/jsonrpc
+re:(?<![\w-])port: 8081	MCP has no port of its own; it is served on the HTTP port at /mcp (alias /mcp/jsonrpc)
 pip install flapii	there is no flapii PyPI package; pip install flapi-io installs both commands
 result_set_bytes	removed; the response size is http.response.body.size on the request span
 flapi.result.bytes	never set; the response size is http.response.body.size on the request span
 "returned_data"	the write response carries RETURNING rows under data (returns-data: true)
 docs.datazoo.dev	that host does not exist; link the docs on GitHub
+/api/v1/_config/secrets/refresh	wrong route; use /api/v1/_config/auth/secrets/refresh
+flAPI sends no `list_changed`	flAPI sends notifications/{tools,resources,prompts}/list_changed over plain HTTP SSE (GET /mcp with Accept: text/event-stream)
+REST requests always log `-1`	REST audit lines and spans record row_count / db.response.returned_rows
+X-Forwarded-For is not read	X-Forwarded-For is honored from http.trusted-proxies when configured
+POST cannot serve a plain	POST/PUT/PATCH/DELETE can serve a plain SELECT read via operation: {type: Read}

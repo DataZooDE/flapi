@@ -44,6 +44,7 @@
 #include "cache_refresh_command.hpp"
 #include "server_startup.hpp"
 #include "extension_installer.hpp"
+#include "external_access_policy.hpp"
 
 using namespace flapi;
 
@@ -125,9 +126,12 @@ void set_log_level(const std::string& log_level) {
 
 // `collect_load_errors`: --validate-config mode - an endpoint file that fails to load is
 // recorded (ConfigManager::getLoadErrors) instead of aborting, so every one is reported.
-std::shared_ptr<ConfigManager> initializeConfig(const std::string& config_file, bool collect_load_errors = false) {
+std::shared_ptr<ConfigManager> initializeConfig(const std::string& config_file,
+                                              bool collect_load_errors = false,
+                                              bool open_audit_sink = true) {
     std::shared_ptr<ConfigManager> config_manager = std::make_shared<ConfigManager>(std::filesystem::path(config_file));
     config_manager->setCollectLoadErrors(collect_load_errors);
+    config_manager->setOpenAuditSink(open_audit_sink);
     try {
         config_manager->loadConfig();
     } catch (const std::exception& e) {
@@ -262,6 +266,15 @@ int validateConfiguration(std::shared_ptr<ConfigManager> config_manager, const s
     int warnings_count = 0;
     int errors_count = 0;
 
+    const auto& load_warnings = config_manager->getLoadWarnings();
+    if (!load_warnings.empty()) {
+        std::cout << "\n⚠ Configuration" << std::endl;
+        for (const auto& warning : load_warnings) {
+            std::cout << "  WARNING: " << flapi::RedactUrlsInText(warning) << std::endl;
+            warnings_count++;
+        }
+    }
+
     // Endpoint files that did not load at all (a Mustache syntax error, a
     // malformed endpoint): every one, not just the first.
     const auto& load_errors = config_manager->getLoadErrors();
@@ -304,6 +317,19 @@ int validateConfiguration(std::shared_ptr<ConfigManager> config_manager, const s
         }
     }
     
+    if (!config_manager->getDashboards()->empty() ||
+        !config_manager->getDashboardsGlobalConfig().ui_assets_dir.empty()) {
+        auto dash_db = std::make_shared<DatabaseManager>();
+        try {
+            dash_db->initializeDBManagerFromConfig(config_manager);
+        } catch (const std::exception& e) {
+            all_valid = false;
+            std::cerr << "  ERROR: " << flapi::RedactUrlsInText(e.what()) << std::endl;
+            errors_count++;
+        }
+        dash_db->shutdown();
+    }
+
     printValidationSummary(all_valid, errors_count, warnings_count);
     return all_valid ? 0 : 1;
 }
@@ -653,6 +679,11 @@ int main(int argc, char* argv[])
         .default_value(false)
         .implicit_value(true);
 
+    program.add_argument("--external-access-floor")
+        .help("Minimum external-access policy that flapi.yaml cannot lower: full or restricted "
+              "(env: FLAPI_EXTERNAL_ACCESS_FLOOR)")
+        .default_value(std::string(""));
+
     // ------------------------------------------------------------------
     // Self-packaging subcommands (#45). Each subcommand is optional; if
     // none is given the binary runs as the API server, preserving the
@@ -825,7 +856,7 @@ int main(int argc, char* argv[])
                 } else {
                     int rc = 0;
                     try {
-                        auto cm = initializeConfig(main_config.string(), /*collect_load_errors=*/true);
+                        auto cm = initializeConfig(main_config.string(), /*collect_load_errors=*/true, /*open_audit_sink=*/false);
                         if (flapi::PathSchemeUtils::IsRemotePath(cm->getTemplatePath())) {
                             std::cerr << "flapi pack: warning: template.path is remote ("
                                       << flapi::PathSchemeUtils::RedactUrl(cm->getTemplatePath())
@@ -902,6 +933,15 @@ int main(int argc, char* argv[])
                         const auto rel = std::filesystem::weakly_canonical(path).lexically_relative(root);
                         if (!rel.empty() && *rel.begin() != "..") {
                             opts.exclude_globs.push_back(rel.generic_string());
+                        }
+                    }
+                    const auto& ui_assets = cm->getDashboardsGlobalConfig().ui_assets_dir;
+                    if (!ui_assets.empty() && !flapi::PathSchemeUtils::IsRemotePath(ui_assets) &&
+                        ui_assets.rfind("embed://", 0) != 0) {
+                        const auto ui_canon = std::filesystem::weakly_canonical(std::filesystem::path(ui_assets));
+                        const auto rel = ui_canon.lexically_relative(root);
+                        if (rel.empty() || *rel.begin() == "..") {
+                            opts.extra_ui_assets_dir = ui_canon;
                         }
                     }
                 } catch (const std::exception&) {
@@ -991,6 +1031,16 @@ int main(int argc, char* argv[])
         // subcommand ran before the server path registered it. With a bundle,
         // the default flapi.yaml is the bundled one.
         detectAndRegisterEmbeddedBundle();
+        if (const char* env_floor = std::getenv("FLAPI_EXTERNAL_ACCESS_FLOOR");
+            env_floor != nullptr && *env_floor != '\0') {
+            const auto parsed_floor = ParseExternalAccessFloor(env_floor);
+            if (!parsed_floor) {
+                std::cerr << "flapi cache refresh: invalid FLAPI_EXTERNAL_ACCESS_FLOOR '" << env_floor
+                          << "'; must be one of: full, restricted\n";
+                return 2;
+            }
+            SetExternalAccessFloorOverride(parsed_floor);
+        }
         int rc = 0;
         auto db_manager = std::make_shared<DatabaseManager>();
         try {
@@ -1104,6 +1154,31 @@ int main(int argc, char* argv[])
         }
     }
 
+    // External-access policy floor (#262). Precedence: --external-access-floor > FLAPI_EXTERNAL_ACCESS_FLOOR.
+    // Validated before loading config so invalid values exit 1 immediately and --validate-config
+    // sees the same effective policy as server startup.
+    std::optional<ExternalAccessFloor> external_access_floor;
+    {
+        std::string requested = program.get<std::string>("--external-access-floor");
+        std::string source = "--external-access-floor";
+        const bool cli_used = program.is_used("--external-access-floor");
+        if (!cli_used) {
+            if (const char* env = std::getenv("FLAPI_EXTERNAL_ACCESS_FLOOR"); env != nullptr && *env != '\0') {
+                requested = env;
+                source = "FLAPI_EXTERNAL_ACCESS_FLOOR";
+            }
+        }
+        if (cli_used || !requested.empty()) {
+            external_access_floor = ParseExternalAccessFloor(requested);
+            if (!external_access_floor) {
+                std::cerr << "flapi: invalid " << source << " '" << requested
+                          << "'; must be one of: full, restricted\n";
+                return 1;
+            }
+        }
+        SetExternalAccessFloorOverride(external_access_floor);
+    }
+
     // 12-factor env-var fallback (#47, #63). Precedence:
     //   CLI flag > env var > config file > built-in default.
     // CLI wins because we only consult the env when the user didn't
@@ -1204,7 +1279,9 @@ int main(int argc, char* argv[])
     startup_read_memo.emplace();
     std::shared_ptr<ConfigManager> config_manager;
     try {
-        config_manager = initializeConfig(config_file, /*collect_load_errors=*/validate_config);
+        config_manager = initializeConfig(config_file,
+                                          /*collect_load_errors=*/validate_config,
+                                          /*open_audit_sink=*/!validate_config);
     } catch (const std::exception& e) {
         CROW_LOG_ERROR << "Configuration error: " << e.what();
         CROW_LOG_ERROR << "flAPI cannot start until the configuration is valid.";
@@ -1226,6 +1303,9 @@ int main(int argc, char* argv[])
             log_level = configured;
             set_log_level(log_level);
         }
+    }
+    if (config_manager) {
+        config_manager->setLogLevel(log_level);
     }
 
     // Tracing lifecycle. configure() is a no-op unless an operator explicitly
@@ -1331,11 +1411,29 @@ int main(int argc, char* argv[])
 
     PrepareDatabaseForServing(config_manager, *db_manager);
 
-    // duckdb-hardening (#253), LAST in the database's startup: after the DuckLake
+    // duckdb-hardening (#253, #262), LAST in the database's startup: after the DuckLake
     // ATTACH, the connection inits, the cloud credentials and embed://. Everything
     // after it - the APIServer and its AWS Secrets Manager init statements, the
     // heartbeat, warm-up, every request - runs under the policy. A policy that could
     // not be applied in full stops the server rather than serve without it.
+    {
+        const auto& hardening = config_manager->getDuckDBHardeningConfig();
+        const auto floor = CurrentExternalAccessFloor();
+        const auto mode_name = [](ExternalAccessMode m) -> const char* {
+            switch (m) {
+                case ExternalAccessMode::Auto: return "auto";
+                case ExternalAccessMode::Full: return "full";
+                case ExternalAccessMode::Restricted: return "restricted";
+            }
+            return "auto";
+        };
+        const bool effective_restricted =
+            hardening.external_access == ExternalAccessMode::Restricted ||
+            (hardening.external_access == ExternalAccessMode::Auto && config_manager->isRemoteConfig());
+        CROW_LOG_INFO << "duckdb-hardening policy: configured=" << mode_name(hardening.configured_external_access)
+                      << ", floor=" << ExternalAccessFloorName(floor)
+                      << ", effective=" << (effective_restricted ? "restricted" : "full");
+    }
     try {
         db_manager->applyExternalAccessPolicy();
     } catch (const std::exception& e) {

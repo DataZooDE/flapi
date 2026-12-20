@@ -3,6 +3,7 @@
 #include <algorithm>
 
 #include "rate_limit_key_builder.hpp"
+#include "request_context.hpp"
 
 namespace flapi {
 
@@ -15,81 +16,19 @@ void RateLimitMiddleware::setConfig(std::shared_ptr<ConfigManager> config_manage
     this->config_manager = config_manager;
 }
 
-void RateLimitMiddleware::before_handle(crow::request& req, crow::response& res, context& ctx) {
-    if (!config_manager) return;
-
-    // By path AND method, as auth and request handling do: looking up by path alone made
-    // `GET /items` (no limit) decide for `POST /items` (limited) - a bypass (#198).
-    const auto endpoint = config_manager->getEndpointForRequest(
-        req.url, crow::method_name(req.method));
-    if (!endpoint) {
-        return;
-    }
-
+const RateLimitConfig& RateLimitMiddleware::resolveLimitConfig(const EndpointConfig& endpoint) const {
     // Per-endpoint `rate-limit:` wins; the global `rate_limit:` block applies
     // to endpoints that declare none.
-    //
-    // The global block used to apply to NOTHING. It was parsed into
-    // ConfigManager::rate_limit_config and read by no one, while
-    // docs/CONFIG_REFERENCE documented four keys under it and described them
-    // as enabling rate limiting "globally". An operator who configured
-    // deployment-wide limiting got none, with no warning - measured: a global
-    // limit of 2 let requests 3 and 4 straight through with no 429 at all
-    // (#127).
-    // An endpoint that DECLARED a rate-limit block owns the decision, including
-    // `enabled: false` - that is an opt-out, and inheriting the global limit
-    // there would do the opposite of what the config says. The global block
-    // applies only to endpoints that never mentioned it.
-    // `enabled` implies ownership even without `declared`, so a RateLimitConfig
-    // built in code - as the unit tests and any future caller do - behaves
-    // correctly without having to know about the flag. Relying on `declared`
-    // alone would make this a two-field invariant that is silently wrong when
-    // only one is set.
     const bool endpoint_owns_the_decision =
-        endpoint->rate_limit.declared || endpoint->rate_limit.enabled;
-    const RateLimitConfig& limit = endpoint_owns_the_decision
-                                       ? endpoint->rate_limit
-                                       : config_manager->getRateLimitConfig();
-    if (!limit.enabled) {
-        return;
-    }
+        endpoint.rate_limit.declared || endpoint.rate_limit.enabled;
+    return endpoint_owns_the_decision
+               ? endpoint.rate_limit
+               : config_manager->getRateLimitConfig();
+}
 
-    // W1.4: pick the bucket key based on the endpoint's `rate-limit.key`
-    // strategy (defaults to "ip" for backward compat).
-    std::string client_ip = req.remote_ip_address;
-    std::string auth_header;
-    auto it = req.headers.find("Authorization");
-    if (it != req.headers.end()) {
-        auth_header = it->second;
-    }
-    const auto strategy = RateLimitKeyStrategyUtils::parse(limit.key_strategy);
-    RateLimitKeyBuilder key_builder;
-    // The ROUTE, not the literal request path: `/items/:id` is one bucket, not one per id.
-    const std::string route = endpoint->urlPath.empty() ? req.url : endpoint->urlPath;
-    std::string rate_key = key_builder.buildKey(strategy, client_ip, auth_header, route + "|" + endpoint->method);
-
-    bool backstop_exceeded = false;
-    {
-        std::lock_guard<std::mutex> lock(mutex);
-        updateRateLimit(rate_key, limit.max, limit.interval, ctx);
-        if (strategy != RateLimitKeyStrategy::Ip) {
-            // The per-user bucket is keyed on the Authorization header BEFORE it is verified,
-            // so a caller rotating invalid tokens got a fresh bucket every request. Backstop:
-            // every request also counts against its client IP, with a ceiling well above a
-            // legitimate user's limit (many users can share one NAT address).
-            context backstop;
-            updateRateLimit("ip-backstop|" + client_ip + "|" + route + "|" + endpoint->method,
-                            limit.max * kIpBackstopFactor, limit.interval, backstop);
-            backstop_exceeded = backstop.remaining < 0;
-            if (backstop_exceeded && ctx.remaining >= 0) {
-                // Report the backstop's window, not the (fresh) bucket that was rotated into.
-                ctx = backstop;
-                ctx.remaining = -1;
-            }
-        }
-    }
-
-    // Convert steady_clock to system_clock for proper Unix timestamp
+void RateLimitMiddleware::finishRateLimitResponse(crow::response& res,
+                                                  const RateLimitConfig& limit,
+                                                  const context& ctx) {
     auto now_steady = std::chrono::steady_clock::now();
     auto now_system = std::chrono::system_clock::now();
     auto duration_until_reset = ctx.reset_time - now_steady;
@@ -97,12 +36,10 @@ void RateLimitMiddleware::before_handle(crow::request& req, crow::response& res,
     int64_t reset_seconds = std::chrono::duration_cast<std::chrono::seconds>(
         reset_system.time_since_epoch()).count();
 
-    // Always add rate limit headers (even on 429 - per RFC 6585)
     res.add_header("X-RateLimit-Limit", std::to_string(limit.max));
     res.add_header("X-RateLimit-Remaining", std::to_string(std::max(0, ctx.remaining)));
     res.add_header("X-RateLimit-Reset", std::to_string(reset_seconds));
 
-    // FIX #1: Check if exceeded (remaining went negative after decrement)
     if (ctx.remaining < 0) {
         int64_t retry_after = std::chrono::duration_cast<std::chrono::seconds>(
             duration_until_reset).count();
@@ -113,22 +50,124 @@ void RateLimitMiddleware::before_handle(crow::request& req, crow::response& res,
         res.set_header("Connection", "close");
         res.body = "Rate limit exceeded. Try again later.";
 
-        // end() is what stops the request, and it is not optional. Crow's
-        // middleware chain short-circuits on res.is_completed()
-        // (crow/middleware.h:151), and only end() sets that flag. Without it
-        // the previous code set a 429 and then let the request continue: auth
-        // ran, the SQL executed, and the result set was APPENDED to the 429
-        // body. Measured on a 2-request limit:
-        //
-        //   request 3: 429
-        //   Rate limit exceeded. Try again later.{"data":[{"marker":"leaked-row"}]}
-        //
-        // So the limiter relabelled the response while doing all the work it
-        // was meant to prevent - no protection against load, and it handed
-        // back the very data it had just refused.
+        // end() is what stops the request: Crow's middleware chain short-circuits
+        // on res.is_completed() (crow/middleware.h:151).
         res.end();
+    }
+}
+
+bool RateLimitMiddleware::checkPreAuth(const crow::request& req,
+                                       crow::response& res,
+                                       const EndpointConfig& endpoint) {
+    if (!config_manager) {
+        return true;
+    }
+    const RateLimitConfig& limit = resolveLimitConfig(endpoint);
+    if (!limit.enabled) {
+        return true;
+    }
+
+    auto* rc_pre = RequestContextScope::current();
+    const std::string client_ip =
+        (rc_pre != nullptr && !rc_pre->client_ip.empty())
+            ? rc_pre->client_ip
+            : config_manager->resolveClientIp(req);
+    const std::string route = endpoint.urlPath.empty() ? req.url : endpoint.urlPath;
+    const auto strategy = RateLimitKeyStrategyUtils::parse(limit.key_strategy);
+
+    context pre_ctx;
+    if (strategy == RateLimitKeyStrategy::Ip) {
+        RateLimitKeyBuilder key_builder;
+        const std::string rate_key =
+            key_builder.buildKey(strategy, client_ip, "", route + "|" + endpoint.method);
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            updateRateLimit(rate_key, limit.max, limit.interval, pre_ctx);
+        }
+        if (auto* rc = RequestContextScope::current()) {
+            rc->rate_limit_ip_applied = true;
+        }
+        finishRateLimitResponse(res, limit, pre_ctx);
+        return pre_ctx.remaining >= 0;
+    }
+
+    // For `user` / `user-or-ip`, count the IP backstop BEFORE AuthMiddleware checks
+    // credentials so rotating invalid credentials gets 429 once the ceiling trips
+    // rather than bypassing the limiter via early 401 short-circuit.
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        updateRateLimit("ip-backstop|" + client_ip + "|" + route + "|" + endpoint.method,
+                        limit.max * kIpBackstopFactor, limit.interval, pre_ctx);
+    }
+    if (auto* rc = RequestContextScope::current()) {
+        rc->rate_limit_prechecked = true;
+    }
+    if (pre_ctx.remaining < 0) {
+        pre_ctx.remaining = -1;
+        finishRateLimitResponse(res, limit, pre_ctx);
+        return false;
+    }
+    return true;
+}
+
+void RateLimitMiddleware::before_handle(crow::request& req, crow::response& res, context& ctx) {
+    if (!config_manager) return;
+
+    // AuthMiddleware runs before RateLimitMiddleware in FlapiApp; skip if already rejected/completed.
+    if (res.is_completed()) return;
+
+    auto* rc = RequestContextScope::current();
+    if (rc != nullptr && rc->rate_limit_ip_applied) {
         return;
     }
+
+    // By path AND method, as auth and request handling do: looking up by path alone made
+    // `GET /items` (no limit) decide for `POST /items` (limited) - a bypass (#198).
+    const auto endpoint = config_manager->getEndpointForRequest(
+        req.url, crow::method_name(req.method));
+    if (!endpoint) {
+        return;
+    }
+
+    const RateLimitConfig& limit = resolveLimitConfig(*endpoint);
+    if (!limit.enabled) {
+        return;
+    }
+
+    // Key `user` and `user-or-ip` ONLY by verified authenticated principal (#281),
+    // never by raw unverified Authorization headers.
+    std::string client_ip =
+        (rc != nullptr && !rc->client_ip.empty())
+            ? rc->client_ip
+            : config_manager->resolveClientIp(req);
+    std::string verified_principal;
+    if (rc != nullptr && rc->authenticated) {
+        verified_principal = rc->principal;
+    }
+    const auto strategy = RateLimitKeyStrategyUtils::parse(limit.key_strategy);
+    RateLimitKeyBuilder key_builder;
+    // The ROUTE, not the literal request path: `/items/:id` is one bucket, not one per id.
+    const std::string route = endpoint->urlPath.empty() ? req.url : endpoint->urlPath;
+    std::string rate_key = key_builder.buildKey(strategy, client_ip, verified_principal, route + "|" + endpoint->method);
+
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        updateRateLimit(rate_key, limit.max, limit.interval, ctx);
+        if (strategy != RateLimitKeyStrategy::Ip &&
+            (rc == nullptr || !rc->rate_limit_prechecked)) {
+            // IP backstop fallback for endpoints without auth (where AuthMiddleware did not run
+            // checkPreAuth) and standalone RateLimitMiddleware unit tests.
+            context backstop;
+            updateRateLimit("ip-backstop|" + client_ip + "|" + route + "|" + endpoint->method,
+                            limit.max * kIpBackstopFactor, limit.interval, backstop);
+            if (backstop.remaining < 0 && ctx.remaining >= 0) {
+                ctx = backstop;
+                ctx.remaining = -1;
+            }
+        }
+    }
+
+    finishRateLimitResponse(res, limit, ctx);
 }
 
 void RateLimitMiddleware::after_handle(crow::request& req, crow::response& res, context& ctx) {

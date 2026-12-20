@@ -583,3 +583,17 @@ TEST_CASE("PathSchemeUtils::JoinUrl keeps the query at the end", "[vfs][url]") {
     REQUIRE(PathSchemeUtils::StripQuery("https://h/d/a.yaml?sig=1") == "https://h/d/a.yaml");
     REQUIRE(PathSchemeUtils::StripQuery("s3://b/k") == "s3://b/k");
 }
+
+TEST_CASE("PathSchemeUtils::HasUrlUserinfo detects RFC 3986 authority userinfo", "[vfs][url][security]") {
+    using flapi::PathSchemeUtils;
+    CHECK(PathSchemeUtils::HasUrlUserinfo("https://user:secret@example.com/dir/"));
+    CHECK(PathSchemeUtils::HasUrlUserinfo("http://user@example.com/dir/"));
+    CHECK(PathSchemeUtils::HasUrlUserinfo("https://:secret@example.com/"));
+    CHECK(PathSchemeUtils::HasUrlUserinfo("https://user:secret@example.com"));
+    CHECK_FALSE(PathSchemeUtils::HasUrlUserinfo("https://example.com/dir/"));
+    CHECK_FALSE(PathSchemeUtils::HasUrlUserinfo("https://example.com/@org/data/"));
+    CHECK_FALSE(PathSchemeUtils::HasUrlUserinfo("https://example.com/dir?email=a@b.com"));
+    CHECK_FALSE(PathSchemeUtils::HasUrlUserinfo("https://example.com/dir#a@b"));
+    CHECK_FALSE(PathSchemeUtils::HasUrlUserinfo("https://"));
+    CHECK_FALSE(PathSchemeUtils::HasUrlUserinfo("/local/path/@user"));
+}

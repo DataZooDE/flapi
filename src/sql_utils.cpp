@@ -4,6 +4,126 @@
 
 namespace flapi {
 
+namespace {
+
+enum class SqlTokenKind {
+    NormalChar,
+    Comment,
+    Literal,
+    Semicolon,
+};
+
+template <typename Callback>
+void scanSqlLexical(const std::string& sql, Callback&& onSegment) {
+    bool inSingleQuote = false;
+    bool inDoubleQuote = false;
+    bool inDollarQuote = false;
+    std::string dollarTag;
+
+    for (std::size_t i = 0; i < sql.size(); ++i) {
+        const char c = sql[i];
+
+        if (!inSingleQuote && !inDoubleQuote && !inDollarQuote) {
+            if (c == '-' && i + 1 < sql.size() && sql[i + 1] == '-') {
+                std::size_t end = sql.find('\n', i + 2);
+                std::size_t stop = (end == std::string::npos) ? sql.size() : end;
+                onSegment(SqlTokenKind::Comment, sql.substr(i, stop - i));
+                i = stop - 1;
+                continue;
+            }
+            if (c == '/' && i + 1 < sql.size() && sql[i + 1] == '*') {
+                std::size_t start = i;
+                std::size_t depth = 1;
+                i += 2;
+                while (i < sql.size() && depth > 0) {
+                    if (sql[i] == '/' && i + 1 < sql.size() && sql[i + 1] == '*') {
+                        ++depth;
+                        i += 2;
+                    } else if (sql[i] == '*' && i + 1 < sql.size() && sql[i + 1] == '/') {
+                        --depth;
+                        i += 2;
+                    } else {
+                        ++i;
+                    }
+                }
+                onSegment(SqlTokenKind::Comment, sql.substr(start, i - start));
+                --i;  // loop increments i
+                continue;
+            }
+        }
+
+        // Handle dollar-quoting ($tag$...$tag$ or $$...$$)
+        if (!inSingleQuote && !inDoubleQuote && c == '$') {
+            std::size_t tagEnd = sql.find('$', i + 1);
+            if (tagEnd != std::string::npos) {
+                std::string potentialTag = sql.substr(i, tagEnd - i + 1);
+                bool validTag = (potentialTag.size() == 2 ||
+                                 !std::isdigit(static_cast<unsigned char>(potentialTag[1])));
+                if (validTag) {
+                    for (std::size_t j = 1; j < potentialTag.size() - 1; ++j) {
+                        char tc = potentialTag[j];
+                        if (!std::isalnum(static_cast<unsigned char>(tc)) && tc != '_') {
+                            validTag = false;
+                            break;
+                        }
+                    }
+                }
+
+                if (validTag) {
+                    if (inDollarQuote && potentialTag == dollarTag) {
+                        inDollarQuote = false;
+                        onSegment(SqlTokenKind::Literal, potentialTag);
+                        i = tagEnd;
+                        continue;
+                    } else if (!inDollarQuote) {
+                        inDollarQuote = true;
+                        dollarTag = potentialTag;
+                        onSegment(SqlTokenKind::Literal, potentialTag);
+                        i = tagEnd;
+                        continue;
+                    }
+                }
+            }
+            onSegment(inDollarQuote ? SqlTokenKind::Literal : SqlTokenKind::NormalChar, std::string(1, c));
+            continue;
+        }
+
+        // Handle single quotes (with '' escape)
+        if (!inDoubleQuote && !inDollarQuote && c == '\'') {
+            if (inSingleQuote && i + 1 < sql.size() && sql[i + 1] == '\'') {
+                onSegment(SqlTokenKind::Literal, "''");
+                ++i;
+                continue;
+            }
+            inSingleQuote = !inSingleQuote;
+            onSegment(SqlTokenKind::Literal, "'");
+            continue;
+        }
+
+        // Handle double quotes (with "" escape)
+        if (!inSingleQuote && !inDollarQuote && c == '"') {
+            if (inDoubleQuote && i + 1 < sql.size() && sql[i + 1] == '"') {
+                onSegment(SqlTokenKind::Literal, "\"\"");
+                ++i;
+                continue;
+            }
+            inDoubleQuote = !inDoubleQuote;
+            onSegment(SqlTokenKind::Literal, "\"");
+            continue;
+        }
+
+        if (inSingleQuote || inDoubleQuote || inDollarQuote) {
+            onSegment(SqlTokenKind::Literal, std::string(1, c));
+        } else if (c == ';') {
+            onSegment(SqlTokenKind::Semicolon, ";");
+        } else {
+            onSegment(SqlTokenKind::NormalChar, std::string(1, c));
+        }
+    }
+}
+
+}  // namespace
+
 std::string trimSqlString(const std::string& str) {
     const auto start = std::find_if_not(str.begin(), str.end(),
         [](unsigned char ch) { return std::isspace(ch); });
@@ -19,112 +139,34 @@ std::string trimSqlString(const std::string& str) {
 std::vector<std::string> splitSqlStatements(const std::string& query) {
     std::vector<std::string> statements;
     std::string current;
+    bool meaningful = false;
 
-    bool inSingleQuote = false;
-    bool inDoubleQuote = false;
-    bool inDollarQuote = false;
-    std::string dollarTag;
-
-    for (size_t i = 0; i < query.size(); ++i) {
-        char c = query[i];
-
-        // Handle dollar-quoting ($tag$...$tag$ or $$...$$)
-        // Only check for dollar quotes when not inside other quotes
-        if (!inSingleQuote && !inDoubleQuote && c == '$') {
-            // Look for the end of the tag (next $)
-            size_t tagEnd = query.find('$', i + 1);
-            if (tagEnd != std::string::npos) {
-                std::string potentialTag = query.substr(i, tagEnd - i + 1);
-
-                // Validate tag: must be $identifier$ where identifier is alphanumeric or empty
-                bool validTag = true;
-                for (size_t j = 1; j < potentialTag.size() - 1; ++j) {
-                    char tc = potentialTag[j];
-                    if (!std::isalnum(static_cast<unsigned char>(tc)) && tc != '_') {
-                        validTag = false;
-                        break;
-                    }
+    scanSqlLexical(query, [&](SqlTokenKind kind, const std::string& text) {
+        if (kind == SqlTokenKind::Semicolon) {
+            if (meaningful) {
+                std::string trimmed = trimSqlString(current);
+                if (!trimmed.empty()) {
+                    statements.push_back(std::move(trimmed));
                 }
-
-                if (validTag) {
-                    if (inDollarQuote && potentialTag == dollarTag) {
-                        // Closing dollar quote
-                        inDollarQuote = false;
-                        current += potentialTag;
-                        i = tagEnd;
-                        continue;
-                    } else if (!inDollarQuote) {
-                        // Opening dollar quote
-                        inDollarQuote = true;
-                        dollarTag = potentialTag;
-                        current += potentialTag;
-                        i = tagEnd;
-                        continue;
-                    }
-                }
-            }
-            // If we get here, it's just a regular $ character
-            current += c;
-            continue;
-        }
-
-        // Handle single quotes (with '' escape)
-        // Only process if not in double quotes or dollar quotes
-        if (!inDoubleQuote && !inDollarQuote && c == '\'') {
-            if (inSingleQuote) {
-                // Check for escaped quote ''
-                if (i + 1 < query.size() && query[i + 1] == '\'') {
-                    // Escaped quote - add both and skip next
-                    current += "''";
-                    ++i;
-                    continue;
-                } else {
-                    // Closing quote
-                    inSingleQuote = false;
-                }
-            } else {
-                // Opening quote
-                inSingleQuote = true;
-            }
-            current += c;
-            continue;
-        }
-
-        // Handle double quotes
-        // Only process if not in single quotes or dollar quotes
-        if (!inSingleQuote && !inDollarQuote && c == '"') {
-            if (inDoubleQuote) {
-                // Check for escaped quote ""
-                if (i + 1 < query.size() && query[i + 1] == '"') {
-                    current += "\"\"";
-                    ++i;
-                    continue;
-                } else {
-                    inDoubleQuote = false;
-                }
-            } else {
-                inDoubleQuote = true;
-            }
-            current += c;
-            continue;
-        }
-
-        // Split on semicolon only if not in any quoted context
-        if (c == ';' && !inSingleQuote && !inDoubleQuote && !inDollarQuote) {
-            std::string trimmed = trimSqlString(current);
-            if (!trimmed.empty()) {
-                statements.push_back(trimmed);
             }
             current.clear();
-        } else {
-            current += c;
+            meaningful = false;
+            return;
         }
-    }
+        if (kind == SqlTokenKind::Literal) {
+            meaningful = true;
+        } else if (kind == SqlTokenKind::NormalChar && !text.empty() &&
+                   !std::isspace(static_cast<unsigned char>(text[0]))) {
+            meaningful = true;
+        }
+        current += text;
+    });
 
-    // Don't forget the last statement (may not have trailing semicolon)
-    std::string trimmed = trimSqlString(current);
-    if (!trimmed.empty()) {
-        statements.push_back(trimmed);
+    if (meaningful) {
+        std::string trimmed = trimSqlString(current);
+        if (!trimmed.empty()) {
+            statements.push_back(std::move(trimmed));
+        }
     }
 
     return statements;
@@ -132,64 +174,11 @@ std::vector<std::string> splitSqlStatements(const std::string& query) {
 
 std::size_t countSqlPlaceholders(const std::string& statement) {
     std::size_t count = 0;
-    bool inSingleQuote = false;
-    bool inDoubleQuote = false;
-    bool inDollarQuote = false;
-    std::string dollarTag;
-
-    for (std::size_t i = 0; i < statement.size(); ++i) {
-        const char c = statement[i];
-
-        if (!inSingleQuote && !inDoubleQuote && c == '$') {
-            std::size_t tagEnd = statement.find('$', i + 1);
-            if (tagEnd != std::string::npos) {
-                std::string potentialTag = statement.substr(i, tagEnd - i + 1);
-                bool validTag = true;
-                for (std::size_t j = 1; j < potentialTag.size() - 1; ++j) {
-                    char tc = potentialTag[j];
-                    if (!std::isalnum(static_cast<unsigned char>(tc)) && tc != '_') {
-                        validTag = false;
-                        break;
-                    }
-                }
-                if (validTag) {
-                    if (inDollarQuote && potentialTag == dollarTag) {
-                        inDollarQuote = false;
-                        i = tagEnd;
-                        continue;
-                    }
-                    if (!inDollarQuote) {
-                        inDollarQuote = true;
-                        dollarTag = potentialTag;
-                        i = tagEnd;
-                        continue;
-                    }
-                }
-            }
-            continue;
-        }
-
-        if (!inDoubleQuote && !inDollarQuote && c == '\'') {
-            if (inSingleQuote && i + 1 < statement.size() && statement[i + 1] == '\'') {
-                ++i;  // escaped quote
-                continue;
-            }
-            inSingleQuote = !inSingleQuote;
-            continue;
-        }
-        if (!inSingleQuote && !inDollarQuote && c == '"') {
-            if (inDoubleQuote && i + 1 < statement.size() && statement[i + 1] == '"') {
-                ++i;
-                continue;
-            }
-            inDoubleQuote = !inDoubleQuote;
-            continue;
-        }
-
-        if (c == '?' && !inSingleQuote && !inDoubleQuote && !inDollarQuote) {
+    scanSqlLexical(statement, [&](SqlTokenKind kind, const std::string& text) {
+        if (kind == SqlTokenKind::NormalChar && text == "?") {
             ++count;
         }
-    }
+    });
     return count;
 }
 

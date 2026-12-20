@@ -1,0 +1,137 @@
+# Interactive MCP Apps & Dashboards example configuration
+#
+# Run from this directory:
+#   cd examples/mcp-apps && flapi -c flapi.yaml
+#
+# Or validate from anywhere:
+#   flapi -c examples/mcp-apps/flapi.yaml --validate-config
+
+project-name: flapi-dashboards-example
+project-description: Interactive SQL-backed dashboards exposed via MCP Apps (ui://) with SVG fallback
+
+template:
+  path: ./sqls
+  strict-endpoint-keys: true
+
+connections:
+  # Local TPC-H customer dataset (1,500 rows) used by dashboards/sales_overview.yaml.
+  #
+  # The inline SQL macros below implement the versioned v1.0 dashboard planner/linter/SVG
+  # contract directly in DuckDB so this example validates and runs completely offline.
+  # When using the `anofox_visualization` DuckDB extension instead, remove the macros
+  # below and load the extension via `duckdb.default-extensions` or `INSTALL`/`LOAD`.
+  customers-parquet:
+    init: |
+      CREATE OR REPLACE MACRO anofox_visualization_version() AS '0.4.2';
+
+      CREATE OR REPLACE MACRO anofox_lint_dashboard(script_sql) AS '[]';
+
+      CREATE OR REPLACE MACRO anofox_plan_dashboard(script_sql) AS (
+        json_object(
+          'version', '1.0',
+          'title', 'Customer Account & Segment Overview',
+          'setup_sql', 'CREATE OR REPLACE TEMP VIEW customers_src AS SELECT c_custkey, c_name, c_nationkey, c_phone, c_acctbal, c_mktsegment FROM read_parquet(''../data/customers.parquet'');',
+          'tabs', json_array(
+            json_object(
+              'id', 'overview',
+              'title', 'Segment Overview',
+              'panels', json_array(
+                json_object(
+                  'name', 'segment_summary',
+                  'title', 'Balance by Market Segment',
+                  'subtitle', 'Customer count and total account balance filtered by minimum balance',
+                  'kind', 'bar',
+                  'sql', 'SELECT c_mktsegment AS segment, COUNT(*) AS customer_count, ROUND(SUM(c_acctbal), 2) AS total_balance, ROUND(AVG(c_acctbal), 2) AS avg_balance FROM customers_src WHERE c_acctbal >= getvariable(''min_balance'') AND (getvariable(''segment'') = ''ALL'' OR c_mktsegment = getvariable(''segment'')) GROUP BY c_mktsegment ORDER BY total_balance DESC',
+                  'roles', json_object('segment', 'dimension', 'customer_count', 'measure', 'total_balance', 'measure', 'avg_balance', 'measure')
+                ),
+                json_object(
+                  'name', 'balance_by_nation',
+                  'title', 'Balance by Nation',
+                  'subtitle', 'Top nations by total account balance for the active filter',
+                  'kind', 'bar',
+                  'sql', 'SELECT c_nationkey AS nation_key, COUNT(*) AS customer_count, ROUND(SUM(c_acctbal), 2) AS total_balance FROM customers_src WHERE c_acctbal >= getvariable(''min_balance'') AND (getvariable(''segment'') = ''ALL'' OR c_mktsegment = getvariable(''segment'')) GROUP BY c_nationkey ORDER BY total_balance DESC LIMIT 10',
+                  'roles', json_object('nation_key', 'dimension', 'customer_count', 'measure', 'total_balance', 'measure')
+                )
+              )
+            ),
+            json_object(
+              'id', 'accounts',
+              'title', 'Top Accounts',
+              'panels', json_array(
+                json_object(
+                  'name', 'top_customers_table',
+                  'title', 'Top Customer Accounts',
+                  'subtitle', 'Highest-balance customers matching the current segment and balance threshold',
+                  'kind', 'table',
+                  'sql', 'SELECT c_custkey AS customer_id, c_name AS customer_name, c_mktsegment AS segment, c_nationkey AS nation_key, ROUND(c_acctbal, 2) AS account_balance, c_phone AS phone FROM customers_src WHERE c_acctbal >= getvariable(''min_balance'') AND (getvariable(''segment'') = ''ALL'' OR c_mktsegment = getvariable(''segment'')) ORDER BY c_acctbal DESC',
+                  'roles', json_object('type', 'table', 'customer_id', 'dimension', 'customer_name', 'dimension', 'segment', 'dimension', 'nation_key', 'dimension', 'account_balance', 'measure', 'phone', 'dimension')
+                )
+              )
+            )
+          ),
+          'vars', json_array(
+            json_object(
+              'name', 'segment',
+              'type', 'string',
+              'default', 'ALL',
+              'options', json_array('ALL', 'AUTOMOBILE', 'BUILDING', 'FURNITURE', 'HOUSEHOLD', 'MACHINERY')
+            ),
+            json_object(
+              'name', 'min_balance',
+              'type', 'number',
+              'default', 0
+            )
+          )
+        )::VARCHAR
+      );
+
+      CREATE OR REPLACE MACRO anofox_render_dashboard_svg(script_sql, tab_id, view_json) AS (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 200" role="img" aria-label="Sales Overview">'
+        || '<rect x="0" y="0" width="640" height="200" fill="#f8fafc" rx="8"/>'
+        || '<text x="24" y="38" font-family="sans-serif" font-size="18" font-weight="600" fill="#0f172a">Sales Overview (' || tab_id || ')</text>'
+        || '<text x="24" y="64" font-family="sans-serif" font-size="13" fill="#475569">Segment: ' || getvariable('segment') || ' | Min Balance: ' || CAST(getvariable('min_balance') AS VARCHAR) || '</text>'
+        || '<rect x="24" y="90" width="180" height="24" fill="#2563eb" rx="4"/>'
+        || '<rect x="24" y="124" width="140" height="24" fill="#3b82f6" rx="4"/>'
+        || '<rect x="24" y="158" width="110" height="24" fill="#60a5fa" rx="4"/>'
+        || '</svg>'
+      );
+    properties:
+      path: '../data/customers.parquet'
+
+  # Optional read-only Northwind SQLite connection for additional dashboards or SQL endpoints.
+  northwind-sqlite:
+    properties:
+      path: '../data/northwind.sqlite'
+      access_mode: 'READ_ONLY'
+    # Uncomment to attach Northwind SQLite read-only when running from examples/mcp-apps/:
+    # init: |
+    #   INSTALL sqlite;
+    #   LOAD sqlite;
+    #   ATTACH IF NOT EXISTS '../data/northwind.sqlite' AS nw (TYPE sqlite, READ_ONLY);
+
+duckdb:
+  access_mode: READ_WRITE
+  # When the `anofox_visualization` DuckDB extension is installed (or bundled with
+  # `flapi pack --with-extensions`), enable it here instead of defining inline macros:
+  # default-extensions:
+  #   - anofox_visualization
+
+# Trust loopback reverse proxies so X-Forwarded-Proto / X-Forwarded-Host can be
+# honored when deriving the self-origin for `ui://` CSP headers (ignored unless
+# the direct peer matches an entry below and `dashboards.public-origin` is unset).
+http:
+  trusted-proxies:
+    - 127.0.0.1/32
+    - ::1/128
+
+# Static UI renderer assets & public origin for MCP Apps (`ui://flapi/dashboards/<id>`).
+# Uncomment `ui-assets-dir` once you place an `anofox_visualization` renderer bundle
+# (`manifest.json`, `app.js`, `renderer.wasm`, `theme.css`) in `./ui-assets`.
+# `public-origin` pins the external scheme/host/port used in CSP headers behind a proxy/CDN.
+# dashboards:
+#   ui-assets-dir: ./ui-assets
+#   public-origin: https://dash.example.com
+
+mcp:
+  enabled: true
+  path: /mcp

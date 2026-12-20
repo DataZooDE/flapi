@@ -11,9 +11,9 @@ sequenceDiagram
     participant Client
     participant Crow as APIServer (Crow)
     participant RCM as RequestContextMiddleware
-    participant CORS as CORSHandler + FlapiCors
-    participant RL as RateLimitMiddleware
+    participant CORS as FlapiCors + CORSHandler
     participant Auth as AuthMiddleware
+    participant RL as RateLimitMiddleware
     participant RH as RequestHandler
     participant RV as RequestValidator
     participant CM as ConfigManager
@@ -27,28 +27,28 @@ sequenceDiagram
     Crow->>RCM: before_handle()
     RCM-->>RCM: mint X-Request-Id, start the clock,<br/>parse traceparent, start SERVER span
     RCM->>CORS: before_handle()
-    CORS->>RL: before_handle()
-    RL-->>RL: Check rate limit
-    alt Rate limit exceeded
-        RL-->>RCM: 429, short-circuit
-        Note over RCM: after_handle STILL runs on the unwind:<br/>audit line, span close, headers
-        RCM-->>Client: 429 Too Many Requests
-    end
-    RL->>Auth: before_handle()
-    Auth-->>Auth: Validate JWT/Basic/OIDC
+    CORS->>Auth: before_handle()
+    Auth-->>Auth: Pre-auth IP backstop + Validate JWT/Basic/OIDC
     Auth-->>RCM: record auth_kind / principal
     alt Auth failed
         Auth-->>RCM: 401, short-circuit
+        Note over RCM: after_handle STILL runs on the unwind:<br/>audit line, span close, headers
         RCM-->>Client: 401 Unauthorized
     end
     alt Authenticated, but holds none of auth.roles
         Auth-->>RCM: 403 Forbidden (JSON), short-circuit
         RCM-->>Client: 403 Forbidden
     end
-    Auth->>Crow: handleDynamicRequest()
+    Auth->>RL: before_handle()
+    RL-->>RL: Check rate limit (verified principal / IP)
+    alt Rate limit exceeded
+        RL-->>RCM: 429, short-circuit
+        RCM-->>Client: 429 Too Many Requests
+    end
+    RL->>Crow: handleDynamicRequest()
 
     Crow->>CM: getEndpointForRequest("/customers", "GET")
-    CM-->>Crow: EndpointRef (pinned COW snapshot; the one the rate limiter resolved first)
+    CM-->>Crow: EndpointRef (pinned COW snapshot; reused from RequestContext)
     Crow-->>RCM: route_template, capture tier, declared params
     Crow->>RH: handleRequest()
 
@@ -103,15 +103,16 @@ CROW_ROUTE(app, "/api/<path>")
 
 #### 2. Middleware Processing
 
-The chain is declared once, in `src/include/flapi_app.hpp`. Spelling
-`crow::App<...>` anywhere else creates a second, unconfigured middleware tuple;
-CI rejects it.
+The chain is declared once as `FlapiApp` in `src/include/flapi_app.hpp` (with compile-time
+`static_assert` checks on middleware positions). Spelling a bare Crow app template anywhere else
+creates a second, unconfigured middleware tuple; CI rejects it.
 
 **RequestContextMiddleware** (`src/request_context_middleware.cpp`) — leftmost:
 - Mints `X-Request-Id`. **Always server-minted**; an inbound header is never
   honoured, so a caller cannot choose their own id or collide with another's.
+- Resolves `client_ip` (honoring `http.trusted-proxies` for right-most untrusted `X-Forwarded-For`).
 - Starts the single `steady_clock` reading that times the whole request.
-- Parses `traceparent` from the HTTP header, and for `POST /mcp/jsonrpc` peeks
+- Parses `traceparent` from the HTTP header, and for `POST /mcp` / `/mcp/jsonrpc` peeks
   the body (bounded at 64 KiB, since this runs *before* auth) for SEP-414
   `params._meta`. `_meta` wins on disagreement.
 - Starts the HTTP SERVER span, on **every** route — including ones rejected
@@ -123,20 +124,18 @@ CI rejects it.
 Everything except the span survives `FLAPI_WITH_TRACING=OFF`: the request id, log
 correlation and REST audit coverage are not tracing features.
 
-**CORS Handler** (built-in Crow middleware):
-- Adds CORS headers for cross-origin requests
-- Handles preflight OPTIONS requests
+**FlapiCorsMiddleware** (`src/cors_middleware.cpp`) — declared before `crow::CORSHandler`:
+- Enforces `cors.allow-origins` and `cors.reject-disallowed-origins`
+- Because `after_handle` runs in reverse declaration order, `FlapiCorsMiddleware` runs *after*
+  `crow::CORSHandler`, giving it the final word to set allowed origins or strip Crow's default
+  wildcard headers for disallowed origins.
 
-**FlapiCorsMiddleware** (`src/cors_middleware.cpp`):
-- flAPI's own origin selection, layered on Crow's handler
+**CORS Handler** (`crow::CORSHandler`, built-in Crow middleware):
+- Baseline CORS response handling and preflight OPTIONS support.
 
-**Rate Limit Middleware** (`src/rate_limit_middleware.cpp`):
-- Tracks request counts per client IP
-- Returns 429 if rate limit exceeded
-- Configurable via `rate_limit` in `flapi.yaml`
-- A 429 is audited and traced like any other outcome, via the unwind above
-
-**Auth Middleware** (`src/auth_middleware.cpp`):
+**Auth Middleware** (`src/auth_middleware.cpp`) — runs before `RateLimitMiddleware`:
+- Applies a pre-auth per-IP rate-limit backstop (10× ceiling) when `rate_limit` uses `user` /
+  `user-or-ip` so unauthenticated floods cannot exhaust auth/PBKDF2 workers
 - Extracts credentials from `Authorization` header
 - Validates JWT tokens, Basic auth, or OIDC tokens
 - Sets `auth_context` for downstream handlers
@@ -148,7 +147,14 @@ correlation and REST audit coverage are not tracing features.
   none of them gets `403 {"error":"Forbidden",...}`. An empty list admits any
   authenticated caller.
 - The endpoint's auth config is either its own `auth:` block or, when it has
-  none, the inherited top-level `auth:` block (resolved at load time).
+  none (or `auth: null`), the inherited top-level `auth:` block (resolved at load time).
+
+**Rate Limit Middleware** (`src/rate_limit_middleware.cpp`) — runs after `AuthMiddleware`:
+- Tracks request counts per verified authenticated principal (`key: user` / `user-or-ip`) or
+  client IP (`key: ip`, respecting `http.trusted-proxies`)
+- Returns 429 if rate limit exceeded
+- Configurable via `rate_limit` in `flapi.yaml` or per-endpoint `rate-limit`
+- A 429 is audited and traced like any other outcome, via the unwind above
 
 #### 3. Parameter Extraction (request_handler.cpp)
 
@@ -256,21 +262,20 @@ WHERE 1=1
 
 Template rendering emits a `flapi.render_template` INTERNAL span, parented by the
 ambient active-span stack with no signature changes. A DuckDB CLIENT span is
-emitted on the **unprepared** path only; endpoints with typed request fields run
-through `executeWithBindings` → `executePrepared`, which is not yet instrumented.
+emitted on **both** the unprepared (`execute`) and prepared (`executeWithBindings` →
+`executePrepared`) paths, including streaming row-capped queries (where the span stays
+open until the stream closes).
 
 #### 8. Response Serialization
 
-Results are serialized to JSON and returned:
+Results are serialized to JSON and returned (paginated GET envelope when `with-pagination: true`, the default; bare JSON array when `with-pagination: false`):
 ```json
 {
   "data": [
-    {"customer_id": 123, "name": "Alice", ...}
+    {"customer_id": 123, "name": "Alice"}
   ],
-  "meta": {
-    "total": 1,
-    "cached": false
-  }
+  "total_count": 1,
+  "next": ""
 }
 ```
 
@@ -309,8 +314,8 @@ sequenceDiagram
         Auth-->>Client: JSON-RPC error (-32001)
     end
 
-    MRH->>SM: getOrCreateSession()
-    SM-->>MRH: session_id
+    MRH->>SM: getSession() (only legacy initialize creates a session)
+    SM-->>MRH: session_id (if present)
 
     MRH->>MRH: dispatchMCPRequest(request)
     Note over MRH: Route by method: tools/call
@@ -372,9 +377,9 @@ std::optional<MCPRequest> parseMCPRequest(const crow::request& req) {
 
 #### 2. Session Management (mcp_session_manager.cpp)
 
-- Extract session ID from `Mcp-Session-Id` header
-- Create new session if not exists
-- Store client capabilities for the session
+- Extract session ID from `Mcp-Session-Id` header (ignored on stateless MCP `2026-07-28` requests)
+- Only legacy `initialize` creates a new session and returns `Mcp-Session-Id`; other methods never create sessions (capped by `mcp.sessions.max-count` with idle timeout `mcp.sessions.idle-timeout-s`)
+- Store client capabilities (including `io.modelcontextprotocol/ui`) and authenticated principal ownership for the session
 
 #### 3. Method Dispatch
 
@@ -415,8 +420,11 @@ line and report the same work twice under two names.
 Denials are the exception: 401, 403 and 429 are **never** suppressed. Silence on
 exactly the events a reviewer is looking for is the worst possible default.
 
-This contract assumes strictly one JSON-RPC call per HTTP request. Batching or
-SSE would break it, and both are currently rejected.
+This contract applies to `POST` JSON-RPC calls (one call per HTTP request; JSON-RPC
+batches are rejected with HTTP 400 / `-32600`). Over plain HTTP, `GET /mcp` and
+`GET /mcp/jsonrpc` with `Accept: text/event-stream` (`q > 0`) open a separate SSE
+stream for server-initiated `notifications/*/list_changed` pushes (its handshake span
+ends when the stream opens; SSE is disabled under direct TLS).
 
 
 For `tools/call`:
@@ -496,12 +504,12 @@ sequenceDiagram
 
         alt invalidate-on-write
             RH->>Cache: refreshCache(endpoint) (synchronous)
-            RH-->>Client: 200 {"rows_affected": n}
+            RH-->>Client: 201 (POST) / 200 (PUT/PATCH/DELETE) {"rows_affected": n}
         else refresh-on-write
-            RH-->>Client: 200 {"rows_affected": n}
+            RH-->>Client: 201 (POST) / 200 (PUT/PATCH/DELETE) {"rows_affected": n}
             RH->>Cache: refreshCache(endpoint) (async, coalesced per endpoint)
         else no cache option
-            RH-->>Client: 200 {"rows_affected": n}
+            RH-->>Client: 201 (POST) / 200 (PUT/PATCH/DELETE) {"rows_affected": n}
         end
     else Failure
         DuckDB-->>DM: Error

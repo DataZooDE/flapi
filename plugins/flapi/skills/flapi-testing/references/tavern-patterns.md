@@ -18,7 +18,7 @@ flAPI config.
 | PUT / PATCH write | 200 | same as POST |
 | DELETE write | 200 | `{"rows_affected":n}` |
 | SQL / constraint error | 500 | `{"error":"Internal Server Error","message":"...","request_id":"req-..."}`; no SQL, no paths (the error is in the server log under `request_id`) |
-| missing / bad credentials | 401 | short or empty text body; `WWW-Authenticate: Basic realm="flAPI"` only when the header is missing |
+| missing / bad credentials | 401 | JSON `{"error":"Unauthorized","message":"..."}` with `WWW-Authenticate` (`Basic realm="flAPI"` or `Bearer realm="flAPI"`, plus `error="invalid_token"` on rejected Bearer tokens) on both missing and rejected credentials |
 | authenticated, none of `auth.roles` | 403 | `{"error":"Forbidden","message":"The authenticated principal does not hold any role this endpoint requires."}` |
 | rate limited | 429 | `Rate limit exceeded. Try again later.` + `Retry-After` |
 | cache not ready | 503 | `{"error":"cache_warming" / "cache_not_built" / "cache_build_failed",...}`, `Retry-After: 5` |
@@ -137,8 +137,9 @@ Bearer / OIDC: send the header instead of `auth:`:
 - `!anything`, `!anystr`, `!anyint`, `!anyfloat`, `!anybool`, `!anylist`,
   `!anydict` match by type.
 - `status_code: [200, 400]` accepts either (use sparingly; it hides regressions).
-- DOUBLE columns come back with full double precision
-  (`711.55999999999994543`); match them with `!anyfloat` or round in SQL. DECIMAL
+- DOUBLE columns are formatted in shortest round-trip form (`711.56`, not
+  `711.55999999999994543`); match imprecise computed floats with `!anyfloat` or
+  round in SQL. DECIMAL
   columns are exact (`1.25`) for scale 0 up to 18 digits, or scale ≤ 6 with ≤ 9
   integer digits. Timestamps carry microseconds
   (`2024-01-01T10:00:00.123456Z`), NULL is `null`.

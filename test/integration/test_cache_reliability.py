@@ -198,3 +198,152 @@ class TestAFailingScheduledRefreshDoesNotRetryEveryScan:
             assert attempts <= 2, f"{attempts} failed refreshes in ~6s with a 1h schedule: retry storm"
         finally:
             s.stop()
+
+
+class TestWriteEndpointCacheRequiresTemplateFile:
+    """Write endpoints with cache.enabled: true must declare cache.template-file (#276)."""
+
+    @staticmethod
+    def _setup_project(base_dir, with_template_file: bool):
+        _w(base_dir, "flapi.yaml",
+           "project-name: write-cache-check\n"
+           "project-description: test write endpoint cache validation\n"
+           "template:\n"
+           "  path: ./sqls\n"
+           "connections:\n"
+           "  app:\n"
+           "    init: |\n"
+           "      ATTACH IF NOT EXISTS './app.duckdb' AS app;\n"
+           "      CREATE TABLE IF NOT EXISTS app.items (id INTEGER, name VARCHAR);\n"
+           "    properties:\n"
+           "      name: app\n"
+           "ducklake:\n"
+           "  enabled: true\n"
+           "  alias: cache\n"
+           "  metadata-path: ./cache.ducklake\n"
+           "  data-path: ./cache_data\n")
+
+        cache_block = (
+            "cache:\n"
+            "  enabled: true\n"
+            "  table: items_cache\n"
+            "  schema: main\n"
+            "  invalidate-on-write: true\n"
+        )
+        if with_template_file:
+            cache_block += "  template-file: items_cache.sql\n"
+            _w(base_dir, "sqls/items_cache.sql",
+               "CREATE OR REPLACE TABLE {{{cache.catalog}}}.{{{cache.schema}}}.{{{cache.table}}} AS "
+               "SELECT id, name FROM app.items\n")
+
+        _w(base_dir, "sqls/create_item.yaml",
+           "url-path: /items\n"
+           "method: POST\n"
+           "template-source: create_item.sql\n"
+           "connection: [app]\n"
+           "request:\n"
+           "  - field-name: id\n"
+           "    field-in: body\n"
+           "    required: true\n"
+           "    validators:\n"
+           "      - type: int\n"
+           "  - field-name: name\n"
+           "    field-in: body\n"
+           "    required: true\n"
+           "    validators:\n"
+           "      - type: string\n"
+           + cache_block)
+        _w(base_dir, "sqls/create_item.sql",
+           "INSERT INTO app.items (id, name) VALUES ({{ params.id }}, {{ params.name }})\n")
+
+        _w(base_dir, "sqls/list_items.yaml",
+           "url-path: /items\n"
+           "method: GET\n"
+           "template-source: list_items.sql\n"
+           "connection: [app]\n")
+        _w(base_dir, "sqls/list_items.sql",
+           "SELECT id, name FROM app.items ORDER BY id\n")
+
+        if with_template_file:
+            _w(base_dir, "sqls/list_cached.yaml",
+               "url-path: /items_cached\n"
+               "method: GET\n"
+               "template-source: list_cached.sql\n"
+               "connection: [app]\n"
+               "cache:\n"
+               "  enabled: true\n"
+               "  table: items_cache\n"
+               "  schema: main\n"
+               "  template-file: items_cache.sql\n")
+            _w(base_dir, "sqls/list_cached.sql",
+               "SELECT id, name FROM {{{cache.catalog}}}.{{{cache.schema}}}.{{{cache.table}}} ORDER BY id\n")
+
+    def test_validate_config_rejects_write_cache_without_template_file(self, tmp_path):
+        self._setup_project(str(tmp_path), with_template_file=False)
+        res = subprocess.run(
+            [flapi_binary(), "--validate-config", "-c", str(tmp_path / "flapi.yaml")],
+            cwd=str(tmp_path),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env={**os.environ, "DATAZOO_DISABLE_TELEMETRY": "1"},
+        )
+        combined = res.stdout + res.stderr
+        assert res.returncode != 0, f"Expected --validate-config to reject write cache without template-file:\n{combined}"
+        assert "/items" in combined, combined
+        assert "template-file" in combined, combined
+
+    def test_valid_write_cache_with_template_file_inserts_once_and_refreshes_cache(self, tmp_path):
+        self._setup_project(str(tmp_path), with_template_file=True)
+        res = subprocess.run(
+            [flapi_binary(), "--validate-config", "-c", str(tmp_path / "flapi.yaml")],
+            cwd=str(tmp_path),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env={**os.environ, "DATAZOO_DISABLE_TELEMETRY": "1"},
+        )
+        assert res.returncode == 0, res.stdout + res.stderr
+
+        port = free_port()
+        log_path = tmp_path / "server.log"
+        with open(log_path, "w") as log_f:
+            proc = subprocess.Popen(
+                [flapi_binary(), "-c", str(tmp_path / "flapi.yaml"), "-p", str(port), "--log-level", "info"],
+                stdout=log_f,
+                stderr=subprocess.STDOUT,
+                cwd=str(tmp_path),
+                env={**os.environ, "DATAZOO_DISABLE_TELEMETRY": "1"},
+            )
+        base = f"http://127.0.0.1:{port}"
+        try:
+            for _ in range(150):
+                if proc.poll() is not None:
+                    pytest.fail(f"Server exited early: {log_path.read_text()}")
+                try:
+                    h = requests.get(f"{base}/health", timeout=2)
+                    if h.status_code == 200 and h.json().get("status") == "ready":
+                        break
+                except requests.RequestException:
+                    pass
+                time.sleep(0.2)
+            else:
+                pytest.fail(f"Server did not become ready: {log_path.read_text()}")
+
+            post_r = requests.post(f"{base}/items", json={"id": 101, "name": "widget"}, timeout=10)
+            assert post_r.status_code == 201, post_r.text
+            assert post_r.json()["rows_affected"] == 1
+
+            # Must have inserted exactly 1 row (never 2).
+            items_r = requests.get(f"{base}/items", timeout=10)
+            assert items_r.status_code == 200, items_r.text
+            assert items_r.json()["data"] == [{"id": 101, "name": "widget"}]
+
+            # And invalidate-on-write refreshed the cache table synchronously.
+            cached_r = requests.get(f"{base}/items_cached", timeout=10)
+            assert cached_r.status_code == 200, cached_r.text
+            assert cached_r.json()["data"] == [{"id": 101, "name": "widget"}]
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=30)

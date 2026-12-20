@@ -421,5 +421,110 @@ auth:
     REQUIRE(n == 1);
 }
 
+TEST_CASE("SecurityAuditor: mcp.auth enabled with missing or empty allowed-roles warns (#275)",
+          "[security][audit][mcp]") {
+    TempTestConfig temp(R"(
+project-name: mcp-empty-roles
+template:
+  path: ./sqls
+connections:
+  test:
+    properties:
+      path: ./data.parquet
+mcp:
+  enabled: true
+  auth:
+    enabled: true
+    type: bearer
+    jwt-secret: strong-secret-123456
+    jwt-issuer: test-issuer
+)", "audit_mcp_empty_roles");
+    temp.writeSqlTemplate("q.sql", "SELECT 1 AS ok");
+    temp.writeEndpoint("empty_roles.yaml", R"(
+template-source: q.sql
+connection: [test]
+mcp-tool:
+  name: locked_out_empty
+  description: Tool with empty allowed-roles
+  allowed-roles: []
+)");
+    temp.writeEndpoint("unset_roles.yaml", R"(
+template-source: q.sql
+connection: [test]
+mcp-tool:
+  name: locked_out_unset
+  description: Tool with unset allowed-roles
+)");
+    temp.writeEndpoint("ok_roles.yaml", R"(
+template-source: q.sql
+connection: [test]
+mcp-tool:
+  name: usable_tool
+  description: Tool with allowed-roles
+  allowed-roles: [analyst]
+)");
+    auto cm = temp.createConfigManager();
+    auto warnings = SecurityAuditor{}.audit(*cm);
+    int empty_role_warnings = 0;
+    bool mentions_usable = false;
+    for (const auto& w : warnings) {
+        if (w.code == "MCP_TOOL_NO_ALLOWED_ROLES") {
+            ++empty_role_warnings;
+            if (w.message.find("usable_tool") != std::string::npos) {
+                mentions_usable = true;
+            }
+        }
+    }
+    CHECK(empty_role_warnings == 2);
+    CHECK_FALSE(mentions_usable);
+}
+
+TEST_CASE("SecurityAuditor: mcp.auth off with REST auth.roles on MCP tool emits per-endpoint warning (#275)",
+          "[security][audit][mcp]") {
+    TempTestConfig temp(R"(
+project-name: mcp-rest-bypass
+template:
+  path: ./sqls
+connections:
+  test:
+    properties:
+      path: ./data.parquet
+mcp:
+  enabled: true
+  auth:
+    enabled: false
+)", "audit_mcp_rest_bypass");
+    temp.writeSqlTemplate("q.sql", "SELECT 1 AS ok");
+    temp.writeEndpoint("protected_rest.yaml", R"(
+url-path: /admin-data
+method: GET
+template-source: q.sql
+connection: [test]
+auth:
+  enabled: true
+  type: basic
+  roles: [admin]
+  users:
+    - username: admin
+      password: $pbkdf2-sha256$600000$c2FsdHNhbHRzYWx0c2FsdA$aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNoaGFzaGhhc2g
+mcp-tool:
+  name: admin_data_tool
+  description: Admin data exposed via MCP without MCP auth
+)");
+    auto cm = temp.createConfigManager();
+    auto warnings = SecurityAuditor{}.audit(*cm);
+    REQUIRE(hasWarning(warnings, "MCP_UNAUTHENTICATED_TOOLS"));
+    REQUIRE(hasWarning(warnings, "MCP_BYPASSES_REST_AUTH_ROLES"));
+    bool found_detail = false;
+    for (const auto& w : warnings) {
+        if (w.code == "MCP_BYPASSES_REST_AUTH_ROLES") {
+            CHECK(w.message.find("admin_data_tool") != std::string::npos);
+            CHECK(w.location.find("/admin-data") != std::string::npos);
+            found_detail = true;
+        }
+    }
+    CHECK(found_detail);
+}
+
 } // namespace test
 } // namespace flapi

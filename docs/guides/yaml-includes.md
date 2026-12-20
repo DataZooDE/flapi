@@ -10,7 +10,9 @@ includes.
 
 ## Environment variables
 - Write environment variables as `{{env.VAR_NAME}}` anywhere in your YAML. (The
-  `${VAR_NAME}` shell form is **not** supported and is left as literal text.)
+  `${VAR_NAME}` shell form is **not** supported and is left as literal text;
+  startup and `--validate-config` emit a warning when `${VAR}` appears outside
+  YAML comments, including inside block scalars.)
 - Only variables that match the whitelist in your root config may be read. The
   whitelist is a list of regular expressions, matched against the whole variable
   name (case-sensitively), and it lives under `template:` in the root config:

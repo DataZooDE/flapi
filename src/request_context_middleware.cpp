@@ -186,6 +186,8 @@ void RequestContextMiddleware::before_handle(crow::request& req, crow::response&
 
     ctx.rc.http_method = staticMethodName(req.method);
     ctx.rc.raw_path = req.url;
+    ctx.rc.client_ip =
+        config_manager_ ? config_manager_->resolveClientIp(req) : req.remote_ip_address;
 
     // Tracked for stall detection - but NOT the probes themselves. /health runs
     // through this middleware, so counting it would make it observe itself:
@@ -256,8 +258,9 @@ void RequestContextMiddleware::before_handle(crow::request& req, crow::response&
             }
             ctx.span.setAttr(semconv::http::kRequestMethod, ctx.rc.http_method);
             ctx.span.setAttr(semconv::net::kProtocolName, "http");
-            ctx.span.setAttr(semconv::flapix::kHasQuery,
-                             ctx.rc.raw_path.find('?') != std::string_view::npos);
+            const bool has_query =
+                (req.raw_url.find('?') != std::string::npos) || !req.url_params.keys().empty();
+            ctx.span.setAttr(semconv::flapix::kHasQuery, has_query);
             if (const auto ua = req.get_header_value("User-Agent"); !ua.empty()) {
                 ctx.span.setAttr(semconv::kUserAgent, std::string_view(ua).substr(0, 256));
             }
