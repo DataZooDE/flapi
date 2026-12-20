@@ -1,0 +1,131 @@
+name: Deploy Templates
+
+on:
+  pull_request:
+    paths:
+      - 'deploy/**'
+      - '.github/workflows/deploy-templates.yaml'
+  push:
+    branches:
+      - main
+    paths:
+      - 'deploy/**'
+      - '.github/workflows/deploy-templates.yaml'
+
+jobs:
+  opentofu-validate-and-test:
+    name: OpenTofu fmt / validate / test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: opentofu/setup-opentofu@v1
+        with:
+          tofu_version: '1.8.8'
+
+      - name: Check OpenTofu formatting
+        run: tofu fmt -check -recursive deploy/opentofu
+
+      - name: Validate and test all OpenTofu modules
+        run: |
+          set -euo pipefail
+          for mod in gcp-cloud-run aws-ecs-fargate azure-container-apps hetzner-cloud kubernetes flyio; do
+            echo "=== Testing module: ${mod} ==="
+            (
+              cd "deploy/opentofu/${mod}"
+              tofu init -backend=false
+              tofu validate
+              tofu test
+            )
+          done
+
+  one-click-lint:
+    name: One-Click templates & starter config lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install lint dependencies
+        run: pip install --no-cache-dir pyyaml cfn-lint
+
+      - name: Validate JSON, ARM, TOML, YAML, and starter config sync
+        run: |
+          python3 - <<'PY'
+          import json
+          import pathlib
+          import tomllib
+          import yaml
+
+          root = pathlib.Path("deploy")
+
+          # 1. Cloud Run app.json
+          app = json.loads((root / "one-click/cloud-run/app.json").read_text())
+          assert app.get("name"), "app.json missing name"
+          assert app.get("options", {}).get("port") == 8080, "app.json port must be 8080"
+
+          # 2. Azure ARM template
+          arm = json.loads((root / "one-click/azure/azuredeploy.json").read_text())
+          assert "2019-04-01/deploymentTemplate.json" in arm.get("$schema", "")
+          for section in ("contentVersion", "parameters", "resources", "outputs"):
+              assert section in arm and arm[section], f"azuredeploy.json missing {section}"
+          types = {r.get("type") for r in arm["resources"]}
+          for required in (
+              "Microsoft.OperationalInsights/workspaces",
+              "Microsoft.App/managedEnvironments",
+              "Microsoft.App/containerApps",
+          ):
+              assert required in types, f"azuredeploy.json missing resource {required}"
+
+          # 3. Fly.io fly.toml
+          fly = tomllib.loads((root / "one-click/fly/fly.toml").read_text())
+          http_svc = fly["http_service"]
+          assert http_svc["internal_port"] == 8080
+          assert http_svc["force_https"] is True
+          assert fly["env"]["FLAPI_EXTENSIONS_OFFLINE"] == "1"
+          assert any(c.get("path") == "/health/live" for c in http_svc["checks"])
+
+          # 4. AWS CloudFormation YAML (allow CloudFormation short tags)
+          class CfnLoader(yaml.SafeLoader):
+              pass
+          for tag in ("!Ref", "!Sub", "!GetAtt", "!If", "!Equals", "!Join", "!Select", "!Split", "!FindInMap"):
+              CfnLoader.add_constructor(tag, lambda loader, node: loader.construct_scalar(node) if isinstance(node, yaml.ScalarNode) else loader.construct_sequence(node))
+          cfn = yaml.load((root / "one-click/aws/cloudformation-ecs.yaml").read_text(), Loader=CfnLoader)
+          for section in ("AWSTemplateFormatVersion", "Parameters", "Resources", "Outputs"):
+              assert section in cfn and cfn[section], f"cloudformation-ecs.yaml missing {section}"
+
+          # 5. Starter config parity check across one-click Docker contexts
+          starter_files = sorted(
+              p.relative_to(root / "starter-config")
+              for p in (root / "starter-config").rglob("*")
+              if p.is_file()
+          )
+          for target in ("one-click/cloud-run/config", "one-click/fly/config"):
+              for rel in starter_files:
+                  src = (root / "starter-config" / rel).read_bytes()
+                  dst = (root / target / rel).read_bytes()
+                  assert src == dst, f"Config drift: {target}/{rel} differs from starter-config/{rel}"
+
+          print("All one-click JSON/ARM/TOML/YAML/parity checks PASSED.")
+          PY
+
+      - name: Lint AWS CloudFormation template
+        run: cfn-lint deploy/one-click/aws/cloudformation-ecs.yaml
+
+      - name: Check one-click Dockerfiles
+        run: |
+          for df in deploy/one-click/cloud-run/Dockerfile deploy/one-click/fly/Dockerfile; do
+            test -f "$df"
+            grep -q '^FROM ghcr.io/datazoode/flapi:latest' "$df"
+            grep -q 'FLAPI_EXTENSIONS_OFFLINE=1' "$df"
+            grep -q 'FLAPI_EXTERNAL_ACCESS_FLOOR=restricted' "$df"
+            echo "OK: $df"
+          done
+
+      - name: Smoke-build one-click Dockerfiles
+        run: |
+          docker build -t flapi-oneclick-cloudrun:ci deploy/one-click/cloud-run
+          docker build -t flapi-oneclick-fly:ci deploy/one-click/fly

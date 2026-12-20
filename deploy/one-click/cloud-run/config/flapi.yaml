@@ -1,0 +1,44 @@
+# Minimal self-contained flAPI starter configuration.
+# Used by one-click deploy images and OpenTofu/Terraform modules when no
+# custom `config_dir` or `remote_config_url` is provided.
+project-name: flapi-starter
+project-description: Self-contained starter REST API and MCP server
+
+http-host: 0.0.0.0
+http-port: 8080
+
+template:
+  path: ./sqls
+  environment-whitelist:
+    - '^FLAPI_.*'
+
+connections:
+  sample-data:
+    properties:
+      path: './data/sample.csv'
+
+cors:
+  allow-origins:
+    - '*'
+
+duckdb:
+  access_mode: READ_WRITE
+  default_order: DESC
+  # Starter endpoints read a local CSV only, so no external extensions are
+  # needed. This guarantees instant, offline startup even on minimal images.
+  default-extensions: []
+
+# Keep external access enabled only for the bundled data directory when
+# running on the latest flAPI release with FLAPI_EXTERNAL_ACCESS_FLOOR=restricted.
+# Older images ignore unknown top-level keys with a warning; if you run an image
+# with strict hardening enabled, uncomment the block below:
+# duckdb-hardening:
+#   external-access: restricted
+#   allowed-directories:
+#     - ./data
+
+mcp:
+  enabled: true
+  instructions: |
+    Starter flAPI MCP server serving a sample European city directory.
+    Call `hello_flapi` with optional `region` or `name` filters.

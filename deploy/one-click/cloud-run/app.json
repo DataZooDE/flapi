@@ -1,0 +1,17 @@
+{
+  "name": "flapi",
+  "env": {
+    "FLAPI_LOG_LEVEL": {
+      "description": "Log verbosity (debug, info, warning, error)",
+      "value": "info",
+      "required": false
+    }
+  },
+  "options": {
+    "allow-unauthenticated": true,
+    "memory": "1Gi",
+    "cpu": "1",
+    "port": 8080,
+    "http2": false
+  }
+}
