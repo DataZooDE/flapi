@@ -1,0 +1,12 @@
+cff-version: 1.2.0
+title: "flAPI: SQL to Guarded MCP Tools, MCP Apps, and REST APIs"
+message: "If you use this software, please cite it using the metadata from this file."
+type: software
+authors:
+  - given-names: Joachim
+    family-names: Rosskopf
+  - name: "DataZoo GmbH"
+repository-code: "https://github.com/DataZooDE/flapi"
+url: "https://flapi.io"
+license: BUSL-1.1
+date-released: "2026-12-20"
