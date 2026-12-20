@@ -2,10 +2,16 @@
 
 All notable changes to flAPI are documented here. Versions follow `vYY.MM.DD` (the date the binary set was cut). Earlier history is in the git log.
 
-## Unreleased
+## v26.12.20 — Dashboards as MCP Apps, C++ Embedder, OIDC ES256/ES384, hardened templates, and OpenTofu / One-Click Deploy
 
 ### Added
 
+- **OpenTofu / Terraform deployment modules and One-Click Deploy templates (`#315`).** Added six
+  composable OpenTofu (`>= 1.6`) / Terraform (`>= 1.6`) modules under `deploy/opentofu/`
+  (`gcp-cloud-run`, `aws-ecs-fargate`, `azure-container-apps`, `hetzner-cloud`, `kubernetes`,
+  `flyio`) with `mock_provider` tests, plus self-contained One-Click Deploy templates under
+  `deploy/one-click/` (Google Cloud Run, Azure Container Apps ARM, AWS ECS Fargate CloudFormation,
+  and Fly.io) backed by `deploy/starter-config/`.
 - **OIDC verifies ES256 and ES384 tokens.** The JWKS loader now reads EC keys on P-256 and P-384
   next to RSA keys, so an identity provider that signs with ECDSA (Keycloak, Okta, Auth0 and Entra
   can all be set to) works. Before, every EC key was skipped and every such token got 401 with

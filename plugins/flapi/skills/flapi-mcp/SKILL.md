@@ -9,13 +9,13 @@ description: >
   instructions. Covers connecting Claude Code, Claude Desktop and other clients and
   calling tools/list and tools/call with curl. Use when a user wants an MCP tool,
   resource or prompt, needs an agent to call their SQL, or an MCP call misbehaves.
-version: 26.11.26
+version: 26.12.20
 user-invocable: false
 ---
 
 # flAPI MCP Cheat Sheet
 
-**flAPI:** v26.11.26 | **Skill:** Develop | **See also:** `flapi-rest`, `flapi-auth`, `flapi-live-config`, `flapi-testing`, `flapi-operate`
+**flAPI:** v26.12.20 | **Skill:** Develop | **See also:** `flapi-rest`, `flapi-auth`, `flapi-live-config`, `flapi-testing`, `flapi-operate`
 
 MCP is served on the **same port as REST**, at `POST /mcp` (JSON-RPC 2.0; `mcp.path` moves it)
 and always at `POST /mcp/jsonrpc` too.
