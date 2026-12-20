@@ -394,6 +394,10 @@ jobs:
 
     - name: Setup Bun
       uses: oven-sh/setup-bun@v2
+      with:
+        # Pinned to 1.4.5: Bun 1.5.0 grew compiled flapii binaries by ~28 MB compressed,
+        # pushing Linux flapi-io PyPI wheels over PyPI's 100 MB file-size limit.
+        bun-version: 1.4.5
 
     - name: Install dependencies
       working-directory: cli
@@ -1272,6 +1276,8 @@ jobs:
           --description "SQL-to-API server" --author "DataZoo GmbH" \
           --license BUSL-1.1 --url https://github.com/DataZooDE/flapi \
           --readme ./Readme.md
+
+        ls -lh dist/flapi-io/*.whl
 
     # Derived from the wheel FILENAMES just built - the exact artefacts being
     # uploaded, already in PyPI's normalised form (26.9.23, never 26.09.23).
