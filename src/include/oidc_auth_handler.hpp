@@ -88,6 +88,8 @@ struct OIDCIssuerCache {
     OIDCJWKSManager jwks;
     std::mutex metadata_mutex;
     std::optional<OIDCProviderMetadata> metadata;  // guarded by metadata_mutex
+    std::chrono::milliseconds discovery_cooldown{std::chrono::seconds(30)};  // guarded by metadata_mutex
+    std::chrono::steady_clock::time_point discovery_cooldown_until{};  // guarded by metadata_mutex
 };
 
 /**

@@ -109,6 +109,7 @@ private:
     // no longer offers any way to drive an endpoint without an HTTP request,
     // so there is no second caller to grow the habit back.
     friend class HeartbeatWorker;
+    friend struct APIServerTestAccess;
 
     /// Exercise an endpoint's full serving path - connection, extensions,
     /// template render, query - with no HTTP request behind it.
@@ -122,6 +123,10 @@ private:
     void setupRoutes(const std::function<void(FlapiApp&)>& host_routes, bool service_routes = true);
     void setupCORS(const std::optional<std::vector<std::string>>& host_allow_origins);
     void setupHeartbeat();
+    void offloadToHandlerPool(
+        const crow::request& req,
+        crow::response& res,
+        std::function<void(const crow::request&, crow::response&)> work);
     void handleDynamicRequest(const crow::request& req, crow::response& res);
     crow::response generateOpenAPIDoc();
     

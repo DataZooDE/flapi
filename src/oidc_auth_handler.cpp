@@ -84,7 +84,9 @@ OIDCIssuerCache::OIDCIssuerCache(int jwks_cache_hours, int jwks_cooldown_seconds
         jwks.setCacheTTL(jwks_cache_hours);
     }
     if (jwks_cooldown_seconds >= 0) {
-        jwks.setMissCooldown(std::chrono::seconds(jwks_cooldown_seconds));
+        const auto cooldown = std::chrono::seconds(jwks_cooldown_seconds);
+        jwks.setMissCooldown(cooldown);
+        discovery_cooldown = cooldown;
     }
 }
 
@@ -370,10 +372,22 @@ std::optional<std::string> OIDCAuthHandler::cachedJwksUri() {
     // issuer wait here too instead of discovering again.
     std::lock_guard<std::mutex> lock(issuer_->metadata_mutex);
     if (!issuer_->metadata) {
-        issuer_->metadata = getProviderMetadata();
-        if (!issuer_->metadata) {
+        const auto now = std::chrono::steady_clock::now();
+        if (issuer_->discovery_cooldown_until != std::chrono::steady_clock::time_point{} &&
+            now < issuer_->discovery_cooldown_until) {
             return std::nullopt;
         }
+        issuer_->metadata = getProviderMetadata();
+        if (!issuer_->metadata) {
+            if (issuer_->discovery_cooldown > std::chrono::milliseconds::zero()) {
+                issuer_->discovery_cooldown_until =
+                    std::chrono::steady_clock::now() + issuer_->discovery_cooldown;
+            } else {
+                issuer_->discovery_cooldown_until = {};
+            }
+            return std::nullopt;
+        }
+        issuer_->discovery_cooldown_until = {};
     }
     return issuer_->metadata->jwks_uri;
 }

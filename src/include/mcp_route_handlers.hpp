@@ -73,13 +73,20 @@ public:
         virtual void closeWithoutIo() = 0;
     };
 
+    using RequestOffloader = std::function<void(
+        const crow::request&,
+        crow::response&,
+        std::function<void(const crow::request&, crow::response&)>)>;
+
     /**
      * Register all MCP routes with the provided Crow application.
      * @param app The Crow application to register routes with
      * @param port The port number for the MCP server
+     * @param service_routes False leaves out /mcp/health (flapi::Embedder::Options::service_routes).
+     * @param offload Optional handler-pool offloader for POST/DELETE requests (GET SSE stays on the IO thread).
      */
-    /// `service_routes` false leaves out /mcp/health (flapi::Embedder::Options::service_routes).
-    void registerRoutes(flapi::FlapiApp& app, int port = 8080, bool service_routes = true);
+    void registerRoutes(flapi::FlapiApp& app, int port = 8080, bool service_routes = true,
+                        RequestOffloader offload = {});
 
     /**
      * Refresh MCP entities from the configuration.

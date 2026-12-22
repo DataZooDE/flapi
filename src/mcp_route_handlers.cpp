@@ -1083,7 +1083,8 @@ void MCPRouteHandlers::onEndpointsChanged() {
     ensureEntitiesFresh();
 }
 
-void MCPRouteHandlers::registerRoutes(flapi::FlapiApp& app, int port, bool service_routes) {
+void MCPRouteHandlers::registerRoutes(flapi::FlapiApp& app, int port, bool service_routes,
+                                      RequestOffloader offload) {
     port_ = port; // Update port if provided
     registered_app_ = &app;
 
@@ -1578,9 +1579,30 @@ void MCPRouteHandlers::registerRoutes(flapi::FlapiApp& app, int port, bool servi
         paths.emplace_back(mcp::constants::MCP_LEGACY_PATH);
     }
     for (const auto& path : paths) {
-        app.route_dynamic(path).methods("POST"_method)(handle_jsonrpc);
+        app.route_dynamic(path).methods("POST"_method)(
+            [handle_jsonrpc, offload](const crow::request& req, crow::response& res) {
+                if (offload) {
+                    offload(req, res, [handle_jsonrpc](const crow::request& r, crow::response& out) {
+                        out = handle_jsonrpc(r);
+                    });
+                    return;
+                }
+                res = handle_jsonrpc(req);
+                res.end();
+            });
+        // Keep GET SSE on the IO thread: it performs non-blocking async socket ownership.
         app.route_dynamic(path).methods("GET"_method)(handle_get);
-        app.route_dynamic(path).methods("DELETE"_method)(handle_delete);
+        app.route_dynamic(path).methods("DELETE"_method)(
+            [handle_delete, offload](const crow::request& req, crow::response& res) {
+                if (offload) {
+                    offload(req, res, [handle_delete](const crow::request& r, crow::response& out) {
+                        out = handle_delete(r);
+                    });
+                    return;
+                }
+                res = handle_delete(req);
+                res.end();
+            });
     }
 
     // Try to refresh MCP entities now that configuration should be loaded
