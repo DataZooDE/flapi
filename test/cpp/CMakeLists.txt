@@ -11,6 +11,7 @@ add_executable(flapi_tests
     oidc_token_expiry_test.cpp
     oidc_decode_jwt_test.cpp
     oidc_jwks_ec_test.cpp
+    oidc_discovery_cooldown_test.cpp
     oidc_handler_registry_test.cpp
     archive_io_test.cpp
     audit_logger_test.cpp
@@ -22,6 +23,7 @@ add_executable(flapi_tests
     config_manager_test.cpp
     config_manager_yaml_validation_test.cpp
     mcp_path_config_test.cpp
+    mcp_offload_test.cpp
     config_manager_path_resolution_test.cpp
     config_service_test.cpp
     dashboard_loader_test.cpp

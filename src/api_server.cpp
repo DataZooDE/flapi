@@ -321,7 +321,15 @@ void APIServer::setupRoutes(const std::function<void(FlapiApp&)>& host_routes, b
     // Register MCP routes BEFORE the catch-all route
     // This ensures /mcp/jsonrpc matches before the catch-all /<path> route
     if (mcpRouteHandlers) {
-        mcpRouteHandlers->registerRoutes(app, configManager->getHttpPort(), service_routes);
+        mcpRouteHandlers->registerRoutes(
+            app,
+            configManager->getHttpPort(),
+            service_routes,
+            [this](const crow::request& req,
+                   crow::response& res,
+                   std::function<void(const crow::request&, crow::response&)> work) {
+                offloadToHandlerPool(req, res, std::move(work));
+            });
     } else {
         CROW_LOG_WARNING << "MCP Route Handlers not initialized, skipping MCP route registration";
     }
@@ -336,182 +344,186 @@ void APIServer::setupRoutes(const std::function<void(FlapiApp&)>& host_routes, b
     CROW_ROUTE(app, "/<path>")
         .methods("GET"_method, "POST"_method, "PUT"_method, "PATCH"_method, "DELETE"_method)
         ([this](const crow::request& req, crow::response& res, std::string path) {
-            // Crow runs this on the io thread that owns the connection, so a
-            // slow synchronous query holds that thread for the whole query and
-            // every other connection assigned to it waits - GET /health
-            // included, which is how a stalled instance is supposed to report
-            // itself. Measured on one ~5s query with 40 concurrent probes and
-            // a single io thread: 40/40 blocked, 0/40 reported the stall
-            // (#120).
-            //
-            // The work therefore moves to a pool thread and only the
-            // completion is posted back to the owning io_service, which is the
-            // thread Crow expects to touch the connection's buffers.
-            //
-            // Every request arriving here came off a socket, so `io_service`
-            // and `middleware_context` are both non-null. That is a property
-            // of the code now rather than a hope: the one non-HTTP caller -
-            // the heartbeat - no longer enters the router at all. See
-            // warmEndpoint() for the two crashes that cost, and
-            // scripts/check_no_synthetic_router_entry.sh for what stops a
-            // future caller reintroducing it.
-            if (!handlerPool) {
-                handleDynamicRequest(req, res);
-                return;
-            }
-
-            // Everything the worker needs to reconstitute this request's
-            // ambient state. Both are thread-local by design - see
-            // SpanScope::Activation and RequestContextScope - so neither
-            // survives the hop on its own.
-            auto* rc = RequestContextScope::current();
-            auto& mw = app.get_context<RequestContextMiddleware>(req);
-            // Holds the connection open across the offload. Without it,
-            // prepare_buffers() clears the connection's only remaining owners
-            // and destroys it before it finishes using itself.
-            auto keepalive = res.connection_keepalive;
-
-            // The response must be completed EXACTLY once, on every exit path.
-            // Making that a property of the code - remembering to post a
-            // completion in each branch - is how a non-std::exception escape
-            // left the connection hung: the read loop is paused and the
-            // deadline timer cancelled, so nothing else would ever finish it,
-            // finish() would never run, and the in-flight slot would never
-            // clear, leaving readiness stuck at 503 for the life of the
-            // process.
-            //
-            // So it is a property of the TYPE instead. Whatever happens to the
-            // job, this posts something.
-            struct Completer {
-                crow::response* res;
-                const crow::request* req;
-                std::shared_ptr<void> keepalive;
-                // Made ambient again on the io thread while the response is
-                // completed, so Crow's "Response:" line for it - written there -
-                // carries the request id like every other line of the request.
-                RequestContext* rc = nullptr;
-                int code = 500;
-                std::string body = "Internal Server Error";
-                crow::ci_map headers;
-                // EVERY field of crow::response a handler can set has to make
-                // the hop, not just the obvious three.
-                //
-                // These were dropped, and dropping `compressed` silently
-                // corrupted Arrow IPC responses: the Arrow path sets
-                // `compressed = false` (its payload has its own LZ4/ZSTD
-                // framing) and an explicit Content-Length. The flag stayed
-                // true on the real response, so Crow gzipped the body while
-                // the length header described the uncompressed size, and every
-                // client got a truncated stream -
-                // "IncompleteRead(826858 bytes read, 1851846 more expected)".
-                // 15 of 18 Arrow integration tests went red on the offload
-                // branch and green on main.
-                //
-                // Anything added to crow::response in a future version has to
-                // be added here too; check_crow_response_fields.sh fails the
-                // build if the struct grows a field this does not carry.
-#ifdef CROW_ENABLE_COMPRESSION
-                bool compressed = true;
-#endif
-                bool skip_body = false;
-                bool manual_length_header = false;
-                // crow::response::file_info is deliberately NOT carried -
-                // see scripts/check_crow_response_fields.py's NOT_CARRIED.
-                bool armed = true;
-
-                void take(crow::response& from) {
-                    code = from.code;
-                    body = std::move(from.body);
-                    headers = std::move(from.headers);
-#ifdef CROW_ENABLE_COMPRESSION
-                    compressed = from.compressed;
-#endif
-                    skip_body = from.skip_body;
-                    manual_length_header = from.manual_length_header;
-                }
-
-                ~Completer() {
-                    if (!armed) {
-                        return;
-                    }
-                    asio::post(*req->io_context,
-                               [res = res, keepalive = keepalive, rc = rc, code = code,
-                                body = std::move(body),
-                                headers = std::move(headers),
-#ifdef CROW_ENABLE_COMPRESSION
-                                compressed = compressed,
-#endif
-                                skip_body = skip_body,
-                                manual_length_header = manual_length_header]() mutable {
-                                   res->code = code;
-                                   res->body = std::move(body);
-                                   for (auto& header : headers) {
-                                       res->set_header(header.first, header.second);
-                                   }
-#ifdef CROW_ENABLE_COMPRESSION
-                                   res->compressed = compressed;
-#endif
-                                   res->skip_body = skip_body;
-                                   res->manual_length_header = manual_length_header;
-                                   RequestContextScope::activate(rc);
-                                   res->end();
-                                   // finish() normally released it already;
-                                   // never leave it set on the io thread.
-                                   RequestContextScope::clearIf(rc);
-                               });
-                }
-            };
-
-            // The io thread must stop claiming this request the moment the
-            // work leaves it. Crow logs "Request:" for the NEXT connection on
-            // this thread before that request's before_handle runs, so leaving
-            // t_current set here stamps the offloaded request's id and trace id
-            // onto another request's log lines - the exact correlation the
-            // release advertises.
-            const bool queued = handlerPool->submit(
-                [this, &req, &res, rc, &mw, keepalive]() mutable {
-                    Completer completer{&res, &req, keepalive, rc};
-
-                    RequestContextScope::activate(rc);
-                    const auto span_activation = mw.span.activateOnThisThread();
-
-                    crow::response local;
-                    try {
-                        handleDynamicRequest(req, local);
-                        completer.take(local);
-                    } catch (const std::exception& e) {
-                        CROW_LOG_ERROR << "handler threw off the io thread: " << e.what();
-                    } catch (...) {
-                        CROW_LOG_ERROR << "handler threw a non-standard exception off the io thread";
-                    }
-
-                    RequestContextScope::clearIf(rc);
-                    // ~Completer posts the completion, whichever way we leave.
-                });
-
-            if (queued) {
-                RequestContextScope::clearIf(rc);
-                // Release the span's activation on THIS thread while it is
-                // still the innermost one, so the context stack detaches in
-                // LIFO order. The worker re-activates on its own thread; the
-                // span itself stays live and is ended in finish() as before.
-                mw.span.suspendActivation();
-            }
-
-            if (!queued) {
-                // The queue is full. Answering 503 here is the honest reply to
-                // more work than this instance can take; silently queueing it
-                // would eventually serve a client that stopped waiting.
-                CROW_LOG_WARNING << "handler pool is saturated; shedding a request";
-                res.code = 503;
-                res.set_header("Content-Type", "text/plain");
-                res.set_header("Retry-After", "1");
-                res.body = "Server is at capacity. Try again shortly.";
-                res.end();
-            }
+            offloadToHandlerPool(req, res, [this](const crow::request& r, crow::response& out) {
+                handleDynamicRequest(r, out);
+            });
         });
 
     CROW_LOG_INFO << "Routes set up completed";
+}
+
+void APIServer::offloadToHandlerPool(
+    const crow::request& req,
+    crow::response& res,
+    std::function<void(const crow::request&, crow::response&)> work) {
+    // Crow runs handlers on the io thread that owns the connection, so a slow
+    // synchronous query holds that thread for the whole query and every other
+    // connection assigned to it waits - GET /health included, which is how a
+    // stalled instance is supposed to report itself. Measured on one ~5s query
+    // with 40 concurrent probes and a single io thread: 40/40 blocked, 0/40
+    // reported the stall (#120).
+    //
+    // The work therefore moves to a pool thread and only the completion is
+    // posted back to the owning io_service, which is the thread Crow expects to
+    // touch the connection's buffers.
+    //
+    // Every request arriving here came off a socket, so `io_service` and
+    // `middleware_context` are both non-null. That is a property of the code
+    // now rather than a hope: the one non-HTTP caller - the heartbeat - no
+    // longer enters the router at all. See warmEndpoint() for the two crashes
+    // that cost, and scripts/check_no_synthetic_router_entry.sh for what stops
+    // a future caller reintroducing it.
+    if (!handlerPool || !req.io_context || !res.connection_keepalive) {
+        work(req, res);
+        res.end();
+        return;
+    }
+
+    // Everything the worker needs to reconstitute this request's ambient state.
+    // Both are thread-local by design - see SpanScope::Activation and
+    // RequestContextScope - so neither survives the hop on its own.
+    auto* rc = RequestContextScope::current();
+    auto& mw = app.get_context<RequestContextMiddleware>(req);
+    // Holds the connection open across the offload. Without it,
+    // prepare_buffers() clears the connection's only remaining owners and
+    // destroys it before it finishes using itself.
+    auto keepalive = res.connection_keepalive;
+
+    // The response must be completed EXACTLY once, on every exit path. Making
+    // that a property of the code - remembering to post a completion in each
+    // branch - is how a non-std::exception escape left the connection hung: the
+    // read loop is paused and the deadline timer cancelled, so nothing else
+    // would ever finish it, finish() would never run, and the in-flight slot
+    // would never clear, leaving readiness stuck at 503 for the life of the
+    // process.
+    //
+    // So it is a property of the TYPE instead. Whatever happens to the job,
+    // this posts something.
+    struct Completer {
+        crow::response* res;
+        const crow::request* req;
+        std::shared_ptr<void> keepalive;
+        // Made ambient again on the io thread while the response is completed,
+        // so Crow's "Response:" line for it - written there - carries the
+        // request id like every other line of the request.
+        RequestContext* rc = nullptr;
+        int code = 500;
+        std::string body = "Internal Server Error";
+        crow::ci_map headers;
+        // EVERY field of crow::response a handler can set has to make the hop,
+        // not just the obvious three.
+        //
+        // These were dropped, and dropping `compressed` silently corrupted
+        // Arrow IPC responses: the Arrow path sets `compressed = false` (its
+        // payload has its own LZ4/ZSTD framing) and an explicit Content-Length.
+        // The flag stayed true on the real response, so Crow gzipped the body
+        // while the length header described the uncompressed size, and every
+        // client got a truncated stream -
+        // "IncompleteRead(826858 bytes read, 1851846 more expected)".
+        // 15 of 18 Arrow integration tests went red on the offload branch and
+        // green on main.
+        //
+        // Anything added to crow::response in a future version has to be added
+        // here too; check_crow_response_fields.sh fails the build if the struct
+        // grows a field this does not carry.
+#ifdef CROW_ENABLE_COMPRESSION
+        bool compressed = true;
+#endif
+        bool skip_body = false;
+        bool manual_length_header = false;
+        // crow::response::file_info is deliberately NOT carried - see
+        // scripts/check_crow_response_fields.py's NOT_CARRIED.
+        bool armed = true;
+
+        void take(crow::response& from) {
+            code = from.code;
+            body = std::move(from.body);
+            headers = std::move(from.headers);
+#ifdef CROW_ENABLE_COMPRESSION
+            compressed = from.compressed;
+#endif
+            skip_body = from.skip_body;
+            manual_length_header = from.manual_length_header;
+        }
+
+        ~Completer() {
+            if (!armed) {
+                return;
+            }
+            asio::post(*req->io_context,
+                       [res = res, keepalive = keepalive, rc = rc, code = code,
+                        body = std::move(body),
+                        headers = std::move(headers),
+#ifdef CROW_ENABLE_COMPRESSION
+                        compressed = compressed,
+#endif
+                        skip_body = skip_body,
+                        manual_length_header = manual_length_header]() mutable {
+                           res->code = code;
+                           res->body = std::move(body);
+                           for (auto& header : headers) {
+                               res->set_header(header.first, header.second);
+                           }
+#ifdef CROW_ENABLE_COMPRESSION
+                           res->compressed = compressed;
+#endif
+                           res->skip_body = skip_body;
+                           res->manual_length_header = manual_length_header;
+                           RequestContextScope::activate(rc);
+                           res->end();
+                           // finish() normally released it already; never leave
+                           // it set on the io thread.
+                           RequestContextScope::clearIf(rc);
+                       });
+        }
+    };
+
+    // The io thread must stop claiming this request the moment the work leaves
+    // it. Crow logs "Request:" for the NEXT connection on this thread before
+    // that request's before_handle runs, so leaving t_current set here stamps
+    // the offloaded request's id and trace id onto another request's log lines
+    // - the exact correlation the release advertises.
+    const bool queued = handlerPool->submit(
+        [&req, &res, rc, &mw, keepalive, work = std::move(work)]() mutable {
+            Completer completer{&res, &req, keepalive, rc};
+
+            RequestContextScope::activate(rc);
+            const auto span_activation = mw.span.activateOnThisThread();
+
+            crow::response local;
+            try {
+                work(req, local);
+                completer.take(local);
+            } catch (const std::exception& e) {
+                CROW_LOG_ERROR << "handler threw off the io thread: " << e.what();
+            } catch (...) {
+                CROW_LOG_ERROR << "handler threw a non-standard exception off the io thread";
+            }
+
+            RequestContextScope::clearIf(rc);
+            // ~Completer posts the completion, whichever way we leave.
+        });
+
+    if (queued) {
+        RequestContextScope::clearIf(rc);
+        // Release the span's activation on THIS thread while it is still the
+        // innermost one, so the context stack detaches in LIFO order. The
+        // worker re-activates on its own thread; the span itself stays live and
+        // is ended in finish() as before.
+        mw.span.suspendActivation();
+    }
+
+    if (!queued) {
+        // The queue is full. Answering 503 here is the honest reply to more
+        // work than this instance can take; silently queueing it would
+        // eventually serve a client that stopped waiting.
+        CROW_LOG_WARNING << "handler pool is saturated; shedding a request";
+        res.code = 503;
+        res.set_header("Content-Type", "text/plain");
+        res.set_header("Retry-After", "1");
+        res.body = "Server is at capacity. Try again shortly.";
+        res.end();
+    }
 }
 
 void APIServer::setupCORS(const std::optional<std::vector<std::string>>& host_allow_origins) {
