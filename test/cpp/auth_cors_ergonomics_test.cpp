@@ -139,6 +139,51 @@ TEST_CASE("FlapiCorsMiddleware answers a preflight with every Allow-* header", "
     }
 }
 
+// An MCP host shows a dashboard in a frame without an origin of its own, so the
+// browser sends `Origin: null` when the page loads the renderer's module and wasm.
+TEST_CASE("Dashboard assets are readable from a sandboxed frame under a CORS allowlist", "[security][cors][dashboards]") {
+    for (const bool reject : {false, true}) {
+        CAPTURE(reject);
+        TempTestConfig temp(std::string(kBase) + "cors:\n  allow-origins: ['https://app.example.com']\n" +
+                                (reject ? "  reject-disallowed-origins: true\n" : ""),
+                            reject ? "ui_assets_cors_reject" : "ui_assets_cors");
+        temp.writeSqlTemplate("q.sql", "SELECT 1");
+        temp.writeEndpoint("p.yaml", endpointYaml("/p", ""));
+        auto cm = temp.createConfigManager();
+        FlapiCorsMiddleware cors;
+        cors.initialize(cm);
+
+        const auto respond = [&](const std::string& url, crow::HTTPMethod method) {
+            crow::request req;
+            crow::response res;
+            FlapiCorsMiddleware::context ctx;
+            req.method = method;
+            req.url = url;
+            req.add_header("Origin", "null");
+            cors.before_handle(req, res, ctx);
+            cors.after_handle(req, res, ctx);
+            return std::make_pair(res.code, res.get_header_value("Access-Control-Allow-Origin"));
+        };
+
+        const auto asset = respond("/ui-assets/v1/renderer.wasm", crow::HTTPMethod::Get);
+        REQUIRE(asset.first == 200);
+        REQUIRE(asset.second == "*");
+
+        // Only reading an asset is open; everything else keeps the allowlist.
+        for (const auto& [url, method] : std::vector<std::pair<std::string, crow::HTTPMethod>>{
+                 {"/p", crow::HTTPMethod::Get},
+                 {"/ui-assets", crow::HTTPMethod::Get},
+                 {"/ui-assets-other/v1/a.js", crow::HTTPMethod::Get},
+                 {"/mcp", crow::HTTPMethod::Post},
+                 {"/ui-assets/v1/renderer.wasm", crow::HTTPMethod::Post}}) {
+            CAPTURE(url);
+            const auto other = respond(url, method);
+            REQUIRE(other.first == (reject ? 403 : 200));
+            REQUIRE(other.second.empty());
+        }
+    }
+}
+
 TEST_CASE("401 challenges name the endpoint's scheme and carry a JSON body", "[auth][challenge]") {
     REQUIRE(AuthMiddleware::challengeFor("basic", false) == "Basic realm=\"flAPI\"");
     REQUIRE(AuthMiddleware::challengeFor("bearer", false) == "Bearer realm=\"flAPI\"");

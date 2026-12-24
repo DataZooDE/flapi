@@ -108,8 +108,9 @@ TEST_CASE("DashboardLoader: planAndLint enforces contract, fails on lint errors,
                         "name": "on_time",
                         "title": "On-Time Rate",
                         "subtitle": "By route",
+                        "kind": "bar",
                         "sql": "SELECT route, pct FROM t WHERE route = getvariable('route')",
-                        "roles": {"route": "dimension", "pct": "measure"}
+                        "roles": {"route": "dimension", "pct": "measure", "__layout": "wide"}
                     }]
                 }],
                 "vars": [
@@ -130,6 +131,10 @@ TEST_CASE("DashboardLoader: planAndLint enforces contract, fails on lint errors,
         REQUIRE(parsed);
         REQUIRE(std::string(parsed["id"].s()) == "carrier-decision");
         REQUIRE(parsed["tabs"].size() == 1);
+        // The renderer gets the panel's kind and every role key, its own "__" keys included.
+        REQUIRE(parsed["tabs"][0]["panels"][0].has("kind"));
+        REQUIRE(std::string(parsed["tabs"][0]["panels"][0]["kind"].s()) == "bar");
+        REQUIRE(std::string(parsed["tabs"][0]["panels"][0]["roles"]["__layout"].s()) == "wide");
         REQUIRE(parsed["vars"].size() == 1);  // filtered by vars_allowlist = {"route"}
         REQUIRE(std::string(parsed["vars"][0]["name"].s()) == "route");
         // Security: never expose raw SQL internals in the describing resource
