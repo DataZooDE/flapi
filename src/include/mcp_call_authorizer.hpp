@@ -170,4 +170,26 @@ using McpAuthFailed = std::function<void(const crow::request& http_request,
                                          const std::string& reason,
                                          const std::string& issuer_if_known)>;
 
+/// Descriptor for a host-provided MCP App (`ui://...`) listed by `resources/list`.
+struct HostMcpUiApp {
+    std::string uri;
+    std::string name;
+    std::string description;
+    std::string mime_type = "text/html;profile=mcp-app";
+};
+
+/// Payload returned by the host for a `resources/read` of a host-provided `ui://...` app.
+struct HostMcpUiResource {
+    std::string uri;
+    std::string mime_type = "text/html;profile=mcp-app";
+    std::string html;
+    /// Optional CSP `connect-src` override (e.g. `"'none'"` for fully sandboxed apps).
+    std::optional<std::string> csp_connect_src;
+};
+
+using McpUiAppsProvider = std::function<std::vector<HostMcpUiApp>()>;
+using McpUiResourceProvider = std::function<std::optional<HostMcpUiResource>(const std::string& uri,
+                                                                             const crow::request& http_request)>;
+using McpToolUiUriResolver = std::function<std::optional<std::string>(const EndpointConfig& endpoint)>;
+
 }  // namespace flapi

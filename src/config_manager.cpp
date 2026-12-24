@@ -4688,6 +4688,9 @@ std::string ConfigManager::serializeEndpointConfigToYaml(const EndpointConfig& c
         if (!config.mcp_tool->result_mime_type.empty()) {
             out << YAML::Key << "result-mime-type" << YAML::Value << config.mcp_tool->result_mime_type;
         }
+        if (!config.mcp_tool->ui_resource.empty()) {
+            out << YAML::Key << "ui-resource" << YAML::Value << config.mcp_tool->ui_resource;
+        }
         out << YAML::EndMap;
     }
     
@@ -4838,6 +4841,7 @@ EndpointConfig ConfigManager::deserializeEndpointConfigFromYaml(const std::strin
         tool.name = node["mcp-tool"]["name"].as<std::string>();
         tool.description = node["mcp-tool"]["description"] ? node["mcp-tool"]["description"].as<std::string>() : "";
         tool.result_mime_type = node["mcp-tool"]["result-mime-type"] ? node["mcp-tool"]["result-mime-type"].as<std::string>() : "application/json";
+        tool.ui_resource = node["mcp-tool"]["ui-resource"] ? node["mcp-tool"]["ui-resource"].as<std::string>() : "";
         config.mcp_tool = tool;
     }
     

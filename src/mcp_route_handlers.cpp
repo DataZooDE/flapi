@@ -140,6 +140,48 @@ void MCPRouteHandlers::setTaskHooks(McpTaskHooksFactory factory) {
     task_hooks_ = std::move(factory);
 }
 
+void MCPRouteHandlers::setHostUiHooks(McpUiAppsProvider apps_provider,
+                                      McpUiResourceProvider resource_provider,
+                                      McpToolUiUriResolver tool_ui_resolver) {
+    ui_apps_provider_ = std::move(apps_provider);
+    ui_resource_provider_ = std::move(resource_provider);
+    tool_ui_uri_resolver_ = std::move(tool_ui_resolver);
+}
+
+std::optional<std::string> MCPRouteHandlers::resolveToolUiResourceUri(const EndpointConfig* endpoint) const {
+    if (!endpoint) {
+        return std::nullopt;
+    }
+    if (tool_ui_uri_resolver_) {
+        try {
+            if (auto resolved = tool_ui_uri_resolver_(*endpoint); resolved && !resolved->empty()) {
+                return resolved;
+            }
+        } catch (const std::exception& e) {
+            CROW_LOG_ERROR << "the host's MCP tool UI resolver failed: " << e.what();
+        } catch (...) {
+            CROW_LOG_ERROR << "the host's MCP tool UI resolver failed";
+        }
+    }
+    if (endpoint->mcp_tool && !endpoint->mcp_tool->ui_resource.empty()) {
+        return endpoint->mcp_tool->ui_resource;
+    }
+    return std::nullopt;
+}
+
+std::string MCPRouteHandlers::attachToolUiMeta(const std::string& result_json, const std::string& ui_uri) {
+    if (ui_uri.empty()) {
+        return result_json;
+    }
+    auto parsed = crow::json::load(result_json);
+    if (!parsed || parsed.t() != crow::json::type::Object) {
+        return result_json;
+    }
+    crow::json::wvalue out(parsed);
+    out["_meta"]["ui"]["resourceUri"] = ui_uri;
+    return out.dump();
+}
+
 std::optional<std::string> MCPRouteHandlers::authorizeMCPEntity(
     const crow::request& http_req,
     const std::optional<std::vector<std::string>>& allowed_roles,
@@ -3081,15 +3123,30 @@ MCPResponse MCPRouteHandlers::handleToolsListRequest(const MCPRequest& request, 
         crow::json::wvalue result;
         crow::json::wvalue tools_array = crow::json::wvalue::list();
 
+        const auto endpoints_for_ui = config_manager_ ? config_manager_->getEndpoints() : nullptr;
+        const bool client_supports_mcp_app = sessionSupportsMcpApp(request, http_req);
         for (size_t i = 0; i < count; ++i) {
             auto def = crow::json::load(tool_definitions[offset + i].dump());
             crow::json::wvalue tool_def(def);
             // Attach a learned outputSchema when this tool has returned rows at
             // least once (endpoint tools only; config tools carry their own).
-            if (def && def.has("name") && !def.has("outputSchema")) {
-                std::string schema = getCachedOutputSchema(def["name"].s());
-                if (!schema.empty()) {
-                    tool_def["outputSchema"] = crow::json::load(schema);
+            if (def && def.has("name")) {
+                const std::string name_str = def["name"].s();
+                if (!def.has("outputSchema")) {
+                    std::string schema = getCachedOutputSchema(name_str);
+                    if (!schema.empty()) {
+                        tool_def["outputSchema"] = crow::json::load(schema);
+                    }
+                }
+                if (client_supports_mcp_app && endpoints_for_ui) {
+                    for (const auto& e : *endpoints_for_ui) {
+                        if (e.isMCPTool() && e.mcp_tool->name == name_str) {
+                            if (auto ui_uri = resolveToolUiResourceUri(&e)) {
+                                tool_def["_meta"]["ui"]["resourceUri"] = *ui_uri;
+                            }
+                            break;
+                        }
+                    }
                 }
             }
             tools_array[i] = std::move(tool_def);
@@ -3330,6 +3387,10 @@ MCPResponse MCPRouteHandlers::handleToolsCallRequest(const MCPRequest& request, 
                         }
                     }
                     const std::string new_task_id = MCPTaskManager::newTaskId();
+                    // Resolve UI resource URI on the request thread before moving work off-thread
+                    // so the worker never references `request`, `http_req`, or `ep`.
+                    const std::optional<std::string> async_ui_uri =
+                        sessionSupportsMcpApp(request, http_req) ? resolveToolUiResourceUri(ep) : std::nullopt;
                     // The work runs the tool and serializes the same envelope a
                     // synchronous call would (content + structuredContent, or an
                     // isError text block on failure).
@@ -3339,7 +3400,7 @@ MCPResponse MCPRouteHandlers::handleToolsCallRequest(const MCPRequest& request, 
                     // published since.
                     auto work = [handler, tool_request, cm = config_manager_,
                                  table = config_manager_->endpointsSnapshot(), around = hooks.around,
-                                 new_task_id](
+                                 new_task_id, async_ui_uri](
                                     const std::atomic<bool>&,
                                     const MCPTaskManager::SetInterrupt& set_interrupt) -> std::string {
                         ConfigManager::EndpointTablePin endpoint_pin(*cm, table);
@@ -3355,7 +3416,11 @@ MCPResponse MCPRouteHandlers::handleToolsCallRequest(const MCPRequest& request, 
                         const std::function<std::string()> run = [&]() -> std::string {
                             auto r = handler->executeTool(tool_request);
                             if (r.success) {
-                                return toolSuccessResultJson(r.result, r.metadata);
+                                std::string json = toolSuccessResultJson(r.result, r.metadata);
+                                if (async_ui_uri) {
+                                    json = attachToolUiMeta(json, *async_ui_uri);
+                                }
+                                return json;
                             }
                             tool_failed = true;
                             tool_error = r.error_message;
@@ -3436,7 +3501,21 @@ MCPResponse MCPRouteHandlers::handleToolsCallRequest(const MCPRequest& request, 
                         content_response.setStructuredContent(std::move(structured));
                         response.result = content_response.toJson().dump();
                     } else {
-                        response.result = toolSuccessResultJson(result.result, result.metadata);
+                        std::string json = toolSuccessResultJson(result.result, result.metadata);
+                        if (sessionSupportsMcpApp(request, http_req)) {
+                            const auto eps = config_manager_ ? config_manager_->getEndpoints() : nullptr;
+                            if (eps) {
+                                for (const auto& e : *eps) {
+                                    if (e.isMCPTool() && e.mcp_tool->name == tool_name) {
+                                        if (auto ui_uri = resolveToolUiResourceUri(&e)) {
+                                            json = attachToolUiMeta(json, *ui_uri);
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        response.result = std::move(json);
                     }
                     // Learn this tool's outputSchema from the real result columns
                     // so a subsequent tools/list can advertise it - never from a
@@ -3527,6 +3606,25 @@ MCPResponse MCPRouteHandlers::handleResourcesListRequest(const MCPRequest& reque
                 ui_def["mimeType"] = "text/html;profile=mcp-app";
                 ui_def["uri"] = d.uiResourceUri();
                 resource_definitions.push_back(std::move(ui_def));
+            }
+        }
+        if (sessionSupportsMcpApp(request, http_req) && ui_apps_provider_) {
+            try {
+                for (const auto& app : ui_apps_provider_()) {
+                    if (app.uri.empty()) {
+                        continue;
+                    }
+                    crow::json::wvalue ui_def;
+                    ui_def["name"] = app.name.empty() ? app.uri : app.name;
+                    ui_def["description"] = app.description;
+                    ui_def["mimeType"] = app.mime_type.empty() ? "text/html;profile=mcp-app" : app.mime_type;
+                    ui_def["uri"] = app.uri;
+                    resource_definitions.push_back(std::move(ui_def));
+                }
+            } catch (const std::exception& e) {
+                CROW_LOG_ERROR << "the host's MCP UI apps provider failed: " << e.what();
+            } catch (...) {
+                CROW_LOG_ERROR << "the host's MCP UI apps provider failed";
             }
         }
         if (list_filter_) {
@@ -3693,6 +3791,41 @@ MCPResponse MCPRouteHandlers::handleResourcesReadRequest(const MCPRequest& reque
             result["contents"] = std::move(contents);
             response.result = result.dump();
             return response;
+        }
+
+        // Host-provided MCP App resources (ui://...). `askHostAboutPreparedCall`
+        // has already run `authorize_mcp_call` before dispatch reaches here.
+        if (ui_resource_provider_ && resource_uri.rfind("ui://", 0) == 0) {
+            std::optional<HostMcpUiResource> host_res;
+            try {
+                host_res = ui_resource_provider_(resource_uri, http_req);
+            } catch (const std::exception& e) {
+                CROW_LOG_ERROR << "the host's MCP UI resource provider failed for '"
+                               << clientText(resource_uri) << "': " << e.what();
+                response.error = jsonRpcError(-32603, "Internal error: failed to load UI resource");
+                return response;
+            } catch (...) {
+                CROW_LOG_ERROR << "the host's MCP UI resource provider failed for '"
+                               << clientText(resource_uri) << "'";
+                response.error = jsonRpcError(-32603, "Internal error: failed to load UI resource");
+                return response;
+            }
+            if (host_res) {
+                const std::string self_origin = DashboardAppHandler::buildSelfOriginFromRequest(
+                    http_req, config_manager_->getHttpPort(), config_manager_->getHttpsConfig().enabled);
+                crow::json::wvalue content;
+                content["uri"] = host_res->uri.empty() ? resource_uri : host_res->uri;
+                content["mimeType"] =
+                    host_res->mime_type.empty() ? "text/html;profile=mcp-app" : host_res->mime_type;
+                content["text"] = host_res->html;
+                content["_meta"] = DashboardAppHandler::buildUiResourceMeta(self_origin, host_res->csp_connect_src);
+                crow::json::wvalue contents = crow::json::wvalue::list();
+                contents[0] = std::move(content);
+                crow::json::wvalue result;
+                result["contents"] = std::move(contents);
+                response.result = result.dump();
+                return response;
+            }
         }
 
         // Find the resource configuration by URI (exact or uri-template match).

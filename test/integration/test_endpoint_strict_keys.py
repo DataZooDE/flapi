@@ -44,7 +44,7 @@ TOP_LEVEL_KEYS = ("allow-shadowing, auth, cache, connection, description, heartb
                   "request, request-fields-validation, template-source, total-count, "
                   "url-path, with-pagination")
 MCP_TOOL_KEYS = ("allowed-roles, async, async-after-ms, description, name, rate-limit, "
-                 "response, result-mime-type, tracing")
+                 "response, result-mime-type, tracing, ui-resource")
 
 
 def main_config(port, strict=None, extension_keys=None):

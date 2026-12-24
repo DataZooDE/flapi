@@ -498,12 +498,24 @@ std::string DashboardAppHandler::buildSelfOriginFromRequest(const crow::request&
     return buildSelfOriginFromRequest(req, http_port, https_enabled, trusted_proxies, public_origin);
 }
 
-crow::json::wvalue DashboardAppHandler::buildUiResourceMeta(const std::string& self_origin) {
+crow::json::wvalue DashboardAppHandler::buildUiResourceMeta(const std::string& self_origin,
+                                                             const std::optional<std::string>& csp_connect_src) {
     crow::json::wvalue meta;
     crow::json::wvalue resource_domains = crow::json::wvalue::list();
+    if (csp_connect_src && *csp_connect_src == "'none'") {
+        // Sandboxed host apps that communicate strictly via postMessage host bridge.
+        crow::json::wvalue connect_domains = crow::json::wvalue::list();
+        meta["ui"]["csp"]["resourceDomains"] = std::move(resource_domains);
+        meta["ui"]["csp"]["connectDomains"] = std::move(connect_domains);
+        return meta;
+    }
     resource_domains[0] = self_origin;
     crow::json::wvalue connect_domains = crow::json::wvalue::list();
-    connect_domains[0] = self_origin;
+    if (csp_connect_src && !csp_connect_src->empty()) {
+        connect_domains[0] = *csp_connect_src;
+    } else {
+        connect_domains[0] = self_origin;
+    }
     meta["ui"]["csp"]["resourceDomains"] = std::move(resource_domains);
     meta["ui"]["csp"]["connectDomains"] = std::move(connect_domains);
     return meta;

@@ -1156,3 +1156,26 @@ TEST_CASE("DashboardAppHandler queryExtensionVersion and DashboardExecutor error
 
     db->shutdown();
 }
+
+TEST_CASE("DashboardAppHandler::buildUiResourceMeta honors connect_src override", "[dashboards][mcp-app]") {
+    auto def_meta = DashboardAppHandler::buildUiResourceMeta("https://outpost.local:8443");
+    auto def_parsed = crow::json::load(def_meta.dump());
+    REQUIRE(def_parsed);
+    REQUIRE(def_parsed["ui"]["csp"]["resourceDomains"].size() == 1);
+    REQUIRE(std::string(def_parsed["ui"]["csp"]["resourceDomains"][0].s()) == "https://outpost.local:8443");
+    REQUIRE(def_parsed["ui"]["csp"]["connectDomains"].size() == 1);
+    REQUIRE(std::string(def_parsed["ui"]["csp"]["connectDomains"][0].s()) == "https://outpost.local:8443");
+
+    auto none_meta = DashboardAppHandler::buildUiResourceMeta("https://outpost.local:8443", std::string("'none'"));
+    auto none_parsed = crow::json::load(none_meta.dump());
+    REQUIRE(none_parsed);
+    REQUIRE(none_parsed["ui"]["csp"]["resourceDomains"].size() == 0);
+    REQUIRE(none_parsed["ui"]["csp"]["connectDomains"].size() == 0);
+
+    auto custom_meta =
+        DashboardAppHandler::buildUiResourceMeta("https://outpost.local:8443", std::string("https://api.example.com"));
+    auto custom_parsed = crow::json::load(custom_meta.dump());
+    REQUIRE(custom_parsed);
+    REQUIRE(custom_parsed["ui"]["csp"]["connectDomains"].size() == 1);
+    REQUIRE(std::string(custom_parsed["ui"]["csp"]["connectDomains"][0].s()) == "https://api.example.com");
+}
