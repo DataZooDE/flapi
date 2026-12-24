@@ -28,6 +28,10 @@ void FlapiCorsMiddleware::initialize(std::shared_ptr<ConfigManager> config_manag
     auth_enabled_ = any_auth;
 }
 
+bool FlapiCorsMiddleware::isDashboardAsset(const crow::request& req) {
+    return req.method == crow::HTTPMethod::Get && req.url.rfind("/ui-assets/", 0) == 0;
+}
+
 bool FlapiCorsMiddleware::isPreflight(const crow::request& req) {
     return req.method == crow::HTTPMethod::Options &&
            req.headers.find("Access-Control-Request-Method") != req.headers.end();
@@ -41,7 +45,7 @@ void FlapiCorsMiddleware::rejectOriginsExcept(std::vector<std::string> origins) 
 void FlapiCorsMiddleware::before_handle(crow::request& req, crow::response& res, context& /*ctx*/) {
     // Without reject-disallowed-origins the policy applies on the response only:
     // the browser withholds it, but the request has run.
-    if (!reject_disallowed_ || policy_.isOriginAdmitted(req.get_header_value("Origin"), allow_origins_)) {
+    if (!reject_disallowed_ || isDashboardAsset(req) || policy_.isOriginAdmitted(req.get_header_value("Origin"), allow_origins_)) {
         return;
     }
     res.code = 403;
@@ -51,6 +55,15 @@ void FlapiCorsMiddleware::before_handle(crow::request& req, crow::response& res,
 }
 
 void FlapiCorsMiddleware::after_handle(crow::request& req, crow::response& res, context& /*ctx*/) {
+    // An MCP host shows a dashboard in a sandboxed frame, whose origin is `null`:
+    // no allowlist can name it. The renderer's files are the same for everyone,
+    // so any origin may read them - without credentials.
+    if (isDashboardAsset(req)) {
+        res.headers.erase("Access-Control-Allow-Credentials");
+        res.set_header("Access-Control-Allow-Origin", CorsPolicy::kWildcard);
+        return;
+    }
+
     std::string request_origin;
     auto it = req.headers.find("Origin");
     if (it != req.headers.end()) {

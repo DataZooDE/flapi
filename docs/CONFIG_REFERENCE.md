@@ -924,7 +924,7 @@ cors:
 
 `flapii project init` does not generate a `cors` block, so a new project answers every origin with `*`. Set an explicit allow-list before exposing an authenticated API to browsers.
 
-**Refusing other origins.** Without `reject-disallowed-origins`, CORS only decides what a browser may *read*: a disallowed page can still make the server run a request (a `POST` with `Content-Type: text/plain` needs no preflight). With it, such a request gets `403` and nothing runs. Same-origin pages are not exempt - a browser sends `Origin` on their `POST`s too, and a DNS-rebinding page claims the server's own host - so list the server's own origin if it serves pages that call it.
+**Refusing other origins.** Without `reject-disallowed-origins`, CORS only decides what a browser may *read*: a disallowed page can still make the server run a request (a `POST` with `Content-Type: text/plain` needs no preflight). With it, such a request gets `403` and nothing runs. Same-origin pages are not exempt - a browser sends `Origin` on their `POST`s too, and a DNS-rebinding page claims the server's own host - so list the server's own origin if it serves pages that call it. One exception: a `GET` of `/ui-assets/...` (the dashboard renderer's files, the same for everyone) answers every origin with `Access-Control-Allow-Origin: *`, because MCP hosts load them from a sandboxed frame whose origin is `null`.
 
 ```yaml
 cors:
