@@ -56,6 +56,10 @@ struct APIServerHostOptions {
     std::function<std::string(const std::string&, const std::string&)> public_tool_error;
     /// How MCP tasks run (Embedder::Options::mcp_task_hooks).
     McpTaskHooksFactory mcp_task_hooks;
+    /// Host-provided MCP App (`ui://...`) resource listing, resolution, and tool mapping.
+    McpUiAppsProvider mcp_ui_apps;
+    McpUiResourceProvider mcp_ui_resource_provider;
+    McpToolUiUriResolver mcp_tool_ui_uri;
 };
 
 class ConfigService;   // forward declaration

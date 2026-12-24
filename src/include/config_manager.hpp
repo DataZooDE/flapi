@@ -310,6 +310,9 @@ struct EndpointConfig {
         std::string name;
         std::string description;
         std::string result_mime_type = "application/json";
+        /// Optional MCP App `ui://...` resource URI attached as
+        /// `_meta.ui.resourceUri` when the client supports MCP Apps.
+        std::string ui_resource;
 
         // Per-tool RBAC (W2.1). std::nullopt means "no allowed-roles configured"
         // — under MCP auth this denies by default; with MCP auth disabled the

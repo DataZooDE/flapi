@@ -174,7 +174,7 @@ const std::vector<std::pair<std::string, std::vector<std::string>>>& EndpointCon
     // scripts/check_known_config_keys.sh keeps this in step with the parser.
     static const std::vector<std::pair<std::string, std::vector<std::string>>> blocks = {
         {"mcp-tool", {"allowed-roles", "async", "async-after-ms", "description", "name",
-                      "rate-limit", "response", "result-mime-type", "tracing"}},
+                      "rate-limit", "response", "result-mime-type", "tracing", "ui-resource"}},
         {"mcp-tool.response", {"max-rows", "redact-columns", "sample"}},
         {"mcp-tool.tracing", {"capture"}},
         {"mcp-tool.rate-limit", {"enabled", "interval", "max"}},
@@ -417,6 +417,12 @@ void EndpointConfigParser::parseMcpToolFields(
     tool_info.name = config_manager_->safeGet<std::string>(mcp_tool_node, "name", "mcp-tool.name");
     tool_info.description = config_manager_->safeGet<std::string>(mcp_tool_node, "description", "mcp-tool.description");
     tool_info.result_mime_type = config_manager_->safeGet<std::string>(mcp_tool_node, "result-mime-type", "mcp-tool.result-mime-type", "application/json");
+    tool_info.ui_resource = config_manager_->safeGet<std::string>(mcp_tool_node, "ui-resource", "mcp-tool.ui-resource", "");
+    if (!tool_info.ui_resource.empty() && tool_info.ui_resource.rfind("ui://", 0) != 0) {
+        throw std::runtime_error(
+            "MCP tool '" + tool_info.name + "' ui-resource must start with 'ui://' (got '" +
+            tool_info.ui_resource + "')");
+    }
 
     // W2.3: scan the description for control characters, prompt-injection
     // phrases, and oversize content. Always warn; reject only when the

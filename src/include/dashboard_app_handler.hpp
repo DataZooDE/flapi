@@ -67,7 +67,8 @@ public:
                                                   int http_port,
                                                   bool https_enabled);
 
-    static crow::json::wvalue buildUiResourceMeta(const std::string& self_origin);
+    static crow::json::wvalue buildUiResourceMeta(const std::string& self_origin,
+                                                   const std::optional<std::string>& csp_connect_src = std::nullopt);
 
     static std::string renderUiShellHtml(const DashboardConfig& dashboard,
                                          const std::string& self_origin,

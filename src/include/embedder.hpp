@@ -190,6 +190,18 @@ public:
         /// native MCP clients) are unaffected. Unset: the configuration
         /// decides; without a `cors:` block that is the historic `*`.
         std::optional<std::vector<std::string>> cors_allow_origins;
+        /// Lists host-provided MCP App (`ui://...`) resources advertised in
+        /// `resources/list` (each item is passed through `mcp_list_filter` with
+        /// `McpListItem::Kind::Resource` and `endpoint == nullptr`).
+        McpUiAppsProvider mcp_ui_apps;
+        /// Serves a host-provided MCP App (`ui://...`) resource on
+        /// `resources/read`, called strictly AFTER `authorize_mcp_call` passes.
+        McpUiResourceProvider mcp_ui_resource_provider;
+        /// Maps a configured MCP tool endpoint to an optional `ui://...`
+        /// resource URI attached as `_meta.ui.resourceUri` on `tools/list` and
+        /// `tools/call` when the client declared MCP Apps support. Takes
+        /// precedence over `mcp-tool.ui-resource` in endpoint YAML.
+        McpToolUiUriResolver mcp_tool_ui_uri;
     };
 
     /// Loads the configuration and prepares flAPI on `db`: connection inits,

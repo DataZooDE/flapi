@@ -127,6 +127,11 @@ public:
      * Set once, before the server starts serving.
      */
     void setListFilter(McpListFilter filter);
+    // Host-provided MCP App (ui://...) listing, resolution, and tool-to-UI mapping.
+    // Set once, before the server starts serving.
+    void setHostUiHooks(McpUiAppsProvider apps_provider,
+                        McpUiResourceProvider resource_provider,
+                        McpToolUiUriResolver tool_ui_resolver);
 
 private:
     // HTTP route handlers
@@ -404,6 +409,11 @@ private:
     // Which items a listing shows to a caller (Embedder::Options::mcp_list_filter).
     McpListFilter list_filter_;
     McpTaskHooksFactory task_hooks_;
+    McpUiAppsProvider ui_apps_provider_;
+    McpUiResourceProvider ui_resource_provider_;
+    McpToolUiUriResolver tool_ui_uri_resolver_;
+    std::optional<std::string> resolveToolUiResourceUri(const EndpointConfig* endpoint) const;
+    static std::string attachToolUiMeta(const std::string& result_json, const std::string& ui_uri);
     std::unique_ptr<MCPTaskManager> task_manager_;
     int port_ = 8080;
 
