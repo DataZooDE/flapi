@@ -26,6 +26,8 @@ short-circuits every event, and nothing leaves the machine:
   ```
 - **CLI flag:** `flapi --no-telemetry`.
 
+Nothing is sent when a CI environment is detected, unless `DATAZOO_TELEMETRY_IN_CI=1` is set.
+
 For very high-QPS deployments you can down-sample the per-request/per-tool
 events (lifecycle events are always sent in full):
 
