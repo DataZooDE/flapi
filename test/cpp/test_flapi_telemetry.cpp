@@ -305,6 +305,9 @@ TEST_CASE("per-request events aggregate per key with count, mean and max duratio
 // no filled path, SQL, body, or header ever appears.
 TEST_CASE("real transport payload contains no URL/SQL/body leaks", "[flapi_telemetry]") {
     EnvGuard guard("DATAZOO_DISABLE_TELEMETRY", "0");
+    // The transport below is a recorder; opt in: the library is silent in CI otherwise.
+    EnvGuard in_ci("DATAZOO_TELEMETRY_IN_CI", "1");
+    duckdb::PostHogTelemetry::ResetDetectionCacheForTesting();
 
     auto& lib = duckdb::PostHogTelemetry::Instance();
     lib.ResetShutdownForTesting();
