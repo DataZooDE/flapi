@@ -700,7 +700,15 @@ DashboardPanelResult DashboardFallback::renderView(
         active_tab = &dashboard.plan.tabs.front();
     }
 
-    const std::string view_json_str = vres.view.toJson().dump();
+    // The renderer runs the panels' SQL itself, so it has to know which columns
+    // not to draw. Always sent: a missing list is a flAPI that does not redact here.
+    crow::json::wvalue render_view = vres.view.toJson();
+    crow::json::wvalue redact = crow::json::wvalue::list();
+    for (std::size_t i = 0; i < dashboard.redact_columns.size(); ++i) {
+        redact[i] = dashboard.redact_columns[i];
+    }
+    render_view["redact"] = std::move(redact);
+    const std::string view_json_str = render_view.dump();
 
     return DashboardExecutor::withConfiguredConnection(
         dashboard,

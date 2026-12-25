@@ -134,6 +134,34 @@ std::string DashboardExecutor::sanitizeRuntimeError(const std::string& context_l
     return safe;
 }
 
+namespace {
+
+// Role keys starting with "__" are between the planner and the renderer: the
+// page reads them once from the describing resource, and repeating them in every
+// panel result would only fill the model's context.
+std::string rolesForResult(const std::string& roles_json) {
+    if (roles_json.empty()) {
+        return "{}";
+    }
+    if (roles_json.find("\"__") == std::string::npos) {
+        return roles_json;
+    }
+    const auto roles = crow::json::load(roles_json);
+    if (!roles || roles.t() != crow::json::type::Object) {
+        return "{}";
+    }
+    crow::json::wvalue out = crow::json::wvalue::object();
+    for (const auto& role : roles) {
+        const std::string key = role.key();
+        if (key.rfind("__", 0) != 0) {
+            out[key] = crow::json::wvalue(role);
+        }
+    }
+    return out.dump();
+}
+
+}  // namespace
+
 DashboardPanelResult DashboardExecutor::executePanelOnConnection(
     duckdb_connection conn,
     const std::atomic<bool>& timed_out,
@@ -197,7 +225,7 @@ DashboardPanelResult DashboardExecutor::executePanelOnConnection(
     out += "],\"rows\":";
     out += rows_array_json;
     out += ",\"roles\":";
-    out += (panel.roles_json.empty() ? "{}" : panel.roles_json);
+    out += rolesForResult(panel.roles_json);
     out += ",\"title\":";
     appendJsonString(panel.title, out);
     out += ",\"subtitle\":";

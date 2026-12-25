@@ -409,6 +409,9 @@ std::string serializeDescribingResourceJson(const DashboardConfig& dashboard) {
             pj["name"] = panel.name;
             pj["title"] = panel.title;
             pj["subtitle"] = panel.subtitle;
+            if (!panel.kind.empty()) {
+                pj["kind"] = panel.kind;
+            }
             auto roles_r = crow::json::load(panel.roles_json);
             pj["roles"] = (roles_r && roles_r.t() == crow::json::type::Object)
                               ? crow::json::wvalue(roles_r)

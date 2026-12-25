@@ -2,6 +2,21 @@
 
 All notable changes to flAPI are documented here. Versions follow `vYY.MM.DD` (the date the binary set was cut). Earlier history is in the git log.
 
+## Unreleased
+
+### Fixed
+
+- **The dashboard SVG fallback can hide `redact-columns`.** `anofox_render_dashboard_svg` runs the
+  panels itself and was not told which columns are redacted. The view it gets now carries them as
+  `redact` (always, `[]` when there are none).
+- **Dashboards load under a CORS allowlist.** MCP hosts show them in a sandboxed frame with origin
+  `null`; `GET /ui-assets/...` now answers any origin, also with `cors.reject-disallowed-origins`.
+
+### Changed
+
+- The describing resource `flapi://dashboards/<id>` has each panel's `kind`, and role keys starting
+  with `__` (the renderer's own) are no longer repeated in panel results.
+
 ## v26.12.20 — Dashboards as MCP Apps, C++ Embedder, OIDC ES256/ES384, hardened templates, and OpenTofu / One-Click Deploy
 
 ### Added

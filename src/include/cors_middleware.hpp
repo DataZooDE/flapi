@@ -46,6 +46,10 @@ public:
     // OPTIONS carrying `Access-Control-Request-Method`.
     static bool isPreflight(const crow::request& req);
 
+    // A GET of the dashboard renderer's files (`/ui-assets/...`): public, and
+    // read by frames without an origin, so the allowlist does not apply.
+    static bool isDashboardAsset(const crow::request& req);
+
 private:
     std::vector<std::string> allow_origins_;
     std::vector<std::string> allow_headers_;

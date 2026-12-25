@@ -352,6 +352,51 @@ TEST_CASE("DashboardFallback: renderView enforces RBAC, view validation, and res
         REQUIRE(r.error_message.find("secret_internal_col") == std::string::npos);
     }
 
+    SECTION("hands the renderer the redacted columns, which the view it returns does not show") {
+        {
+            // A renderer that prints the view JSON it was given.
+            auto conn = db_mgr.getConnection();
+            duckdb_result res;
+            REQUIRE(duckdb_query(conn,
+                                 "CREATE OR REPLACE MACRO anofox_render_dashboard_svg(script_sql, tab_id, view_json) AS "
+                                 "('<svg xmlns=\"http://www.w3.org/2000/svg\"><text>' || view_json || '</text></svg>');",
+                                 &res) == DuckDBSuccess);
+            duckdb_destroy_result(&res);
+            duckdb_disconnect(&conn);
+        }
+        auto args = crow::json::load(R"({"dashboard":"carrier-decision","view":{"tab":"overview"}})");
+        auto r = DashboardFallback::renderView(cfg, args, {"planner"}, /*mcp_auth_enabled=*/true, db_mgr);
+        REQUIRE(r.success);
+        auto out = crow::json::load(r.structured_json);
+        REQUIRE(out);
+        REQUIRE_THAT(std::string(out["svg"].s()),
+                     Catch::Matchers::ContainsSubstring(R"("redact":["margin_secret"])"));
+        REQUIRE_FALSE(out["view"].has("redact"));
+
+        // Nothing to redact is an empty list, not a missing one: a renderer can
+        // then tell it from a flAPI that does not send the list.
+        auto open_cfg = cfg;
+        open_cfg.redact_columns.clear();
+        auto open = DashboardFallback::renderView(open_cfg, args, {"planner"}, /*mcp_auth_enabled=*/true, db_mgr);
+        REQUIRE(open.success);
+        auto open_out = crow::json::load(open.structured_json);
+        REQUIRE(open_out);
+        REQUIRE_THAT(std::string(open_out["svg"].s()), Catch::Matchers::ContainsSubstring(R"("redact":[])"));
+    }
+
+    SECTION("keeps the renderer's own role keys out of the table_panels") {
+        auto role_cfg = cfg;
+        role_cfg.plan.tabs[0].panels[1].roles_json =
+            R"({"type":"table","carrier":"dimension","__anofox":"{\"script\":\"internal layout\"}"})";
+        auto args = crow::json::load(R"({"dashboard":"carrier-decision","view":{"tab":"overview"}})");
+        auto r = DashboardFallback::renderView(role_cfg, args, {"planner"}, /*mcp_auth_enabled=*/true, db_mgr);
+        REQUIRE(r.success);
+        REQUIRE(r.structured_json.find("__anofox") == std::string::npos);
+        REQUIRE(r.structured_json.find("internal layout") == std::string::npos);
+        auto out = crow::json::load(r.structured_json);
+        REQUIRE(out["table_panels"][0]["roles"]["carrier"].s() == std::string("dimension"));
+    }
+
     SECTION("returns sanitized SVG and redacted table_panels") {
         auto args = crow::json::load(
             R"({"dashboard":"carrier-decision","view":{"tab":"overview","vars":{"route":"APAC-EU"}}})");
