@@ -1,5 +1,5 @@
--- DuckLake cache template for Publicis data
--- This template creates/refreshes the cache table in DuckLake
+-- Cache template for Publicis data
+-- This template creates/refreshes the cache table
 -- Schema is automatically created by the cache manager
 
 -- FULL REFRESH MODE: Create table as select (CTAS)
