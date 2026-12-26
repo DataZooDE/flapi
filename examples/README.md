@@ -23,11 +23,12 @@ examples/
 │   └── dashboards/         # `sales_overview.yaml` + `sales_overview.sql`
 ├── data/                   # Data files used by the examples
 │   ├── customers.parquet   # TPC-H customer data (1500 rows)
-│   └── northwind.sqlite    # Northwind sample database
+│   ├── northwind.sqlite    # Northwind sample database
+│   └── write-examples/     # Tutorial 4: write endpoints in front of a cache
 ├── sqls/                   # Endpoint configurations organized by topic
 │   ├── customers/          # Tutorial 2-3: Config reuse, validators, MCP
 │   ├── northwind/          # Tutorial 1: REST CRUD, POST read search, modern MCP tool
-│   ├── publicis/           # Tutorial 4: BigQuery + caching
+│   ├── publicis/           # Tutorial 4: BigQuery + caching (inactive)
 │   ├── sap/                # Tutorial 5: Enterprise integration
 │   ├── taxi/               # Advanced: AWS Secrets Manager (inactive)
 │   └── recommendations/    # Advanced: Composite keys (inactive)
@@ -174,7 +175,7 @@ url-path: /customers/
 {{include:auth from customer-common.yaml}}
 {{include:connection from customer-common.yaml}}
 
-# Served from its DuckLake cache: customers_cache.sql builds the table,
+# Served from its cache: customers_cache.sql builds the table,
 # customers-rest.sql reads it
 template-source: customers-rest.sql
 cache:
@@ -347,51 +348,61 @@ Terminal 2 receives JSON-RPC notification frames such as `data: {"jsonrpc":"2.0"
 
 ---
 
-## Tutorial 4: Caching with DuckLake
+## Tutorial 4: Caching
 
-**Goal:** Understand how to cache query results for performance.
+**Goal:** Serve an endpoint from a local copy of its data instead of asking the source on every request.
 
 **Files to examine:**
-- `sqls/publicis/publicis.yaml.inactive` - Endpoint with cache config
-- `sqls/publicis/publicis_cache.sql` - Cache population template
-- `flapi.yaml` - DuckLake configuration
+- `sqls/customers/customers-rest.yaml` - Endpoint with a `cache:` block
+- `sqls/customers/customers_cache.sql` - The SQL that builds the cache table
+- `sqls/customers/customers-rest.sql` - The SQL that serves from it
+- `sqls/publicis/` - The same over BigQuery (`publicis.yaml.inactive`, needs a Google Cloud project)
+- `data/write-examples/` - Write endpoints that refresh the cache ([below](#write-endpoints-with-a-cache))
 
 ### Cache Configuration
 
-```yaml
-url-path: /publicis
-template-source: publicis.sql
-connection:
-  - bigquery-lakehouse
+The endpoint names the table, the schedule and the SQL that builds it:
 
+```yaml
 cache:
   enabled: true
-  table: publicis_cache           # Where to store cached data
+  table: customers_rest_cache       # Where to store cached data
   schema: analytics
-  schedule: 60m                   # Refresh every 60 minutes
-  retention:
-    keep-last-snapshots: 5        # Keep 5 historical versions
-    max-snapshot-age: 14d         # Delete snapshots older than 14 days
-  template-file: publicis_cache.sql  # Custom cache population query
+  schedule: 5m                      # Refresh every 5 minutes
+  template-file: customers_cache.sql
 ```
 
-### How DuckLake Caching Works
+`customers_cache.sql` writes the table, `customers-rest.sql` reads it:
 
-1. **First request**: Executes the SQL, stores result in cache table
-2. **Subsequent requests**: Serves from cache (fast)
-3. **On schedule**: Background refresh updates the cache
-4. **Time-travel**: Query historical snapshots
+```sql
+CREATE OR REPLACE TABLE {{cache.catalog}}.{{cache.schema}}.{{cache.table}} AS
+SELECT ... FROM read_parquet('{{{conn.path}}}');
+```
 
-### DuckLake in flapi.yaml
+```sql
+SELECT ... FROM {{cache.catalog}}.{{cache.schema}}.{{cache.table}} WHERE 1=1 ...
+```
+
+### How It Works
+
+1. **At startup** flAPI runs the build SQL. Until it is done the endpoint answers `503` with `Retry-After`.
+2. **Requests** read the cache table. A request never refreshes it.
+3. **On schedule**, flAPI runs the build SQL again. Readers keep the old rows until it commits.
+4. **If a refresh fails**, the endpoint keeps serving the last good data.
+
+The table lives in `./flapi_cache.db`, in the directory you start flAPI from, and is still there after a restart.
+Set `duckdb.db_path` in `flapi.yaml` to put the file somewhere else.
+
+### Keeping the Cache in DuckLake
+
+Several flAPI instances that share one cache, or queries over older versions of it, need DuckLake. The endpoints
+stay as they are; `flapi.yaml` says where the tables go (it has this block as a comment):
 
 ```yaml
 cache:
   backend: ducklake
-  scheduler:
-    enabled: true                 # the default
-    scan-interval: 5m             # Check for refresh every 5 minutes
   ducklake:
-    alias: cache                    # Access as cache.schema.table
+    alias: cache
     metadata-path: ./data/cache.ducklake
     data-path: ./data/cache
     retention:
@@ -399,12 +410,20 @@ cache:
       max-snapshot-age: 30d
 ```
 
-**Note:** The publicis example requires BigQuery access. The pattern works the same with any data source.
+### Write Endpoints with a Cache
+
+`data/write-examples/` is a small project of its own: `GET /customers` serves from a cache, and the `POST`, `PUT`,
+`PATCH` and `DELETE` endpoints refresh it before they answer, so the next read shows the change.
+
+```bash
+cd examples/data/write-examples
+API_PASSWORD=secret flapi -c flapi.yaml
+```
 
 **Key Takeaways:**
-- Cache stores query results locally for fast serving
-- Scheduled refresh keeps data fresh
-- DuckLake provides versioning and time-travel
+- A `cache:` block on the endpoint is enough; there is nothing to set up
+- You write the SQL that builds the table and the SQL that reads it
+- DuckLake is a choice in `flapi.yaml`, not in the endpoints
 
 ---
 

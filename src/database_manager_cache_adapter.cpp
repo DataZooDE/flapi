@@ -58,4 +58,8 @@ std::optional<int64_t> extractAffectedRowCount(const std::string& result_json) {
     return static_cast<int64_t>(count.i());
 }
 
+void DatabaseManagerCacheAdapter::checkpointGrownFile(std::chrono::milliseconds wait) {
+    db_manager_->checkpointGrownFile(wait);
+}
+
 } // namespace flapi

@@ -1,0 +1,30 @@
+# Write endpoints in front of a cached read endpoint.
+#
+#   cd examples/data/write-examples
+#   API_PASSWORD=secret flapi -c flapi.yaml
+#
+#   curl -u api_user:secret -H 'Content-Type: application/json' \
+#        -d '{"name": "Ada", "email": "ada@example.com"}' http://localhost:8080/customers
+#   curl http://localhost:8080/customers     # served from the cache, and Ada is in it
+#
+# customers and orders are tables in flAPI's own database, ./flapi_cache.db, next to the cache.
+project-name: write-examples
+project-description: Write endpoints that keep a cache up to date
+
+template:
+  path: .
+  environment-whitelist:
+    - '^API_PASSWORD$'
+
+connections:
+  customer-db:
+    init: |
+      CREATE SEQUENCE IF NOT EXISTS customer_ids;
+      CREATE TABLE IF NOT EXISTS customers (
+        customer_id INTEGER PRIMARY KEY DEFAULT nextval('customer_ids'),
+        name VARCHAR NOT NULL, email VARCHAR NOT NULL, phone VARCHAR,
+        created_at TIMESTAMP, updated_at TIMESTAMP);
+  order-db:
+    init: |
+      CREATE TABLE IF NOT EXISTS orders AS
+      SELECT * FROM (VALUES (1, 'keyboard'), (2, 'mouse')) AS o(order_id, item);

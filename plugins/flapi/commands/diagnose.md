@@ -22,7 +22,7 @@ Use the `flapi-operate` skill (troubleshooting playbooks); pull in `flapi-rest`,
    (validator, header field sent as a query param), 401/403 (auth: inherited global
    `auth:`, `auth.roles`), 429 (rate limit), 500 (SQL/template/connection), 503
    (`cache_warming` / `cache_not_built` / `cache_build_failed`), startup exit
-   (config, env whitelist, extension, DuckLake lock, OIDC placeholder), slow
+   (config, env whitelist, extension, locked database file, OIDC placeholder), slow
    responses.
 4. State the root cause with the evidence that proves it, apply the smallest fix,
    and re-run the reproduction to show it is gone.

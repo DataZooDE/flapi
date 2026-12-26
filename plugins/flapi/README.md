@@ -1,7 +1,7 @@
 # flAPI plugin for Claude Code
 
 Teaches Claude to build, cache, secure, deploy and operate [flAPI](https://github.com/DataZooDE/flapi)
-services: REST endpoints and MCP tools from SQL + YAML, DuckLake caching, auth, single-binary deploys,
+services: REST endpoints and MCP tools from SQL + YAML, caching, auth, single-binary deploys,
 metrics and diagnosis.
 
 ```

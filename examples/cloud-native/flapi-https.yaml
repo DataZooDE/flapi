@@ -15,16 +15,21 @@ project-description: API with templates loaded from HTTPS URLs
 # Templates loaded from HTTPS
 # Example uses GitHub raw URLs - replace with your own.
 # Note: Plain HTTP(S) has no directory listing, so a remote HTTP(S) `template.path`
-# requires a `manifest.txt` at that root listing one relative endpoint YAML path per
+# requires a `manifest.txt` at that root (examples/sqls/manifest.txt) listing one relative endpoint YAML path per
 # line (`#` comments allowed; `..` segments are refused).
 template:
   path: https://raw.githubusercontent.com/DataZooDE/flapi/main/examples/sqls/
+  # Variables the endpoint files name (see examples/sqls/customers/customer-common.yaml).
   environment-whitelist:
     - '^FLAPI_.*'
+    - '^CUSTOMER_API_.*$'
+    - '^STAGING_API_.*$'
+    - '^API_(VERSION|PASSWORD)$'
+    - '^(ENVIRONMENT|INSTANCE_ID)$'
 
-# Local data connection
+# Local data connection, under the name the endpoint files use
 connections:
-  local-parquet:
+  customers-parquet:
     properties:
       path: ../data/customers.parquet
 

@@ -724,6 +724,14 @@ enum class CacheBackend {
 inline constexpr const char* kDuckLakeNotEnabled =
     "DuckLake is not enabled; set `cache.backend: ducklake` in flapi.yaml";
 
+/// DuckDB's error for `AT (...)` on a table of a native cache, which has one state, the current one.
+inline bool isTimeTravelWithoutDuckLake(const std::string& error) {
+    return error.find("Catalog type does not support time travel") != std::string::npos;
+}
+
+/// The file native caches are kept in unless `duckdb.db_path` says otherwise.
+inline constexpr const char* kDefaultCacheDatabase = "flapi_cache.db";
+
 struct GlobalCacheConfig {
     CacheBackend backend = CacheBackend::Native;
     CacheWarmupMode warmup = CacheWarmupMode::Always;
@@ -959,6 +967,18 @@ public:
     const GlobalCacheConfig& getGlobalCacheConfig() const { return cache_config; }
     const DuckLakeConfig& getDuckLakeConfig() const { return cache_config.ducklake; }
     bool usesDuckLake() const { return cache_config.usesDuckLake(); }
+    /// The DuckDB catalog cache tables live in, `{{cache.catalog}}` in templates: the DuckLake alias,
+    /// or the name of flAPI's own database (`memory`, or its file's name without the extension).
+    std::string getCacheCatalog() const;
+    /// The native backend, and at least one endpoint with a cache.
+    bool hasNativeCaches() const;
+    /// The name DuckDB gave its main database; DatabaseManager sets it once that is open.
+    void setMainDatabaseName(const std::string& name) { main_database_name_ = name; }
+    void setDuckDBPath(const std::string& path) { duckdb_config.db_path = path; }
+    /// Where the caches of a server that started without any, and so without a database file, will be
+    /// from the next start on. Empty when that question does not come up.
+    const std::string& getNextStartCacheDatabase() const { return next_start_cache_database_; }
+    void setNextStartCacheDatabase(const std::string& path) { next_start_cache_database_ = path; }
     const DuckDBHardeningConfig& getDuckDBHardeningConfig() const { return duckdb_hardening_config; }
     // Whether the main configuration file was loaded from s3://, gs://, az://, http(s)://...
     bool isRemoteConfig() const;
@@ -1166,6 +1186,8 @@ public:
 
     std::vector<std::string> collectHtmlEscapingWarnings(const EndpointConfig& config,
                                                          const std::string& source) const;
+    /// What the endpoint's cache asks for and only DuckLake has; empty with DuckLake.
+    std::vector<std::string> collectDuckLakeOnlyWarnings(const EndpointConfig& config) const;
     void warnOnUnknownTopLevelKeys() const;
     // Warns about keys that are parsed but acted on by nothing (server-name,
     // storage: with a local template path, connections.*.log-queries /
@@ -1291,6 +1313,8 @@ protected:
     static void notifyEndpointsChanged(const std::vector<std::function<void()>>& listeners);
     std::filesystem::path base_path;
     DuckDBConfig duckdb_config;
+    std::string next_start_cache_database_;
+    std::string main_database_name_;
     TemplateConfig template_config;
     std::vector<std::string> registered_endpoint_extension_keys_;
     // Throws when mcp.path or the /mcp/jsonrpc alias is a configured endpoint's url-path.

@@ -21,8 +21,36 @@ All notable changes to flAPI are documented here. Versions follow `vYY.MM.DD` (t
 
   `GET /api/v1/_config/project` shows the same shape (`cache` instead of `ducklake`).
 
+- **What used to need DuckLake now happens without it (`#321`).** Check these if you start flAPI with
+  cached endpoints and no DuckLake: scheduled refreshes run; caches are built at startup;
+  `./flapi_cache.db` appears in the directory flAPI is started from; and a container that cannot write
+  there has to name a `duckdb.db_path` (or `':memory:'`), otherwise flAPI stops at startup and says so.
+
+### Added
+
+- **Endpoint caches work without DuckLake (`#321`, `#323`).** A `cache:` block on an endpoint is all it
+  takes: flAPI keeps the result in a table of its own DuckDB database. Schedules, incremental append and
+  merge, warm-up, the refresh history (`flapii cache audit`), refresh on write, `flapi cache refresh` and
+  the metrics work the same as with DuckLake, with the same endpoint YAML and SQL templates. DuckLake is
+  now a choice (`cache.backend: ducklake`) for several instances that share one cache, and for time
+  travel, snapshot retention and history.
+  - The tables are in `duckdb.db_path`, or in `./flapi_cache.db` when it is not set, and survive a
+    restart. The file belongs to the directory flAPI is started from: two projects started from the
+    same directory need their own `db_path`. In a container, put it on a volume to keep it.
+  - `duckdb.db_path: ':memory:'` keeps the caches in memory and builds them at every start.
+  - A configuration without cached endpoints creates no file.
+  - `AT (VERSION => ...)` and `AT (TIMESTAMP => ...)` answer `400 time_travel_requires_ducklake`;
+    `--validate-config` warns about them, and about `retention` settings that only DuckLake reads.
+  - `flapi pack` leaves the cache file out of the bundle.
+- **`examples/data/write-examples` is a project you can run.** Its write endpoints refresh the caches of
+  the reading ones.
+
 ### Fixed
 
+- **A refresh in the first moments after startup is in the refresh history.** The audit table was still
+  being created, and the row was lost.
+- **`examples/cloud-native/flapi-https.yaml` starts.** The connection its endpoints use was missing, and
+  so was the list of files an HTTPS template directory needs.
 - **A malformed value in `flapi.yaml` no longer prints the configuration.** A value where a block
   belongs (`mcp: true`, `template: ./sqls`) stopped the start and wrote the whole file to stdout, with
   any password that is part of another value, such as a DuckLake `metadata-path`. The error alone is

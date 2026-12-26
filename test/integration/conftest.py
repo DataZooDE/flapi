@@ -50,6 +50,24 @@ class TestConfig:
                 print(f"  {attr}: {getattr(cls, attr)}")
 
 
+def pytest_addoption(parser):
+    parser.addoption("--shard", metavar="K/N", help="run every N-th test file, starting with the K-th: "
+                     "the shards 1/N to N/N together are the whole suite")
+
+
+def pytest_collection_modifyitems(config, items):
+    shard = config.getoption("--shard")
+    if not shard:
+        return
+    k, n = map(int, shard.split("/"))
+    if not 1 <= k <= n:
+        raise pytest.UsageError(f"--shard {shard}: K must be between 1 and N")
+    number = {path: i for i, path in enumerate(sorted({item.path for item in items}))}
+    mine = [item for item in items if number[item.path] % n == k - 1]
+    config.hook.pytest_deselected(items=[item for item in items if number[item.path] % n != k - 1])
+    items[:] = mine
+
+
 # Track all started flapi processes for cleanup
 _active_flapi_processes = []
 

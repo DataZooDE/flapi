@@ -23,13 +23,11 @@ connections:
   app:
     init: |
       CREATE TABLE IF NOT EXISTS items (id INTEGER, name VARCHAR);
-cache:
-  backend: ducklake
-  ducklake:
-    alias: cache
-    metadata-path: ./cache.ducklake
-    data-path: ./cache_data
 ```
+
+`items` is a table in flAPI's own database. Because an endpoint has a cache that database is
+the file `./flapi_cache.db`, so the items are still there after a restart, and the
+`IF NOT EXISTS` is needed.
 
 ```yaml
 # flapi: endpoint group=cache-items file=items.yaml
@@ -131,7 +129,7 @@ flapi cache refresh -c flapi.yaml --endpoint /customers --full     # one-shot, n
 In one transaction the watermark is erased (so `{{cache.previousSnapshotTimestamp}}`
 is absent and the `{{^...}}` CTAS branch renders) and `DROP TABLE IF EXISTS` runs
 on the cache table, so even an append template that never replaces the table
-starts empty. Readers keep the previous snapshot until the commit; a failed
+starts empty. Readers keep the previous data until the commit; a failed
 rebuild leaves it in place.
 
 - Use it after changing the populate SQL or the source schema, after a bad

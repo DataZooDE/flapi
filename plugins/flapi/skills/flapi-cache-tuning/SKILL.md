@@ -1,7 +1,7 @@
 ---
 name: flapi-cache-tuning
 description: >
-  Measuring and shortening flAPI DuckLake cache refreshes: reading duration_ms and
+  Measuring and shortening flAPI cache refreshes (native and DuckLake): reading duration_ms and
   rows_affected from `flapii cache audit` and `flapii metrics`, tracing spans and
   DuckDB profiling, timing `flapi cache refresh`, then the levers: incremental
   instead of full, watermark predicate pushdown (verified with EXPLAIN), column
@@ -20,6 +20,10 @@ user-invocable: false
 Tune in a loop: **measure → change one lever → refresh twice → measure again.**
 Designing the cache (mode, templates, deletes) is `flapi-cache-design`.
 
+Everything about storage below (inlining, compaction, delete files, snapshots, retention,
+`gc`) is about `cache.backend: ducklake`. A native cache has none of it: it keeps the current
+data only, and flAPI frees what a refresh replaced.
+
 ## Critical gotchas
 
 - **`duration_ms` times the populate SQL only.** Snapshot and watermark lookups,
@@ -32,11 +36,11 @@ Designing the cache (mode, templates, deletes) is `flapi-cache-design`.
   quantile's histogram bucket (ten per decade, ~25% wide) and interpolates linearly
   inside it, capped at the observed `max`; `flapii metrics -o table` marks them `~`.
   Use the audit log for history.
-- **`data-inlining-row-limit` is not a speed knob for big deltas.** Raised to
+- **`cache.ducklake.data-inlining-row-limit` is not a speed knob for big deltas.** Raised to
   200000 with ~112k-row merge deltas, refreshes went from 118 ms to 11.9-23.7 s
   (60-100x slower). Keep it at or below a few thousand rows, and never at or above
   the delta size on a big table.
-- **Merge caches slow down with every refresh** (measured on 10M rows: 175 → 377 ms
+- **DuckLake merge caches slow down with every refresh** (measured on 10M rows: 175 → 377 ms
   over 8 refreshes, ~30 ms each) because delete files pile up, and default
   compaction does not rewrite them. Size `cache.ducklake.compaction.delete-threshold` to
   your delta share (§6), or rebuild with `--full` now and then.
@@ -59,11 +63,10 @@ Designing the cache (mode, templates, deletes) is `flapi-cache-design`.
   `@midnight`, `@weekly`, not cron** (`0 3 * * *` stops startup). It needs
   `compaction.enabled: true`, runs once per catalog, and its last run survives
   restarts.
-- **Snapshots only expire with a retention policy**: `cache.retention`, or the
+- **DuckLake snapshots only expire with a retention policy**: `cache.retention`, or the
   global `cache.ducklake.retention` for caches without their own block. Without one,
   every full refresh keeps its Parquet copy forever.
-- **The audit log is bounded**: the newest 1000 rows per cache table, and its own
-  snapshots are expired, so a short schedule no longer grows the catalog by itself.
+- **The audit log is bounded** on both backends: the newest 1000 rows per cache table.
 
 ## 1. Measure
 
@@ -144,12 +147,12 @@ script (`Processed query:`).
 | Overlap window rereads a lot | Shrink it to the measured maximum lateness |
 | Refresh time ≥ schedule | Lengthen `schedule`, or make the refresh cheaper first |
 | Many tiny refreshes (tens to a few thousand rows), many small files | `cache.ducklake.data-inlining-row-limit` up to a few thousand; `cache.ducklake.compaction`. Never raise inlining to the size of a large delta (60-100x slower merges) |
-| Metadata / snapshot count, storage keep growing | `cache.retention` or global `cache.ducklake.retention`; `flapii cache gc <path>` (JSON: `expired_snapshots`, `files_deleted`, `bytes_freed`); an old table after a `schema:` change: `flapii cache drop-table <schema>.<table>` |
-| Incremental (merge) refresh time grows every refresh | Delete files pile up (DuckLake's default rewrites a file only above 0.95 deleted): `cache.ducklake.compaction.delete-threshold` ≈ refreshes between compactions × delta share (§6), or a periodic `flapii cache refresh <path> --full` (476 ms on 10M rows, then back to the fast baseline) |
+| DuckLake metadata / snapshot count, storage keep growing | `cache.retention` or global `cache.ducklake.retention`; `flapii cache gc <path>` (JSON: `expired_snapshots`, `files_deleted`, `bytes_freed`); an old table after a `schema:` change: `flapii cache drop-table <schema>.<table>` |
+| Incremental (merge) refresh time grows every refresh (DuckLake) | Delete files pile up (DuckLake's default rewrites a file only above 0.95 deleted): `cache.ducklake.compaction.delete-threshold` ≈ refreshes between compactions × delta share (§6), or a periodic `flapii cache refresh <path> --full` (476 ms on 10M rows, then back to the fast baseline) |
 | Out of memory / swapping during a full rebuild | Size `duckdb.max_memory` for the CTAS; RSS grows with width and `duckdb.threads`. Measured `--full` of 10M rows: 0.86 GB peak at `threads: 8`, 1.5 GB at 16; an earlier ~4 GB (10 columns) is an upper bound |
 | Cached GET no faster than (or slower than) the source | A DuckLake read costs ~10 ms per query. A full page also needs a count, but on a cached endpoint that reads only `{{cache.catalog}}.{{cache.schema}}.{{cache.table}}`-style DuckLake tables (no `read_*()`, no `now()`/`random()`) the count is reused until the next refresh; a template that also reads a source, or a two-part table name, counts on every request. `total-count: false` drops the count entirely. Cache remote or slow sources, not local Parquet/DuckDB files |
 | CPU-bound transform, or spilling | `duckdb.threads`, `duckdb.max_memory` |
-| Startup spends minutes warming | `cache.warmup: if-empty` with a persistent catalog, or build in CI (`flapi-cache-design`) |
+| Startup spends minutes warming | `cache.warmup: if-empty` with a cache that outlives the restart: `duckdb.db_path` on a volume, or a DuckLake catalog (also built in CI) (`flapi-cache-design`) |
 | Write endpoints slow since write-through | `invalidate-on-write` runs the populate synchronously: make it incremental, or switch to `refresh-on-write` (after the response) |
 
 ## 3. Push the watermark to the source
@@ -263,7 +266,7 @@ WHEN MATCHED AND (t.name IS DISTINCT FROM s.name OR t.tier IS DISTINCT FROM s.ti
   one (warm-up, manual and config-service refreshes count).
 - Endpoints naming the same table share one schedule and one warm-up.
 
-## 6. Storage: inlining, compaction, retention, cleanup
+## 6. DuckLake storage: inlining, compaction, retention, cleanup
 
 ```yaml
 # flapi: config group=tuned

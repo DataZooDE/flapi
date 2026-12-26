@@ -24,7 +24,7 @@ template-source: customers-rest.sql
 # REST-specific configuration
 with-pagination: true
 
-# REST-specific DuckLake caching. customers_cache.sql builds the table
+# REST-specific caching. customers_cache.sql builds the table
 # (CREATE OR REPLACE TABLE ... AS SELECT: a full refresh, since neither
 # primary-key nor cursor is declared) and customers-rest.sql serves from it.
 cache:
@@ -33,9 +33,8 @@ cache:
   schema: analytics
   schedule: 5m
   template-file: customers_cache.sql
-  retention:
-    keep-last-snapshots: 3
-    max-snapshot-age: 7d
+  # With `cache.backend: ducklake`, which keeps one snapshot per refresh:
+  # retention: {keep-last-snapshots: 3, max-snapshot-age: 7d}
 
 heartbeat:
   enabled: false

@@ -32,7 +32,7 @@ against a running server, then HTTP/MCP tests against a running server.
 - **A missing template file IS an error in `--validate-config` (exits 1)**, as are
   bad `url-path` or unknown connections. Warnings still exit 0; CI that must fail on
   warnings has to grep the output.
-- **Unknown keys inside endpoint files emit a warning** on load and `--validate-config`
+- **Unknown keys inside endpoint files emit a warning** (not inside `cache:`, `heartbeat:` or `operation:`: check those by eye, a misspelt `cursor` is ignored) on load and `--validate-config`
   (naming the file, the key and the known keys), and **fail** (exit 1 / load error) when
   `template.strict-endpoint-keys: true`. Declare third-party top-level endpoint keys in
   `template.endpoint-extension-keys` to opt out cleanly.
@@ -76,7 +76,7 @@ echo "exit=$?"
 | `{{env.X}}` not in `template.environment-whitelist` | unknown top-level key (log line); `${VAR}` literal | |
 | `url-path` not starting with `/` or containing `//`, no `url-path`/`mcp-*`/`dashboard` | unknown keys inside endpoint files (error with `template.strict-endpoint-keys: true`; opt-out via `template.endpoint-extension-keys`) | |
 | `connection:` naming an undefined connection | security warnings (stderr); `field-type` and other known-inert keys | |
-| missing required validator keys (`allowedValues`/`values`) | | DuckLake / cache SQL |
+| missing required validator keys (`allowedValues`/`values`) | | cache SQL |
 | bad `log-level`, `compaction.schedule`, `scan-interval`, OIDC placeholder | | |
 | empty Basic-auth password from an unset env var | | |
 | Mustache syntax in a template (unclosed `{{#x}}`: `<file>:<line>:<col>`) | | |

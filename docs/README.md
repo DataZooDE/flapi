@@ -116,7 +116,7 @@ something strange, or deciding whether a design will fit.
 | [spec/DESIGN_DECISIONS.md](./spec/DESIGN_DECISIONS.md) | Why things are the way they are, and what was rejected |
 | [spec/components/config-system.md](./spec/components/config-system.md) | Config loading, validation, the copy-on-write endpoint table |
 | [spec/components/query-execution.md](./spec/components/query-execution.md) | Template rendering and DuckDB execution |
-| [spec/components/caching.md](./spec/components/caching.md) | DuckLake caching internals |
+| [spec/components/caching.md](./spec/components/caching.md) | Caching internals: native and DuckLake |
 | [spec/components/mcp-protocol.md](./spec/components/mcp-protocol.md) | MCP dispatch, sessions, SEP-414 trace context |
 | [spec/components/dashboards-contract.md](./spec/components/dashboards-contract.md) | Dashboards as MCP Apps, planner/linter contract, and fallback rendering |
 | [spec/components/security.md](./spec/components/security.md) | Auth, validation, and telemetry egress |

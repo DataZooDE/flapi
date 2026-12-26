@@ -4,6 +4,8 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <regex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -417,14 +419,18 @@ connections:
         REQUIRE(snapshotsOf("b") == b_before);
     }
 
-    SECTION("the expire call names no snapshot that belongs to b") {
-        std::string expire;
+    SECTION("no expire call names a snapshot that belongs to b") {
+        // Every call: the audit log's own history is expired after a's.
+        std::set<std::string> expired;
         for (const auto& q : adapter->executed) {
             if (q.find("ducklake_expire_snapshots") != std::string::npos) {
-                expire = q;
+                const std::regex number("[0-9]+");
+                for (std::sregex_iterator it(q.begin(), q.end(), number), end; it != end; ++it) {
+                    expired.insert(it->str());
+                }
             }
         }
-        REQUIRE_FALSE(expire.empty());
+        REQUIRE(expired.size() >= static_cast<size_t>(a_before - 2));
 
         std::map<std::string, std::string> q;
         auto r = db->executeQuery(
@@ -437,8 +443,8 @@ connections:
         REQUIRE(rows.size() > 0);
         for (size_t i = 0; i < rows.size(); ++i) {
             const auto id = std::to_string(static_cast<int64_t>(rows[i]["snapshot_id"].d()));
-            INFO("expire call: " << expire << " must not name b's snapshot " << id);
-            REQUIRE(expire.find(id) == std::string::npos);
+            INFO("an expire call names b's snapshot " << id);
+            REQUIRE(expired.count(id) == 0);
         }
     }
 
@@ -1198,10 +1204,14 @@ TEST_CASE("garbage collection says what it did", "[cache][ducklake][retention][f
     SECTION("with a policy and nothing old enough") {
         auto endpoint = cachedEndpoint("/g", "g");
         endpoint.cache.retention.keep_last_snapshots = 5;
-        const auto before = snapshotCount(cat);
+        const auto before = snapshotCount(cat);   // ids 0 to before - 1
         const auto result = cache_manager.performGarbageCollection(cat.config, endpoint, {});
         REQUIRE(result.status == "nothing_to_expire");
-        REQUIRE(snapshotCount(cat) == before);
+        // All still there. The run is recorded in the audit log, which adds snapshots of its own.
+        std::map<std::string, std::string> p;
+        const auto kept = cat.db->executeQuery("SELECT count(*) AS n FROM ducklake_snapshots('cache') "
+                                               "WHERE snapshot_id < " + std::to_string(before), p, false);
+        REQUIRE(crow::json::load(kept.data.dump())[0]["n"].d() == before);
     }
 
     SECTION("snapshots shared with another table are reported, not silently kept") {

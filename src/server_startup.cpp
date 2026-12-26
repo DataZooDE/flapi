@@ -14,6 +14,20 @@
 
 namespace flapi {
 
+void ChooseNativeCacheDatabase(ConfigManager& config_manager) {
+    if (!config_manager.getDuckDBConfig().db_path.empty() || config_manager.usesDuckLake()) {
+        return;
+    }
+    const auto path = (std::filesystem::current_path() / kDefaultCacheDatabase).string();
+    if (!config_manager.hasNativeCaches()) {
+        config_manager.setNextStartCacheDatabase(path);
+        return;
+    }
+    config_manager.setDuckDBPath(path);
+    CROW_LOG_INFO << "Endpoint caches are kept in " << path
+                  << " (set `duckdb.db_path` to another file, or to ':memory:' to rebuild them on every start)";
+}
+
 void LoadCloudCredentialsFromEnvironment() {
     CROW_LOG_INFO << "Initializing cloud storage credentials...";
     auto& cred_manager = flapi::getGlobalCredentialManager();

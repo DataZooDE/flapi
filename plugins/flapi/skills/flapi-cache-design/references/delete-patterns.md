@@ -1,9 +1,23 @@
 # Deletes in a merge cache
 
 flAPI never detects deleted source rows: an incremental refresh only sees the rows
-its delta query returns. Deletes are SQL in your populate template. DuckLake's
-`MERGE` accepts **one** `UPDATE` or `DELETE` action (plus `INSERT`), so
-"delete if flagged, else update" cannot be one `MERGE`.
+its delta query returns. Deletes are SQL in your populate template.
+
+The patterns below work on both backends. DuckLake's `MERGE` accepts **one** `UPDATE` or
+`DELETE` action (plus `INSERT`), so "delete if flagged, else update" cannot be one `MERGE`
+there. A **native** cache takes it:
+
+```sql
+MERGE INTO {{cache.catalog}}.{{cache.schema}}.{{cache.table}} AS t
+USING (SELECT id, tier, updated_at, is_deleted FROM src.customers
+       WHERE updated_at >= TIMESTAMP '{{{cache.previousSnapshotTimestamp}}}') AS s
+ON t.id = s.id
+WHEN MATCHED AND s.is_deleted THEN DELETE
+WHEN MATCHED THEN UPDATE SET tier = s.tier, updated_at = s.updated_at
+WHEN NOT MATCHED AND NOT s.is_deleted THEN INSERT (id, tier, updated_at) VALUES (s.id, s.tier, s.updated_at);
+```
+
+Prefer the portable patterns if the cache may move to DuckLake.
 
 All patterns below were run against flAPI v26.10.31 (DuckDB 1.5.5, DuckLake) over
 two or more refreshes with source changes in between.
@@ -112,7 +126,7 @@ is re-read once (a no-op under merge).
 
 | Template | Error |
 |---|---|
-| `WHEN MATCHED AND s.is_deleted THEN DELETE` + `WHEN MATCHED THEN UPDATE ...` | `Not implemented Error: MERGE INTO with DuckLake only supports a single UPDATE/DELETE action currently` |
+| `WHEN MATCHED AND s.is_deleted THEN DELETE` + `WHEN MATCHED THEN UPDATE ...` | on DuckLake: `Not implemented Error: MERGE INTO with DuckLake only supports a single UPDATE/DELETE action currently` |
 | `WHEN NOT MATCHED THEN INSERT (*) VALUES (s.*)` | `Parser Error: syntax error at or near "*"` (use `INSERT *`, bare `INSERT`, or a column list) |
 | `MERGE` / `INSERT` into a table that does not exist yet | `Catalog Error: Table with name ... does not exist!` |
 | `cache.delete-handling: soft` | deprecated, no effect (warning at startup) |
@@ -146,8 +160,9 @@ loaded with `>=`, and an unchanged source re-reads 0 rows.
 
 A strict `>` loses late rows silently, a missing anti-join duplicates them, and
 the refresh reports success either way. Reconcile now and then with an uncached
-endpoint (cache variables are not set there, so name the table:
-`<alias>.<schema>.<table>`):
+endpoint (cache variables are not set there, so name the table: `flapi_cache.<schema>.<table>`
+in the default file, after the file's name with your own `db_path`, `<alias>.<schema>.<table>`
+on DuckLake):
 
 ```yaml
 # flapi: endpoint group=order-feed file=order-feed-check.yaml
@@ -160,7 +175,7 @@ connection: [northwind]
 ```sql
 -- flapi: template group=order-feed file=order-feed-check.sql
 WITH src AS (SELECT OrderID, CustomerID, Freight FROM nw.Orders),
-     c   AS (SELECT OrderID, CustomerID, Freight FROM cache.cache.order_feed)
+     c   AS (SELECT OrderID, CustomerID, Freight FROM flapi_cache.cache.order_feed)
 SELECT
   (SELECT count(*) FROM src)                                   AS source_rows,
   (SELECT count(*) FROM c)                                     AS cached_rows,

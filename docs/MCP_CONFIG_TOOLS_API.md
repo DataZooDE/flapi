@@ -485,7 +485,7 @@ Hot-reload endpoint configuration from disk without restarting server (requires 
 
 ## Cache Tools
 
-Monitor and manage DuckLake cache for endpoints.
+Monitor and manage the caches of endpoints.
 
 ### flapi_get_cache_status
 
@@ -573,7 +573,7 @@ Read an endpoint's cache sync log from `<alias>.audit.sync_events`, newest first
 times the populate statement (or the snapshot expiry for GC). `rows_affected` is
 DuckDB's row count for the last statement of the cache template, or `null` when
 that statement reports none. `snapshot_id` is the DuckLake snapshot the refresh
-produced. Times are UTC.
+produced (null on a native cache). Times are UTC.
 
 ---
 

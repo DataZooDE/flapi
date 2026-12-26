@@ -90,7 +90,7 @@ property to 512 bytes as a backstop:
 
 ## Notes on specific fields
 
-- **`cache_hit`**: flAPI's cache is a materialized DuckLake table that an
+- **`cache_hit`**: flAPI's cache is a materialized table that an
   endpoint's SQL queries against — there is no per-request "served-from-cache"
   flag. This field therefore reports whether the **endpoint is cache-backed**
   (`cache.enabled` with a cache table), not a true per-request hit/miss.

@@ -149,10 +149,10 @@ connection-prod:
   - customers-backup-parquet
 
 # ====================================================================================
-# CACHING CONFIGURATIONS (DuckLake-based)
+# CACHING CONFIGURATIONS
 # ====================================================================================
 
-# Standard DuckLake Caching
+# Standard Caching
 cache:
   enabled: true
   table: customers_cache
@@ -162,21 +162,19 @@ cache:
   # customers_cache.sql is a full rebuild, so neither is declared here; an
   # incremental mode needs a template-file with an incremental branch
   # (docs/guides/caching.md).
-  retention:
-    keep-last-snapshots: 5
-    max-snapshot-age: 14d
+  # With `cache.backend: ducklake`, which keeps one snapshot per refresh:
+  # retention: {keep-last-snapshots: 5, max-snapshot-age: 14d}
   template-file: customers_cache.sql  # The SQL that populates the cache
 
-# High-Performance DuckLake Caching
+# High-Performance Caching
 cache-performance:
   enabled: true
   table: customers_perf_cache
   schema: analytics
   schedule: 1m
   # No cursor / primary-key: a full refresh (see customers_cache.sql)
-  retention:
-    keep-last-snapshots: 10
-    max-snapshot-age: 7d
+  # With `cache.backend: ducklake`, which keeps one snapshot per refresh:
+  # retention: {keep-last-snapshots: 10, max-snapshot-age: 7d}
   template-file: customers_cache.sql  # The SQL that populates the cache
 
 # Development Caching (disabled for testing)

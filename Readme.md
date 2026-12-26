@@ -129,9 +129,9 @@ ORDER BY c_custkey
 - **Git-first workflow (like dbt for live serving):** Keep `flapi.yaml` and `sqls/*.{sql,yaml}` in Git; validate with `flapi --validate-config`, dry-run SQL with `flapii templates test`, and hot-reload atomically with `flapii endpoints reload`.
 - **Also built in:** Write endpoints (`POST`/`PUT`/`PATCH`/`DELETE` with `RETURNING`), OpenAPI 3.0 (`/doc.yaml`), and remote configs (`s3://`, `gs://`, `az://`, `https://`) — see [REST endpoints](docs/guides/rest-endpoints.md), [MCP tools](docs/guides/mcp-tools.md), and [Cloud storage](docs/guides/cloud-storage.md).
 
-## Caching with DuckLake
+## Caching
 
-Cloud warehouses are built for batch scans, not repeated single-record lookups from AI agents. flAPI syncs scheduled [DuckLake](https://ducklake.select) Parquet snapshots locally so every REST and MCP read hits local disk in milliseconds with zero request-path cache-miss fan-out.
+Cloud warehouses are built for batch scans, not repeated single-record lookups from AI agents. flAPI copies the data into a local DuckDB table on a schedule, so every REST and MCP read hits local disk in milliseconds with zero request-path cache-miss fan-out. A `cache:` block on the endpoint is all it takes.
 
 ```yaml
 cache:
@@ -143,7 +143,9 @@ cache:
   template-file: customers_cache.sql
 ```
 
-**Trade-offs:** Cached endpoints serve snapshot freshness on your schedule (plus on-demand `flapii cache refresh <path>`, write-through invalidation, time travel, and prebuilt read-only replicas for serverless). Omit `cache:` for live reads ([Caching](docs/guides/caching.md) · [Serverless](docs/guides/serverless.md)).
+Cache tables live in `./flapi_cache.db` by default. Set `cache.backend: ducklake` in `flapi.yaml` to keep them in [DuckLake](https://ducklake.select) instead, when several instances share one cache or you need time travel.
+
+**Trade-offs:** Cached endpoints are as fresh as your schedule (plus on-demand `flapii cache refresh <path>` and write-through refresh). Omit `cache:` for live reads ([Caching](docs/guides/caching.md) · [Serverless](docs/guides/serverless.md)).
 
 **When not to use flAPI:** Use a hand-written service (FastAPI, Go, Node) for arbitrary imperative logic or high-concurrency OLTP.
 
@@ -200,7 +202,7 @@ Start at the **[documentation index](docs/README.md)** (or **[flapi.io/llms.txt]
 | [Getting started](docs/guides/getting-started.md) · [REST endpoints](docs/guides/rest-endpoints.md) · [SQL templates](docs/guides/sql-templates.md) | [Configuration reference](docs/CONFIG_REFERENCE.md) |
 | [Data sources](docs/guides/data-sources.md) · [Cloud storage](docs/guides/cloud-storage.md) · [YAML includes](docs/guides/yaml-includes.md) | [CLI reference](docs/CLI_REFERENCE.md) |
 | [MCP tools](docs/guides/mcp-tools.md) · [MCP Apps & Dashboards](docs/guides/mcp-apps.md) · [Claude Code](docs/guides/claude-code.md) | [MCP reference](docs/MCP_REFERENCE.md) |
-| [DuckLake caching](docs/guides/caching.md) · [Authentication](docs/guides/authentication.md) · [Observability](docs/guides/observability.md) | [Config Service API](docs/CONFIG_SERVICE_API_REFERENCE.md) · [Observability spec](docs/OBSERVABILITY.md) |
+| [Caching](docs/guides/caching.md) · [Authentication](docs/guides/authentication.md) · [Observability](docs/guides/observability.md) | [Config Service API](docs/CONFIG_SERVICE_API_REFERENCE.md) · [Observability spec](docs/OBSERVABILITY.md) |
 | [Self-packaging](docs/guides/self-packaging.md) · [Serverless](docs/guides/serverless.md) · [C++ Embedding](docs/guides/embedding.md) · [CLI guide](docs/guides/cli.md) | [Architecture & design](docs/spec/ARCHITECTURE.md) · [Changelog](CHANGELOG.md) |
 
 ## Telemetry, License and Community

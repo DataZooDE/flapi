@@ -68,6 +68,10 @@ private:
     struct AuthRender {
         std::string prefix;
         std::vector<AuthMarker> markers;
+        // Set when {{cache.catalog}} is a name SQL must quote (the native backend's catalog is called
+        // after the database file, e.g. `my-cache`): how it is quoted depends on where it lands.
+        std::string catalog_marker;
+        std::string catalog;
     };
     crow::mustache::context createTemplateContext(const EndpointConfig& endpoint,
                                                   std::map<std::string, std::string>& params,

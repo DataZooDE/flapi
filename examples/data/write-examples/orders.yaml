@@ -1,0 +1,11 @@
+# Example: the read endpoint the writes keep fresh. It serves from the cache table
+# that orders_cache.sql builds.
+url-path: /orders
+method: GET
+template-source: orders.sql
+connection:
+  - order-db
+cache:
+  enabled: true
+  table: orders_cache
+  template-file: orders_cache.sql

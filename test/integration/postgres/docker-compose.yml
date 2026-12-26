@@ -1,0 +1,24 @@
+# Two real Postgres servers for test_cache_backends_e2e.py: `source` is the database the caches are
+# built from, `catalog` holds DuckLake catalogs. Two, so that stopping the source leaves the caches
+# alone. No container_name and free host ports, so parallel runs do not collide.
+#
+# The source logs every statement with its database: the suite counts how often a table was read.
+services:
+  source: &postgres
+    image: postgres:16-alpine
+    command: [postgres, -c, fsync=off, -c, log_statement=all, -c, "log_line_prefix=%d|"]
+    environment:
+      POSTGRES_PASSWORD: flapi
+    ports:
+      - "127.0.0.1:${SOURCE_PORT:?}:5432"
+    healthcheck:
+      # Over TCP: the image's init phase answers on the socket only, before the real start.
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, postgres]
+      interval: 1s
+      timeout: 5s
+      retries: 120
+  catalog:
+    <<: *postgres
+    command: [postgres, -c, fsync=off]
+    ports:
+      - "127.0.0.1:${CATALOG_PORT:?}:5432"

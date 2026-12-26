@@ -1,4 +1,4 @@
--- DuckLake cache populate template for the customers endpoints (full refresh).
+-- Cache populate template for the customers endpoints (full refresh).
 --
 -- The cache mode is inferred from the endpoint's cache block: no cursor = full
 -- refresh (this file), cursor only = append, cursor + primary-key = merge.

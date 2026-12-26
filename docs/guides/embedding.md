@@ -82,7 +82,12 @@ Key lifecycle rules (from [`src/include/embedder.hpp`](../../src/include/embedde
 - **Host instance boundaries:** flAPI never opens its own DuckDB file, ignores
   `duckdb.db_path` and `duckdb:` settings in `flapi.yaml` (logging a warning),
   does not modify `TimeZone` or `extension_directory`, and does not
-  `CHECKPOINT` the host database. Process-wide telemetry is turned off
+  `CHECKPOINT` the host database. **Endpoint caches go into the host's
+  database** (schema `cache` unless an endpoint names another, and an audit log
+  in schema `audit`) and stay there when the `Embedder` is gone; set
+  `cache.backend: ducklake` to keep them out of it. A refresh replaces a whole
+  table, so if the host's database is a file, run `CHECKPOINT` in the host now
+  and then: that is what lets DuckDB reuse the replaced copies. Process-wide telemetry is turned off
   automatically when an `Embedder` is constructed.
 
 ---

@@ -6,6 +6,10 @@
 #include "mustache_syntax_check.hpp"
 #include "external_access_policy.hpp"
 #include "auth_params.hpp"
+#include "sql_utils.hpp"
+
+#include "duckdb/parser/keyword_helper.hpp"
+
 #include <stdexcept>
 #include <tuple>
 #include <filesystem>
@@ -102,6 +106,26 @@ std::mutex& TemplateCacheMutex() {
 std::unordered_map<std::string, CachedTemplate>& TemplateCache() {
     static std::unordered_map<std::string, CachedTemplate> cache;
     return cache;
+}
+
+// Puts the catalog's name where its marker was rendered: as it is (that quote doubled) where the
+// template has the quotes, "{{cache.catalog}}" or '{{cache.catalog}}', else as a quoted identifier.
+std::string SubstituteCatalog(const std::string& sql, const std::string& marker, const std::string& catalog) {
+    std::string out;
+    std::size_t from = 0;
+    for (std::size_t at = sql.find(marker); at != std::string::npos; at = sql.find(marker, from)) {
+        out.append(sql, from, at - from);
+        from = at + marker.size();
+        const char before = at > 0 ? sql[at - 1] : '\0';
+        const char after = from < sql.size() ? sql[from] : '\0';
+        if (before == '\'' && after == '\'') {
+            out += sql::EscapeSqlLiteral(catalog);
+        } else {
+            const std::string quoted = sql::QuoteIdentifier(catalog);
+            out += before == '"' && after == '"' ? quoted.substr(1, quoted.size() - 2) : quoted;
+        }
+    }
+    return out.append(sql, from, std::string::npos);
 }
 
 }  // namespace
@@ -242,6 +266,9 @@ std::string SQLTemplateProcessor::processTemplate(const std::string& templateCon
                                                   const std::string& label) {
     auto compiledTemplate = compileTemplate(templateContent);
     auto renderedTemplate = compiledTemplate.render(ctx).dump();
+    if (!auth.catalog_marker.empty()) {
+        renderedTemplate = SubstituteCatalog(renderedTemplate, auth.catalog_marker, auth.catalog);
+    }
     if (!auth.markers.empty()) {
         // Every auth.* value must land in a plain top-level '...' literal of the
         // RENDERED SQL (see createTemplateContext); only then is it substituted.
@@ -403,7 +430,14 @@ crow::mustache::context SQLTemplateProcessor::createTemplateContext(const Endpoi
 
     // Add cache-related parameters
     if (params.find("cacheCatalog") != params.end()) {
-        ctx["cache"]["catalog"] = params["cacheCatalog"];
+        const std::string catalog = params["cacheCatalog"];
+        ctx["cache"]["catalog"] = catalog;
+        // Not for a DuckLake alias: the user chose it to be written as it is.
+        if (auth != nullptr && !config_manager->usesDuckLake() && duckdb::KeywordHelper::RequiresQuotes(catalog)) {
+            auth->catalog = catalog;
+            auth->catalog_marker = NewAuthMarkerPrefix();
+            ctx["cache"]["catalog"] = auth->catalog_marker;
+        }
         params.erase("cacheCatalog");
     }
 

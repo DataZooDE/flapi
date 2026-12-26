@@ -28,6 +28,8 @@ module "flapi" {
 
 > **Note:** Fly.io Machines run immutable container images. Pass a custom `flapi_image` with your config baked in (see `deploy/one-click/fly/`), use `remote_config_url` (`s3://`, `gs://`, `az://`), or copy config onto the `/data` volume. The `config_dir` input is retained for shared module interface parity.
 
+> **Caches:** set `duckdb.db_path: /data/flapi_cache.db` in your `flapi.yaml` to keep cached endpoints across deployments and restarts. Without it they are in `./flapi_cache.db` inside the container and are built again by every new Machine.
+
 ## Inputs
 
 | Name | Type | Default | Description |

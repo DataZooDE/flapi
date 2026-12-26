@@ -14,7 +14,6 @@ cache:
   schema: sap
   schedule: 5m
   # Full refresh mode (no primary-key or cursor specified)
-  retention:
-    keep-last-snapshots: 5
-    max-snapshot-age: 14d
+  # With `cache.backend: ducklake`, which keeps one snapshot per refresh:
+  # retention: {keep-last-snapshots: 5, max-snapshot-age: 14d}
   template-file: functions_cache.sql

@@ -1,0 +1,7 @@
+# The endpoints flapi loads when template.path is this directory on a web server
+# (examples/cloud-native/flapi-https.yaml): HTTP has no directory listing.
+# Not read for a local directory, S3, GCS or Azure.
+customers/customers-rest.yaml
+customers/customers-mcp-tool.yaml
+customers/customers-mcp-resource.yaml
+customers/customers-mcp-prompt.yaml

@@ -1,4 +1,4 @@
--- /customers/ serves from its DuckLake cache (built by customers_cache.sql).
+-- /customers/ serves from its cache table (built by customers_cache.sql).
 -- customers.sql is the uncached twin used by the customer_lookup MCP tool.
 
 SELECT

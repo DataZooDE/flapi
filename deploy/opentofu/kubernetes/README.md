@@ -29,6 +29,12 @@ module "flapi" {
 
 > **Note:** ConfigMaps are capped at 1 MiB. For large Parquet datasets or DuckLake catalogs, use `remote_config_url` (`s3://`, `gs://`, `az://`) or mount object storage / PVCs.
 
+> **Cached endpoints need a writable path.** Without `duckdb.db_path` flAPI keeps them in
+> `./flapi_cache.db`, and the non-root container cannot write to its working directory `/app`, so it
+> stops at startup and says so. Set `duckdb.db_path: /tmp/flapi_cache.db` in your `flapi.yaml` (`/tmp`
+> is an `emptyDir`: each pod builds its caches when it starts), or use `cache.backend: ducklake` with a
+> Postgres catalog to share one cache between the replicas.
+
 ## Inputs
 
 | Name | Type | Default | Description |

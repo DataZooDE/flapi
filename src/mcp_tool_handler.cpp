@@ -448,6 +448,10 @@ MCPToolExecutionResult MCPToolHandler::executeToolImpl(const MCPToolCallRequest&
             return createErrorResult("The database is busy; retry shortly.",
                                      MCPToolExecutionResult::FailureKind::ExecutionError);
         }
+        if (!config_manager->usesDuckLake() && isTimeTravelWithoutDuckLake(e.what())) {
+            return createErrorResult("This cache keeps no history. " + std::string(kDuckLakeNotEnabled),
+                                     MCPToolExecutionResult::FailureKind::ExecutionError);
+        }
         if (public_tool_error_) {
             std::string shown;
             try {
