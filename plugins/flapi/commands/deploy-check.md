@@ -26,7 +26,7 @@ Work through this list and report each item as PASS / FIX / N/A with evidence:
    sandboxed.
 4. Caches & dashboards: warm-up mode fits the target (`if-empty`/`never` + a prebuilt cache for
    serverless; `always` only if startup time allows); replicas use
-   `ducklake.read-only: true` on a shared catalog; retention is set. If dashboards are
+   `cache.ducklake.read-only: true` on a shared catalog; retention is set. If dashboards are
    configured, verify `dashboards.ui-assets-dir` exists and is included in the image or
    auto-bundled by `flapi pack` (and set `dashboards.public-origin` when served behind a
    public origin).

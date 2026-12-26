@@ -7,7 +7,7 @@ by `SQLTemplateProcessor::createTemplateContext` (`src/sql_template_processor.cp
 
 | Variable | Value |
 |---|---|
-| `{{cache.catalog}}` | `ducklake.alias` (default `cache`) |
+| `{{cache.catalog}}` | `cache.ducklake.alias` (default `cache`) |
 | `{{cache.schema}}` | `cache.schema` (default `cache`) |
 | `{{cache.table}}` | `cache.table` |
 | `{{cache.schedule}}` | `cache.schedule`, if set |

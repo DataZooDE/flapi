@@ -22,7 +22,7 @@ flapi cache refresh -c flapi.yaml --endpoint /orders --full   # drop and rebuild
   `"full": true` with `--full`; a failure has `"status":"failed"` and `"error"`.
   Endpoints sharing a table are refreshed once.
 - It runs the same populate SQL as the server: incremental templates stay
-  incremental, an audit row is written, and a due `ducklake.compaction` runs.
+  incremental, an audit row is written, and a due `cache.ducklake.compaction` runs.
 - `time flapi cache refresh ...` is the simplest end-to-end timing.
 
 ## The DuckDB-file catalog lock
@@ -56,7 +56,7 @@ flapi cache refresh -c flapi.yaml --all        # build ./state/cache.ducklake + 
 - **The catalog stores an ABSOLUTE `data_path`.** Opened from anywhere else, startup
   fails with `DATA_PATH parameter "<new>" does not match existing data path in the
   catalog "<old>"`. Either build at the same absolute path the server will use, or
-  set `ducklake.override-data-path: true` on the server (verified: a catalog built in
+  set `cache.ducklake.override-data-path: true` on the server (verified: a catalog built in
   one directory and copied to another serves after that).
 - Relative `metadata-path` / `data-path` resolve against the **config directory**
   for an unpacked config (also for `flapi cache refresh -c dir/flapi.yaml` run from
@@ -67,7 +67,7 @@ flapi cache refresh -c flapi.yaml --all        # build ./state/cache.ducklake + 
   pack`. `pack` always leaves the configured catalog, its `.wal`, the data path and
   any `*.ducklake` out of the bundle; `--exclude GLOB` drops more.
 
-At runtime set `ducklake.warmup: if-empty` (start serving what is there, build only
+At runtime set `cache.warmup: if-empty` (start serving what is there, build only
 missing tables) or `never` (never build at startup; a missing table answers `503
 cache_not_built` and `/health` says `degraded` with an `unbuilt` list). On a
 scale-to-zero platform `always` repeats the full load on every cold start.
@@ -76,18 +76,19 @@ scale-to-zero platform `always` repeats the full load on every cold start.
 newest snapshot. A shipped catalog older than its schedule is therefore refreshed
 at the first scheduler scan after startup (verified: 5 s after start with
 `schedule: 5s`), on every cold start. On scale-to-zero either set
-`ducklake.scheduler.enabled: false` (an external job refreshes), or use a schedule
+`cache.scheduler.enabled: false` (an external job refreshes), or use a schedule
 longer than the catalog's age at deploy time.
 
 ## Read-only replicas on a shared catalog
 
 ```yaml
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: postgres:dbname=flapi host=10.0.0.5 user=flapi   # PGPASSWORD from the environment
-  data-path: s3://my-bucket/flapi-cache/
-  read-only: true
+cache:
+  backend: ducklake
+  ducklake:
+    alias: cache
+    metadata-path: postgres:dbname=flapi host=10.0.0.5 user=flapi   # PGPASSWORD from the environment
+    data-path: s3://my-bucket/flapi-cache/
+    read-only: true
 ```
 
 - The catalog is attached `READ_ONLY`. Implies `warmup: never`; no scheduled
@@ -102,7 +103,7 @@ ducklake:
 - A replica started before the writer built a table answers 503
   `cache_not_built` only until the writer has built it. It checks again at most
   every 5 s on requests, and on every scheduler scan. `GET /api/v1/_config/project`
-  shows `ducklake.warmup_effective: never`.
+  shows `cache.warmup_effective: never`.
 - Replicas need the **same `connections:` names** as the writer (an endpoint naming
   an unknown connection fails validation: `Connection 'items' not found`), though
   the properties can be placeholders since a replica never runs a populate

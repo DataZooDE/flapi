@@ -449,7 +449,7 @@ export FLAPI_CONFIG_SERVICE_TOKEN="secret-token-12345"
 
 ### Cache Warm-up (`--cache-warmup`, `--no-cache-warmup`)
 
-Overrides `ducklake.warmup` and every endpoint's `cache.warmup` for this run.
+Overrides `cache.warmup` in `flapi.yaml` and in every endpoint file for this run.
 
 | Property | Value |
 |----------|-------|
@@ -459,7 +459,7 @@ Overrides `ducklake.warmup` and every endpoint's `cache.warmup` for this run.
 
 `never` starts the server without running a single populate query, which is what a CI smoke test
 wants: `./flapi -c flapi.yaml --no-cache-warmup` and probe `/health` (it answers `200`, `degraded`, listing
-the unbuilt caches). An invalid value exits with code 1. `ducklake.read-only: true` always means `never`.
+the unbuilt caches). An invalid value exits with code 1. `cache.ducklake.read-only: true` always means `never`.
 
 ### External Access Floor (`--external-access-floor`)
 
@@ -560,7 +560,7 @@ they usually exceed the 16 MiB reserved segment; raise `FLAPI_RESERVED_BUNDLE_MI
 
 **Dashboards and UI assets.** `flapi pack` automatically bundles dashboard definitions in `dashboards/` (as well as any under `template.path`) and, when `dashboards.ui-assets-dir` points outside `--in`, copies those UI assets into the bundle under `ui-assets/` so `ui://` MCP Apps work out of the single executable with no external asset directory.
 
-**Never bundled: the DuckLake catalog.** The configured `ducklake.metadata-path` (and its `.wal`) and
+**Never bundled: the DuckLake catalog.** The configured `cache.ducklake.metadata-path` (and its `.wal`) and
 `data-path`, when they lie inside `--in`, and any `*.ducklake`, `*.ducklake.wal` or `*.ducklake.files`
 are left out. They are runtime state that a bundle never opens. `pack` prints
 `Excluded N file(s) (DuckLake catalog / --exclude), e.g. <path>`.
@@ -681,7 +681,7 @@ Opens DuckDB and the DuckLake catalog read-write, runs each selected cache's pop
 as the server would (same watermark and merge semantics, same retention), prints a JSON summary and
 exits. It opens no port and runs no warm-up, so it fits a Cloud Run Job or an Airflow task right after
 `dbt build`, replacing an always-on writer. Readers attach the same catalog with
-`ducklake.read-only: true`.
+`cache.ducklake.read-only: true`.
 
 ```json
 {"failed":0,"refreshed":[{"endpoint":"/orders","schema":"analytics","table":"orders_cache","status":"ok","rows_affected":3,"duration_ms":192}]}
@@ -691,7 +691,7 @@ Each item carries `duration_ms` and `rows_affected` (the sum over the template's
 statements). `--full` erases the incremental watermark and drops the cache table
 before the template runs, in one transaction, so an append cache is rebuilt
 rather than re-appended; the item then also says `"full": true`. The run also
-compacts the catalog when `ducklake.compaction` is due.
+compacts the catalog when `cache.ducklake.compaction` is due.
 
 If a running server holds the DuckLake catalog (a DuckDB-file catalog is locked
 by the process that has it open), the command prints

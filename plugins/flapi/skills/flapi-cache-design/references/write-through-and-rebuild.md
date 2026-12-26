@@ -23,11 +23,12 @@ connections:
   app:
     init: |
       CREATE TABLE IF NOT EXISTS items (id INTEGER, name VARCHAR);
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: ./cache.ducklake
-  data-path: ./cache_data
+cache:
+  backend: ducklake
+  ducklake:
+    alias: cache
+    metadata-path: ./cache.ducklake
+    data-path: ./cache_data
 ```
 
 ```yaml

@@ -61,11 +61,12 @@ connections:
   customers:
     properties:
       path: './data/customers.parquet'
-ducklake:                      # the cache store, needed by /nation-counts
-  enabled: true
-  alias: cache
-  metadata-path: ./cache.ducklake
-  data-path: ./cache_data
+cache:                      # the cache store, needed by /nation-counts
+  backend: ducklake
+  ducklake:
+    alias: cache
+    metadata-path: ./cache.ducklake
+    data-path: ./cache_data
 log-level: info                # task 1
 log-format: json               # task 1
 tracing:                       # task 3
@@ -278,11 +279,12 @@ connections:
   customers:
     properties:
       path: './data/customers.parquet'
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: ./cache.ducklake
-  data-path: ./cache_data
+cache:
+  backend: ducklake
+  ducklake:
+    alias: cache
+    metadata-path: ./cache.ducklake
+    data-path: ./cache_data
 ```
 
 **`sqls/nation-counts.yaml`**, **`sqls/nation-counts.sql`** and the broken

@@ -4,6 +4,23 @@ All notable changes to flAPI are documented here. Versions follow `vYY.MM.DD` (t
 
 ## Unreleased
 
+### Breaking
+
+- **The top-level `ducklake:` block is now part of a `cache:` block (`#322`).** Everything about caching
+  sits in one place. A configuration that still has the old block does not start; `--validate-config`,
+  `flapi cache refresh` and `flapi pack` refuse it too, and the error lists every key it found with its new
+  name. Only `flapi.yaml` changes: an existing catalog, its snapshots and its audit history carry on.
+
+  | Before | Now |
+  |--------|-----|
+  | `ducklake.enabled: true` | `cache.backend: ducklake` |
+  | `ducklake.enabled: false` | remove the block |
+  | `ducklake.warmup` | `cache.warmup` |
+  | `ducklake.scheduler` | `cache.scheduler` |
+  | `ducklake.<any other key>` | `cache.ducklake.<the same key>` |
+
+  `GET /api/v1/_config/project` shows the same shape (`cache` instead of `ducklake`).
+
 ### Fixed
 
 - **The dashboard SVG fallback can hide `redact-columns`.** `anofox_render_dashboard_svg` runs the

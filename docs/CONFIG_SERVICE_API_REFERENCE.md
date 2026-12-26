@@ -147,8 +147,9 @@ Authorization: Bearer <token>
   "template-path": "/srv/api/sqls",
   "connections": {"customers": {"init": "...", "properties": {"path": "./data/customers.parquet"}}},
   "auth": {"enabled": false},
-  "ducklake": {"enabled": true, "alias": "cache", "metadata-path": "postgres:dbname=lake host=db password=<redacted>",
-               "warmup": "always", "warmup_effective": "always", "read-only": false},
+  "cache": {"backend": "ducklake", "warmup": "always", "warmup_effective": "always",
+            "ducklake": {"alias": "cache", "metadata-path": "postgres:dbname=lake host=db password=<redacted>",
+                         "data-path": "s3://lake/cache/", "read-only": false}},
   "bundled": false
 }
 ```
@@ -937,7 +938,7 @@ Content-Type: application/json
 }
 ```
 
-On a read-only replica (`ducklake.read-only: true`) this answers `409 read_only_cache` ("the populate
+On a read-only replica (`cache.ducklake.read-only: true`) this answers `409 read_only_cache` ("the populate
 template belongs to the writer; edit it there"). A replica shares the populate SQL with the writer.
 
 **CLI:** `flapii cache update-template /customers -f cache.sql`
@@ -1007,7 +1008,7 @@ Errors are JSON `{"error": ..., "reason": ...}`:
 | `200` | refreshed, or already running |
 | `400` | cache not enabled (`"error": "Cache is not enabled for this endpoint"`), or the refresh failed (`"error": "Cache refresh failed"`, `"reason"`: the error) |
 | `404` | unknown endpoint (`"error": "Endpoint not found"`) |
-| `409` | `ducklake.read-only: true`: `{"error":"read_only_cache","message":"... refresh it from the writer, e.g. `flapi cache refresh`"}` |
+| `409` | `cache.ducklake.read-only: true`: `{"error":"read_only_cache","message":"... refresh it from the writer, e.g. `flapi cache refresh`"}` |
 | `503` | `database_invalidated`: the DuckDB database was invalidated by an internal error; restart flapi |
 
 The `/cache/*` routes (`cache`, `cache/template`, `cache/refresh`, `cache/gc`, `cache/audit`) count only
@@ -1024,7 +1025,7 @@ refresh is one `schedule` later.
 
 #### POST /api/v1/_config/endpoints/{slug}/cache/gc
 
-Apply the cache's retention policy now (`cache.retention`, else `ducklake.retention`): expire the
+Apply the cache's retention policy now (`cache.retention`, else `cache.ducklake.retention`): expire the
 snapshots it allows, then delete the files no snapshot references any more. Only this table's snapshots
 are expired, including those of earlier incarnations (each CTAS full refresh and `--full` rebuild gives
 the table a new id). A file stays on disk while any retained snapshot can still see it, including another
@@ -1048,14 +1049,14 @@ Authorization: Bearer <token>
 ```
 
 `status` is `expired`, `nothing_to_expire`, `no_policy` or `error`. `no_policy` has the message
-`no retention policy configured; nothing expired (set cache.retention or ducklake.retention)`.
+`no retention policy configured; nothing expired (set the endpoint's cache.retention or cache.ducklake.retention in flapi.yaml)`.
 `bytes_freed` is the size of the data and delete files the expiry released.
 `warning` is present when snapshots beyond the policy are shared with another table and were kept
 (expiring them would discard that table's data too).
 `pinned_by` and `pinned_bytes` are present when files this table no longer needs (an old incarnation's, or
 superseded by a later refresh) are still on disk because ANOTHER table's retained snapshot can see them: one
 `pinned_by` entry per such endpoint, e.g. `"/orders (main.orders_cache: 3 snapshot(s) kept by no retention
-policy; set cache.retention or ducklake.retention)"`, and `pinned_bytes` is the size of those files. The
+policy; set the endpoint's cache.retention or cache.ducklake.retention in flapi.yaml)"`, and `pinned_bytes` is the size of those files. The
 status stays `nothing_to_expire` (nothing of THIS table was left to expire); the files go when that table's
 retention expires its snapshots. Without them the answer read `nothing_to_expire` / 0 bytes while the disk
 still held the old files.
@@ -1064,7 +1065,7 @@ still held the old files.
 |--------|------|
 | `200` | `expired`, `nothing_to_expire`, `no_policy` |
 | `404` | unknown endpoint |
-| `409` | `ducklake.read-only: true` (`read_only_cache`: "snapshots are expired by the writer: ...") |
+| `409` | `cache.ducklake.read-only: true` (`read_only_cache`: "snapshots are expired by the writer: ...") |
 | `500` | `status: "error"`; the expiry failed (the audit row has the scrubbed error) |
 
 **CLI:** `flapii cache gc /customers`
@@ -1115,7 +1116,7 @@ An endpoint without a retention policy is named with `no retention policy`.
 
 Run DuckLake compaction now: merge adjacent small files, rewrite delete-heavy files
 (`compaction.delete-threshold`), and delete the files they replaced. The scheduled job
-(`ducklake.compaction.schedule`) does the same for the whole catalog. This route runs whether or not
+(`cache.ducklake.compaction.schedule`) does the same for the whole catalog. This route runs whether or not
 `compaction.enabled` is set.
 
 ```http

@@ -28,3 +28,6 @@ flAPI sends no `list_changed`	flAPI sends notifications/{tools,resources,prompts
 REST requests always log `-1`	REST audit lines and spans record row_count / db.response.returned_rows
 X-Forwarded-For is not read	X-Forwarded-For is honored from http.trusted-proxies when configured
 POST cannot serve a plain	POST/PUT/PATCH/DELETE can serve a plain SELECT read via operation: {type: Read}
+re:(?<![\w./-])ducklake\.(enabled|alias|metadata-path|data-path|override-data-path|data-inlining-row-limit|read-only|retention|compaction)\b	the top-level ducklake: block is gone; use cache.backend: ducklake and cache.ducklake.*
+re:(?<![\w./-])ducklake\.(warmup|scheduler)\b	the top-level ducklake: block is gone; use cache.warmup and cache.scheduler.*
+re:^ducklake:	the top-level ducklake: block stops startup; nest it as cache.ducklake with cache.backend: ducklake
