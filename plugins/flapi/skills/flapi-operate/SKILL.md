@@ -183,11 +183,12 @@ connections:
       INSTALL sqlite;
       LOAD sqlite;
       ATTACH IF NOT EXISTS './data/northwind.sqlite' AS nw (TYPE sqlite, READ_ONLY);
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: ./cache.ducklake
-  data-path: ./cache_data
+cache:
+  backend: ducklake
+  ducklake:
+    alias: cache
+    metadata-path: ./cache.ducklake
+    data-path: ./cache_data
 log-level: info            # debug | info | warning (or warn) | error
 log-format: json           # one JSON object per line, with request_id
 log-http-requests: false   # true (debugging only): one line per DuckDB S3/GCS/HTTP request
@@ -288,7 +289,7 @@ flapi -c flapi.yaml --cache-warmup if-empty   # always | if-empty | never (env F
 
 Over MCP: `flapi_refresh_cache`, `flapi_get_cache_audit`, `flapi_run_cache_gc`,
 `flapi_get_cache_status` (each takes `path`). On a read-only replica
-(`ducklake.read-only: true`) refresh, GC, cache config/template updates and drop-table
+(`cache.ducklake.read-only: true`) refresh, GC, cache config/template updates and drop-table
 return 409 `read_only_cache`. Compaction history: `GET /api/v1/_config/cache/audit?sync_type=compaction`. Designing and
 tuning caches: `flapi-cache-design`, `flapi-cache-tuning`.
 

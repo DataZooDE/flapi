@@ -134,6 +134,8 @@ std::shared_ptr<ConfigManager> initializeConfig(const std::string& config_file,
     config_manager->setOpenAuditSink(open_audit_sink);
     try {
         config_manager->loadConfig();
+    } catch (const RemovedDuckLakeBlockError&) {
+        throw;
     } catch (const std::exception& e) {
         throw std::runtime_error("Error while loading configuration, Details: " + std::string(e.what()));
     }
@@ -944,8 +946,16 @@ int main(int argc, char* argv[])
                             opts.extra_ui_assets_dir = ui_canon;
                         }
                     }
-                } catch (const std::exception&) {
-                    // Validation (above) reports a broken config; the defaults still apply.
+                } catch (const RemovedDuckLakeBlockError& e) {
+                    // Refused even with --skip-validation: the block names a catalog and a data directory
+                    // that this version does not look up, and cached rows would end up in the binary.
+                    std::cerr << "✗ " << e.what() << "\nflapi pack: nothing was packed\n";
+                    return 1;
+                } catch (const std::exception& e) {
+                    // Only reached with --skip-validation; validation (above) refuses it otherwise.
+                    std::cerr << "flapi pack: warning: the configuration does not load, so a DuckLake catalog or "
+                                 "data directory below " << in_dir << " is only left out if --exclude names it: "
+                              << e.what() << "\n";
                 }
                 break;
             }

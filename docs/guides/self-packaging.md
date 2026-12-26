@@ -116,7 +116,7 @@ The same config therefore runs, and `flapi cache refresh`es, from its source tre
 before you pack it. Paths that leave the config directory are refused.
 
 **DuckLake files live outside the bundle.** A bundle is read-only, so
-a relative `ducklake.metadata-path` / `data-path` is created in the
+a relative `cache.ducklake.metadata-path` / `data-path` is created in the
 runtime working directory. A missing parent of `metadata-path` and a
 missing `data-path` are created (a read-only replica refuses to start
 instead). Point both at a persistent, writable location in production.

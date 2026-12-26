@@ -29,11 +29,12 @@ template:
   path: )" << (temp_dir / "templates").string() << R"(
 duckdb:
   default_order: DESC
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: )" << (temp_dir / "metadata.ducklake").string() << R"(
-  data-path: )" << (temp_dir / "cache_data").string() << R"(
+cache:
+  backend: ducklake
+  ducklake:
+    alias: cache
+    metadata-path: )" << (temp_dir / "metadata.ducklake").string() << R"(
+    data-path: )" << (temp_dir / "cache_data").string() << R"(
 connections:
   default:
     init: "SELECT 1;"

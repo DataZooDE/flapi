@@ -147,7 +147,7 @@ Storage and external data access:
 | **RequestHandler** | `src/request_handler.cpp` | HTTP request processing |
 | **RequestValidator** | `src/request_validator.cpp` | Parameter validation |
 | **CacheManager** | `src/cache_manager.cpp` | DuckLake cache operations |
-| **HeartbeatWorker** | `src/heartbeat_worker.cpp` | Background endpoint warm-up (every `heartbeat.worker-interval`, default 60 s) and cache refresh scheduler (on by default; checks every `ducklake.scheduler.scan-interval`, default `min(worker-interval, shortest cache.schedule)`) plus DuckLake compaction on `ducklake.compaction.schedule`; calls `APIServer::warmEndpoint()` / `CacheManager::refreshCache()` directly, never the HTTP router |
+| **HeartbeatWorker** | `src/heartbeat_worker.cpp` | Background endpoint warm-up (every `heartbeat.worker-interval`, default 60 s) and cache refresh scheduler (on by default; checks every `cache.scheduler.scan-interval`, default `min(worker-interval, shortest cache.schedule)`) plus DuckLake compaction on `cache.ducklake.compaction.schedule`; calls `APIServer::warmEndpoint()` / `CacheManager::refreshCache()` directly, never the HTTP router |
 | **MCPRouteHandlers** | `src/mcp_route_handlers.cpp` | MCP JSON-RPC, SSE `listChanged` stream, Tasks, and MCP `2026-07-28` handlers |
 | **MCPToolHandler** | `src/mcp_tool_handler.cpp` | MCP tool execution and response shaping |
 | **MCPSessionManager** | `src/mcp_session_manager.cpp` | Legacy MCP session state and SSE subscriber tracking |

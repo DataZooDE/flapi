@@ -18,6 +18,7 @@ shared layout of a writer and a replica.
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -45,12 +46,13 @@ connections:
   src:
     properties:
       path: ./source.csv
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: ./cache.ducklake
-  data-path: ./cache_data
+cache:
+  backend: ducklake
   warmup: never
+  ducklake:
+    alias: cache
+    metadata-path: ./cache.ducklake
+    data-path: ./cache_data
 rate_limit:
   enabled: false
 """
@@ -388,20 +390,29 @@ def _uptime(server):
 
 
 def test_hook_says_restart_when_flapi_yaml_changed_under_the_server(server):
-    """G2 12(b): a changed ducklake/auth/mcp block needs a restart, not a reload."""
+    """G2 12(b): a changed cache/auth/mcp block needs a restart, not a reload."""
     cfg = os.path.join(server.writer, "flapi.yaml")
     original = open(cfg).read()
     try:
         with open(cfg, "w") as f:
-            f.write(original.replace("ducklake:\n  enabled: true", "ducklake:\n  enabled: false"))
+            f.write(original.replace("  ducklake:\n    alias: cache\n", "  ducklake:\n    alias: lake\n"))
         # The worst case CI hit: an edit within a second of server start must still count.
         started = time.time() - _uptime(server)
         os.utime(cfg, (started + 0.5, started + 0.5))
         code, context, err = run_hook(server, os.path.join(server.sqls, "items.sql"))
         assert code == 0, err
         assert "Restart the server first" in context, context
-        assert "ducklake.enabled is false in flapi.yaml, true on the server" in context, context
+        assert "cache.ducklake.alias is lake in flapi.yaml, cache on the server" in context, context
         assert "hot-reloaded" not in context, context
+
+        # Without the whole block the caches are native, which no line of the file says.
+        start = original.index("cache:\n")
+        block = re.match(r"cache:\n(?:[ \t]+.*\n|\n)*", original[start:]).group(0)
+        with open(cfg, "w") as f:
+            f.write(original.replace(block, ""))
+        code, context, err = run_hook(server, os.path.join(server.sqls, "items.sql"))
+        assert code == 0, err
+        assert "cache.backend is native in flapi.yaml, ducklake on the server" in context, context
     finally:
         with open(cfg, "w") as f:
             f.write(original)
@@ -455,13 +466,14 @@ def test_hook_helpers_time_travel_deletions_and_config_blocks(tmp_path):
     assert sorted(p.name for p in found) == ["gone.yaml", "moved.yaml", "old.yml", "with space.yml"]
 
     cfg = tmp_path / "flapi.yaml"
-    cfg.write_text("project-name: 'my proj'  # c\nducklake:\n  enabled: yes\n  alias: cache\n  retention:\n"
-                   "    keep-last-snapshots: 3\nauth:\n  enabled: '{{env.X}}'\nmcp:\n  enabled: false\n")
+    cfg.write_text("project-name: 'my proj'  # c\ncache:\n  backend: ducklake\n  ducklake:\n    alias: cache\n"
+                   "    read-only: yes\n    retention:\n      keep-last-snapshots: 3\nauth:\n  enabled: '{{env.X}}'\nmcp:\n  enabled: false\n")
     assert hook.project_name(cfg) == "my proj"
-    blocks = hook.top_level_scalars(cfg, ("ducklake", "auth", "mcp"))
-    assert blocks["ducklake"] == {"enabled": "yes", "alias": "cache"}
+    blocks = hook.block_scalars(cfg, ("cache", "cache.ducklake", "auth", "mcp"))
+    assert blocks["cache"] == {"backend": "ducklake"}
+    assert blocks["cache.ducklake"] == {"alias": "cache", "read-only": "yes"}
     assert blocks["mcp"] == {"enabled": "false"}
-    assert hook._scalar(blocks["ducklake"]["enabled"]) == "true"
+    assert hook._scalar(blocks["cache.ducklake"]["read-only"]) == "true"
 
 
 def test_hook_passes_on_overlapping_route_warnings(tmp_path):

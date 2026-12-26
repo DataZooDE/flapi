@@ -23,6 +23,7 @@ import time
 import pytest
 import requests
 
+from cache_dialect import cache_block
 from otel_helpers import flapi_binary, free_port
 from test_cache_catalog_f1 import (AUTH, FULL_ENDPOINT, FULL_POPULATE, MERGE_ENDPOINT, MERGE_POPULATE, SERVE,
                                    TOKEN, parquet_files, write_source, write_tree)
@@ -41,7 +42,11 @@ connection: [src]
 """
 
 
-def config(inline_rows):
+def config(binary, inline_rows):
+    # Each binary gets the block it understands; everything else in the project is the same file.
+    cache = cache_block(binary, warmup="never", ducklake={
+        "alias": "cache", "metadata-path": "./cache.ducklake", "data-path": "./cache_data",
+        "data-inlining-row-limit": inline_rows})
     return f"""\
 project-name: upgrade
 project-description: state written by the previous binary
@@ -55,14 +60,7 @@ connections:
       CREATE TABLE IF NOT EXISTS main.kept AS SELECT 1 AS id, 'written-by-old-binary' AS note;
     properties:
       path: ./source.csv
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: ./cache.ducklake
-  data-path: ./cache_data
-  data-inlining-row-limit: {inline_rows}
-  warmup: never
-rate_limit:
+{cache}rate_limit:
   enabled: false
 """
 
@@ -124,7 +122,7 @@ def root():
 @pytest.mark.skipif(not OLD.exists(), reason=f"no previous binary at {OLD} (set FLAPI_OLD_BINARY)")
 @pytest.mark.parametrize("inline_rows", [0, 10], ids=["files", "inlined"])
 def test_state_written_by_the_previous_binary_keeps_working(root, inline_rows):
-    write_tree(root, config(inline_rows), {
+    write_tree(root, config(OLD, inline_rows), {
         "full.yaml": FULL_ENDPOINT, "full_cache.sql": FULL_POPULATE,
         "merge.yaml": MERGE_ENDPOINT, "merge_cache.sql": MERGE_POPULATE,
         "kept.yaml": KEPT_ENDPOINT, "kept.sql": "SELECT * FROM main.kept",
@@ -141,6 +139,7 @@ def test_state_written_by_the_previous_binary_keeps_working(root, inline_rows):
     finally:
         old.stop()
 
+    pathlib.Path(root, "flapi.yaml").write_text(config(flapi_binary(), inline_rows))
     new = Run(flapi_binary(), root)
     try:
         # what the old binary wrote is served as is, without a refresh

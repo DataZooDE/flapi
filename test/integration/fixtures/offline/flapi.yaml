@@ -8,11 +8,12 @@ template:
   path: ./sqls
 duckdb:
   db_path: ":memory:"
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: /tmp/flapi-offline-cache.ducklake
-  data-path: /tmp/flapi-offline-cache-data/
+cache:
+  backend: ducklake
+  ducklake:
+    alias: cache
+    metadata-path: /tmp/flapi-offline-cache.ducklake
+    data-path: /tmp/flapi-offline-cache-data/
 connections:
   local:
     properties:

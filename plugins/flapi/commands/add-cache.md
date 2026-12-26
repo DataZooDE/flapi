@@ -23,7 +23,7 @@ Use the `flapi-cache-design` skill to choose and write the cache, then
    scheduled run is one schedule after the last refresh, not at boot), warm-up
    mode, and whether writes refresh the cache synchronously
    (`invalidate-on-write`) or after the response (`refresh-on-write`).
-3. Make sure `ducklake:` is enabled in `flapi.yaml` (add a `retention` policy so
+3. Make sure `flapi.yaml` has `cache.backend: ducklake` (add a `retention` policy so
    old snapshots and their files are cleaned up). Write the cache block and the
    populate template (`template-file`; it must write the table, a bare `SELECT`
    is refused), guarding incremental predicates with

@@ -229,8 +229,8 @@ def local_config(block, ducklake=False, mcp=False):
             "connections:\n  inmem:\n    properties:\n      database: ':memory:'\n"
             "rate_limit:\n  enabled: false\n")
     if ducklake:
-        text += ("ducklake:\n  enabled: true\n  alias: cache\n  metadata-path: ./cache.ducklake\n"
-                 "  data-path: ./cache_data\n  warmup: never\n")
+        text += ("cache:\n  backend: ducklake\n  ducklake:\n    alias: cache\n    metadata-path: ./cache.ducklake\n"
+                 "    data-path: ./cache_data\n  warmup: never\n")
     if mcp:
         text += "mcp:\n  enabled: true\n"
     return text + block
@@ -853,8 +853,8 @@ class TestStoredSecrets:
 class TestOneShotCacheRefresh:
     def test_flapi_cache_refresh_applies_the_policy(self, bucket, workdir):
         root, s3_endpoint = bucket
-        remote_bucket(root, "ducklake:\n  enabled: true\n  alias: cache\n  metadata-path: ./cache.ducklake\n"
-                            "  data-path: ./cache_data\n")
+        remote_bucket(root, "cache:\n  backend: ducklake\n  ducklake:\n    alias: cache\n    metadata-path: ./cache.ducklake\n"
+                            "    data-path: ./cache_data\n")
         put(root, "mybucket/sqls/pw.yaml", endpoint("/pw", "pw.sql") +
             "cache:\n  enabled: true\n  table: pw_cache\n  schema: main\n  template-file: pw_populate.sql\n")
         put(root, "mybucket/sqls/pw.sql", "SELECT * FROM {{{cache.catalog}}}.{{{cache.schema}}}.{{{cache.table}}}")

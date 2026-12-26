@@ -68,9 +68,9 @@ def _write_config(tmp, port, ducklake_dir):
             f"http-port: {port}\n"
             "template:\n  path: ./sqls\n"
             "duckdb:\n  access_mode: READ_WRITE\n"
-            "ducklake:\n  enabled: true\n  alias: cache\n"
-            f"  metadata-path: {os.path.join(ducklake_dir, 'meta.ducklake')}\n"
-            f"  data-path: {os.path.join(ducklake_dir, 'data')}\n"
+            "cache:\n  backend: ducklake\n  ducklake:\n    alias: cache\n"
+            f"    metadata-path: {os.path.join(ducklake_dir, 'meta.ducklake')}\n"
+            f"    data-path: {os.path.join(ducklake_dir, 'data')}\n"
             "connections:\n  inmem:\n    properties:\n      database: ':memory:'\n")
     return cfg
 

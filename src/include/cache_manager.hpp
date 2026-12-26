@@ -53,7 +53,7 @@ public:
     std::string renderRefreshTemplate(std::shared_ptr<ConfigManager> config_manager, const EndpointConfig& endpoint,
                                       std::map<std::string, std::string>& params, bool full = false);
     /// The retention policy that applies to a cache: its own `retention` block when it
-    /// sets either key, else the global `ducklake.retention`.
+    /// sets either key, else the global `cache.ducklake.retention`.
     static CacheConfig::RetentionConfig effectiveRetention(std::shared_ptr<ConfigManager> config_manager,
                                                            const CacheConfig& cacheConfig);
     /// The cached endpoints warm-up builds: one per cache table (endpoints sharing a
@@ -90,7 +90,7 @@ public:
                                        const std::string& schema = "", const std::string& table = "");
     /// When compaction last ran, from the audit log.
     std::optional<std::chrono::system_clock::time_point> lastCompactionTime(std::shared_ptr<ConfigManager> config_manager);
-    /// ducklake.compaction is enabled and its schedule has elapsed since the last run.
+    /// cache.ducklake.compaction is enabled and its schedule has elapsed since the last run.
     bool compactionDue(std::shared_ptr<ConfigManager> config_manager, std::chrono::system_clock::time_point now);
 
     /// Shutdown: refuse new refreshes, stop warm-up, and interrupt the populate

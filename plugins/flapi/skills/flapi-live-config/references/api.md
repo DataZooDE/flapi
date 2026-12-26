@@ -20,7 +20,7 @@ marked "open". All exist only when the server runs with `--config-service`.
 | Method and path | Body | Does | flapii |
 |---|---|---|---|
 | `GET /api/v1/_config/health` (open) | | Server, database, endpoint count, Arrow, storage, credentials | `health` |
-| `GET /api/v1/_config/project` | | Project name, description and settings (secrets redacted, including a `password=` in `ducklake.metadata-path`); `ducklake.warmup_effective` is the warm-up that runs (`never` on a replica) | `ping`, `project get`, `config show` |
+| `GET /api/v1/_config/project` | | Project name, description and settings (secrets redacted, including a `password=` in `cache.ducklake.metadata-path`); `cache.warmup_effective` is the warm-up that runs (`never` on a replica) | `ping`, `project get`, `config show` |
 | `PUT /api/v1/_config/project` | | 405 `Allow: GET` (read-only; edit `flapi.yaml`) | |
 | `GET /api/v1/_config/environment-variables` | | Whitelisted env vars and whether they are set | `config env` |
 | `GET /api/v1/_config/filesystem` | | Template directory tree | `config filesystem` |

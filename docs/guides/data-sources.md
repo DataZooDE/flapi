@@ -652,7 +652,7 @@ What it means for data sources:
   downgrade to `full`.
 - **No URL userinfo and no `write_log()` under `restricted`:** any `http://` or
   `https://` URL containing userinfo (`user@host` or `user:pass@host`) in
-  `allowed-directories`, `allowed-paths`, `template.path`, `ducklake.data-path`,
+  `allowed-directories`, `allowed-paths`, `template.path`, `cache.ducklake.data-path`,
   or `--config` is refused at startup and `--validate-config` (without disclosing
   the password). Templates are also blocked from calling `write_log(...)` under
   `restricted`.

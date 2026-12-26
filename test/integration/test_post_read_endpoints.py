@@ -94,11 +94,12 @@ connections:
         (5, 'Headset', 'electronics', 120.00, true);
     properties:
       name: catalog
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: ./cache.ducklake
-  data-path: ./cache_data
+cache:
+  backend: ducklake
+  ducklake:
+    alias: cache
+    metadata-path: ./cache.ducklake
+    data-path: ./cache_data
 mcp:
   enabled: true
 """,

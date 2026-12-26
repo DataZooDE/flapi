@@ -48,9 +48,9 @@ class Project:
                 f"http-port: {self.port}\n"
                 "template:\n  path: ./sqls\n"
                 f"duckdb:\n  db_path: ':memory:'\n{extra_duckdb}"
-                "ducklake:\n  enabled: true\n  alias: cache\n"
-                f"  metadata-path: {self.dir}/cache.ducklake\n"
-                f"  data-path: {self.dir}/cache_data\n"
+                "cache:\n  backend: ducklake\n  ducklake:\n    alias: cache\n"
+                f"    metadata-path: {self.dir}/cache.ducklake\n"
+                f"    data-path: {self.dir}/cache_data\n"
                 "connections:\n  local:\n    properties:\n      path: ./data/cities.csv\n")
         self.config = os.path.join(self.dir, "flapi.yaml")
         self.proc = None

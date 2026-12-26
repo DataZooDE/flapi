@@ -84,12 +84,13 @@ project-description: G1 regressions
 http-port: 8080
 template:
   path: ./sqls
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: ./cache.ducklake
-  data-path: ./cache_data
+cache:
+  backend: ducklake
   warmup: never
+  ducklake:
+    alias: cache
+    metadata-path: ./cache.ducklake
+    data-path: ./cache_data
 connections:
   test:
     properties:

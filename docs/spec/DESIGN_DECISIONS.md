@@ -644,12 +644,12 @@ per-instance cache from BigQuery at boot, for data rebuilt once a day.
 
 **Decision:** Keep the cache as it is, but make every boot-time cost optional:
 
-- `ducklake.warmup: always | if-empty | never` (plus `--cache-warmup`,
-  `FLAPI_CACHE_WARMUP`, and per-endpoint `cache.warmup`). The default stays
+- `cache.warmup: always | if-empty | never` (plus `--cache-warmup`,
+  `FLAPI_CACHE_WARMUP`, and the same key in an endpoint file). The default stays
   `always`. A skipped cache whose table is missing is *unbuilt*: its endpoint
   answers `503 cache_not_built`, and `/health` answers `200 degraded`. A
   probe or smoke test can pass while a monitor still sees the problem.
-- `ducklake.read-only: true` for replicas of a catalog another process
+- `cache.ducklake.read-only: true` for replicas of a catalog another process
   writes. It implies `never`, no scheduled maintenance, and `409` on cache
   mutations.
 - `flapi cache refresh` turns the writer into a job (a Cloud Run Job or an
@@ -687,8 +687,8 @@ reads versioned Parquet in place ([guides/serverless.md](../guides/serverless.md
 ## 12. Configured Means Enforced: Inheriting Auth, Scheduling by Default
 
 **Context:** Several keys were documented, parsed and then read by nothing: a top-level `auth:` block
-protected no endpoint, `auth.roles` was never checked, `ducklake.scheduler` defaulted to off so a
-`cache.schedule` silently never ran, `scheduler.scan-interval` and `ducklake.retention` were ignored.
+protected no endpoint, `auth.roles` was never checked, `cache.scheduler` defaulted to off so a
+`cache.schedule` silently never ran, `scheduler.scan-interval` and `cache.ducklake.retention` were ignored.
 A config that *reads* as protected and scheduled must *be* protected and scheduled.
 
 **Decision:**
@@ -698,11 +698,11 @@ A config that *reads* as protected and scheduled must *be* protected and schedul
   endpoints inherit and how many opt out.
 - `auth.roles` is checked after authentication; failing it is `403`, never `401`, because retrying
   with the same credentials cannot help.
-- The cache scheduler is on by default; `ducklake.scheduler.enabled: false` turns it off with a
+- The cache scheduler is on by default; `cache.scheduler.enabled: false` turns it off with a
   warning. `scan-interval` defaults to the shortest schedule so a `10s` schedule is not silently a
   minute. There is no refresh at boot beyond warm-up: the first scheduled refresh is one schedule
   after the last real one.
-- `ducklake.retention` is the default for caches without their own, again replaced, not merged.
+- `cache.ducklake.retention` is the default for caches without their own, again replaced, not merged.
 - Keys that still do nothing (`field-type`, `server-name`, connection `log-queries`, …) warn at load.
 
 **Tradeoffs:**

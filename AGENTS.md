@@ -751,7 +751,7 @@ cache:
 ```
 
 **Cache Refresh Lifecycle:**
-1. HeartbeatWorker checks `cache.schedule` (the scheduler is on by default; `ducklake.scheduler.enabled: false` opts out). There is no refresh at boot beyond warm-up: a cache is due one `schedule` after its last refresh
+1. HeartbeatWorker checks `cache.schedule` (the scheduler is on by default; `cache.scheduler.enabled: false` opts out). There is no refresh at boot beyond warm-up: a cache is due one `schedule` after its last refresh
 2. On refresh trigger: run the `template-file` **verbatim**, all statements in one transaction (a failure changes nothing)
 3. Full refresh: the template must write the table itself, e.g. `CREATE OR REPLACE TABLE {{cache.catalog}}.{{cache.schema}}.{{cache.table}} AS SELECT ...` (a bare `SELECT` statement is refused before anything runs, and a script that leaves no cache table fails and rolls back)
 4. Incremental: `INSERT INTO ...` (append) or a single-action `MERGE` (merge), behind a `{{^cache.previousSnapshotTimestamp}}` bootstrap that creates the table on the first run
@@ -759,8 +759,8 @@ cache:
 6. Full rebuild on demand: `flapii cache refresh <path> --full` / `?full=true` / `flapi cache refresh --full` drops the table and rebuilds it with the watermark erased
 
 **Materialized Results:**
-- Cache tables live in the DuckLake catalog (`ducklake.metadata-path`), not in `duckdb.db_path`
-- Data is written as Parquet files under `ducklake.data-path`
+- Cache tables live in the DuckLake catalog (`cache.ducklake.metadata-path`), not in `duckdb.db_path`
+- Data is written as Parquet files under `cache.ducklake.data-path`
 - Fast serving from local storage (millisecond latency)
 
 ## Configuration Reference
@@ -1601,7 +1601,7 @@ curl -v "http://localhost:8080/endpoint?id=test"
 **Problem:** Cache data is stale, refresh not triggering
 
 **Causes:**
-- Scheduler opted out (`ducklake.scheduler.enabled: false`; startup warns)
+- Scheduler opted out (`cache.scheduler.enabled: false`; startup warns)
 - Template error in cache populate SQL (a bare `SELECT` is refused: the template must write the table)
 - DuckLake not initialized
 - Cache table doesn't exist

@@ -61,20 +61,21 @@ duckdb:
   db_path: ":memory:"
   max_memory: "2GB"
   threads: "4"
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: ./data/cache.ducklake
-  data-path: ./data/cache
-  retention:
-    keep-last-snapshots: 10
-    max-snapshot-age: 30d
-  compaction:
-    enabled: true
-    schedule: '@daily'
+cache:
+  backend: ducklake
   scheduler:
     enabled: true
     scan-interval: 5m
+  ducklake:
+    alias: cache
+    metadata-path: ./data/cache.ducklake
+    data-path: ./data/cache
+    retention:
+      keep-last-snapshots: 10
+      max-snapshot-age: 30d
+    compaction:
+      enabled: true
+      schedule: '@daily'
 )";
 
         std::string config_file = createTempYamlFile(yaml_content);
@@ -87,7 +88,7 @@ ducklake:
         REQUIRE(mgr.isAuthEnabled() == false);
 
         const auto& ducklake_config = mgr.getDuckLakeConfig();
-        REQUIRE(ducklake_config.enabled);
+        REQUIRE(mgr.usesDuckLake());
         REQUIRE(ducklake_config.alias == "cache");
         REQUIRE(ends_with(ducklake_config.metadata_path, "data/cache.ducklake"));
         REQUIRE(ends_with(ducklake_config.data_path, "data/cache"));
@@ -95,8 +96,8 @@ ducklake:
         REQUIRE(ducklake_config.retention.max_snapshot_age.value() == "30d");
         REQUIRE(ducklake_config.compaction.enabled);
         REQUIRE(ducklake_config.compaction.schedule.value() == "@daily");
-        REQUIRE(ducklake_config.scheduler.enabled);
-        REQUIRE(ducklake_config.scheduler.scan_interval.value() == "5m");
+        REQUIRE(mgr.getGlobalCacheConfig().scheduler.enabled);
+        REQUIRE(mgr.getGlobalCacheConfig().scheduler.scan_interval.value() == "5m");
 
         const auto& connections = mgr.getConnections();
         REQUIRE(connections.size() == 1);

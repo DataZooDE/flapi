@@ -4,8 +4,32 @@ All notable changes to flAPI are documented here. Versions follow `vYY.MM.DD` (t
 
 ## Unreleased
 
+### Breaking
+
+- **The top-level `ducklake:` block is now part of a `cache:` block (`#322`).** Everything about caching
+  sits in one place. A configuration that still has the old block does not start; `--validate-config`,
+  `flapi cache refresh` and `flapi pack` refuse it too, and for a block that was switched on the error
+  lists every key it found with its new name. Only `flapi.yaml` changes: an existing catalog, its snapshots and its audit history carry on.
+
+  | Before | Now |
+  |--------|-----|
+  | `ducklake.enabled: true` | `cache.backend: ducklake` |
+  | `ducklake.enabled: false` | remove the block |
+  | `ducklake.warmup` | `cache.warmup` |
+  | `ducklake.scheduler` | `cache.scheduler` |
+  | `ducklake.<any other key>` | `cache.ducklake.<the same key>` |
+
+  `GET /api/v1/_config/project` shows the same shape (`cache` instead of `ducklake`).
+
 ### Fixed
 
+- **A malformed value in `flapi.yaml` no longer prints the configuration.** A value where a block
+  belongs (`mcp: true`, `template: ./sqls`) stopped the start and wrote the whole file to stdout, with
+  any password that is part of another value, such as a DuckLake `metadata-path`. The error alone is
+  printed now.
+- **`flapi pack --skip-validation` warns when it cannot tell what to leave out.** It reads the DuckLake
+  catalog and data directory from the configuration; when that does not load, they could be bundled
+  without a word.
 - **The dashboard SVG fallback can hide `redact-columns`.** `anofox_render_dashboard_svg` runs the
   panels itself and was not told which columns are redacted. The view it gets now carries them as
   `redact` (always, `[]` when there are none).

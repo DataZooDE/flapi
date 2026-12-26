@@ -111,12 +111,13 @@ connections:
   src:
     properties:
       path: ./source.csv
-ducklake:
-  enabled: true
-  alias: my-lake
-  metadata-path: ./cache.ducklake
-  data-path: ./cache_data
+cache:
+  backend: ducklake
   warmup: never
+  ducklake:
+    alias: my-lake
+    metadata-path: ./cache.ducklake
+    data-path: ./cache_data
 rate_limit:
   enabled: false
 """
@@ -259,12 +260,13 @@ connections:
       INSTALL sqlite;
       LOAD sqlite;
       ATTACH IF NOT EXISTS '{db_path}' AS shop (TYPE sqlite);
-ducklake:
-  enabled: true
-  alias: lake
-  metadata-path: ./cache.ducklake
-  data-path: ./cache_data
+cache:
+  backend: ducklake
   warmup: never
+  ducklake:
+    alias: lake
+    metadata-path: ./cache.ducklake
+    data-path: ./cache_data
 rate_limit:
   enabled: false
 """

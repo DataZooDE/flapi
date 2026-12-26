@@ -2,7 +2,7 @@
 
 Every committed write to a cache table is a DuckLake snapshot. A serving template
 can read an older one with `AT (VERSION => n)` or `AT (TIMESTAMP => ...)`. Retention
-(`cache.retention`, `ducklake.retention`) expires old snapshots, after which they
+(`cache.retention`, `cache.ducklake.retention`) expires old snapshots, after which they
 can no longer be read.
 
 Verified on flAPI with DuckDB 2.0.1 (DuckLake 1.1): a full-refresh cache refreshed five times
@@ -20,11 +20,12 @@ connections:
   items:
     properties:
       path: ./src/items.csv
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: ./cache.ducklake
-  data-path: ./cache_data
+cache:
+  backend: ducklake
+  ducklake:
+    alias: cache
+    metadata-path: ./cache.ducklake
+    data-path: ./cache_data
 ```
 
 ```text

@@ -46,6 +46,7 @@ add_executable(flapi_tests
     https_config_test.cpp
     macho_bundle_test.cpp
     cache_manager_test.cpp
+    cache_config_test.cpp
     cache_warmup_mode_test.cpp
     cache_scheduler_test.cpp
     extension_installer_test.cpp

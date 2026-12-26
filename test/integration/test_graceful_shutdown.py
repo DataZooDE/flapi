@@ -39,9 +39,9 @@ def _write_config(tmp, port):
             "template:\n  path: ./sqls\n"
             "duckdb:\n"
             f"  db_path: {os.path.join(tmp, 'flapi.db')}\n"
-            "ducklake:\n  enabled: true\n  alias: cache\n"
-            f"  metadata-path: {os.path.join(tmp, 'meta.ducklake')}\n"
-            f"  data-path: {os.path.join(tmp, 'data')}\n"
+            "cache:\n  backend: ducklake\n  ducklake:\n    alias: cache\n"
+            f"    metadata-path: {os.path.join(tmp, 'meta.ducklake')}\n"
+            f"    data-path: {os.path.join(tmp, 'data')}\n"
             "connections:\n  inmem:\n    properties:\n      database: ':memory:'\n")
     return path
 

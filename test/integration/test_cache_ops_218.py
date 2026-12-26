@@ -124,12 +124,13 @@ connections:
       ATTACH './source.duckdb' AS src (READ_ONLY);
     properties:
       path: ./source.duckdb
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: ./cache.ducklake
-  data-path: ./cache_data
+cache:
+  backend: ducklake
   warmup: never
+  ducklake:
+    alias: cache
+    metadata-path: ./cache.ducklake
+    data-path: ./cache_data
 rate_limit:
   enabled: false
 """

@@ -268,7 +268,7 @@ def test_a_refresh_by_another_process_is_seen(root, servers):
     os.makedirs(replica_root)
     for name in ("cache_data", "source.csv"):
         os.symlink(os.path.join(root, name), os.path.join(replica_root, name))
-    write_project(replica_root, "  read-only: true",
+    write_project(replica_root, "    read-only: true",
                   metadata=f"sqlite:{os.path.join(root, 'cache.sqlite')}")
     with open(os.path.join(replica_root, "flapi.yaml")) as f:
         text = f.read()

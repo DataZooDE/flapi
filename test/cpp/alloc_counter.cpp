@@ -27,5 +27,14 @@ void* operator new(std::size_t size) {
     if (!p) { throw std::bad_alloc(); }
     return p;
 }
+// The standard library allocates some buffers with the nothrow form (std::stable_sort, for one) and
+// frees them with the plain delete below. Not replaced, that pair would mix two allocators.
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
+    try {
+        return ::operator new(size);
+    } catch (...) {
+        return nullptr;
+    }
+}
 void operator delete(void* p) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t) noexcept { std::free(p); }

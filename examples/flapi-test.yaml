@@ -54,19 +54,20 @@ duckdb:
   max_memory: 2GB
   default_order: DESC
 
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: ./data/cache.ducklake
-  data-path: ./data/cache
-  override-data-path: true
-  retention:
-    keep-last-snapshots: 10
-    max-snapshot-age: 30d
-  compaction:
-    enabled: false  # Disabled for tests
+cache:
+  backend: ducklake
   scheduler:
     enabled: false  # Disabled for tests
+  ducklake:
+    alias: cache
+    metadata-path: ./data/cache.ducklake
+    data-path: ./data/cache
+    override-data-path: true
+    retention:
+      keep-last-snapshots: 10
+      max-snapshot-age: 30d
+    compaction:
+      enabled: false  # Disabled for tests
 
 mcp:
   enabled: true   # served on the HTTP port, at /mcp/jsonrpc

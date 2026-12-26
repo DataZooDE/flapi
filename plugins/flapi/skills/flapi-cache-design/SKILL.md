@@ -95,17 +95,18 @@ timestamp. Bad: a business date a user can edit backwards, a client clock.
 ## Enable DuckLake (flapi.yaml)
 
 ```yaml
-ducklake:
-  enabled: true
-  alias: cache                       # {{cache.catalog}}
-  metadata-path: ./cache.ducklake    # DuckDB-file catalog, or postgres:dbname=... for a fleet
-  data-path: ./cache_data            # Parquet files; s3:// gs:// work
+cache:
+  backend: ducklake
   warmup: always                     # always | if-empty | never
+  ducklake:
+    alias: cache                       # {{cache.catalog}}
+    metadata-path: ./cache.ducklake    # DuckDB-file catalog, or postgres:dbname=... for a fleet
+    data-path: ./cache_data            # Parquet files; s3:// gs:// work
 ```
 
 The scheduler is **on by default**: every `cache.schedule` runs without further
 config. Startup logs `Cache scheduler on: N scheduled cache(s), checked every X s`.
-`ducklake.scheduler.enabled: false` turns it off (with a warning).
+`cache.scheduler.enabled: false` turns it off (with a warning).
 
 ## Full refresh
 
@@ -248,11 +249,12 @@ connections:
   crm:
     properties:
       path: ./src/customers.csv
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: ./cache.ducklake
-  data-path: ./cache_data
+cache:
+  backend: ducklake
+  ducklake:
+    alias: cache
+    metadata-path: ./cache.ducklake
+    data-path: ./cache_data
 ```
 
 ```text
@@ -353,8 +355,8 @@ Details: [references/write-through-and-rebuild.md](references/write-through-and-
 
 | Trigger | How |
 |---|---|
-| Startup warm-up | `ducklake.warmup` / `cache.warmup`: `always` (default, re-run every populate SQL), `if-empty` (only missing tables), `never`. Override per run: `--cache-warmup if-empty`, `--no-cache-warmup`, env `FLAPI_CACHE_WARMUP`. Precedence: `read-only` > flag/env > `cache.warmup` > `ducklake.warmup`. |
-| Schedule | `cache.schedule: 30s / 10m / 6h / 1d`. Checked every `ducklake.scheduler.scan-interval` (default: the shorter of `heartbeat.worker-interval`, 60 s, and the shortest schedule; floor 1 s). Due one schedule after the last real refresh, so not at boot. Endpoints sharing a table share one schedule. |
+| Startup warm-up | `cache.warmup`, in `flapi.yaml` or in one endpoint: `always` (default, re-run every populate SQL), `if-empty` (only missing tables), `never`. Override per run: `--cache-warmup if-empty`, `--no-cache-warmup`, env `FLAPI_CACHE_WARMUP`. Precedence: `read-only` > flag/env > endpoint > `flapi.yaml`. |
+| Schedule | `cache.schedule: 30s / 10m / 6h / 1d`. Checked every `cache.scheduler.scan-interval` (default: the shorter of `heartbeat.worker-interval`, 60 s, and the shortest schedule; floor 1 s). Due one schedule after the last real refresh, so not at boot. Endpoints sharing a table share one schedule. |
 | On demand | `flapii cache refresh <path> [--full]`, `POST /api/v1/_config/endpoints/{slug}/cache/refresh[?full=true]`, MCP config tool `flapi_refresh_cache`. Counts as the last refresh for the schedule. |
 | After a write | `invalidate-on-write` (synchronous) or `refresh-on-write` (after the response) on the write endpoint (below) |
 | Pipeline / CI | `flapi cache refresh -c flapi.yaml --all` or `--endpoint <path>` (repeatable) `[--full]`, no server |
@@ -378,7 +380,7 @@ coalesced). Example: [references/write-through-and-rebuild.md](references/write-
 
 ## Replicas and prebuilt caches
 
-- `ducklake.read-only: true` makes an instance a replica of a catalog another process
+- `cache.ducklake.read-only: true` makes an instance a replica of a catalog another process
   writes: no warm-up, schedule, retention or compaction; cache mutations answer
   `409 read_only_cache`; a table the writer builds later is served within ~5 s.
   Replicas need the writer's `connections:` names and the same endpoint YAMLs.
@@ -394,7 +396,7 @@ coalesced). Example: [references/write-through-and-rebuild.md](references/write-
   audit log keeps the ids of expired snapshots: list the live ones
   ([references/time-travel.md](references/time-travel.md)).
 - `cache.retention.keep-last-snapshots: N` / `max-snapshot-age: 7d` (or global
-  `ducklake.retention` for caches without their own block; no merge) expire this
+  `cache.ducklake.retention` for caches without their own block; no merge) expire this
   table's old snapshots, every incarnation a CTAS or `--full` left included,
   **after every refresh**, then delete the unreferenced files. Verified in the
   default schema `cache` and across `--full`: five CTAS refreshes under
@@ -415,7 +417,7 @@ coalesced). Example: [references/write-through-and-rebuild.md](references/write-
   ATTACH alias: an attach is process-wide.
 - The audit row's `full` says the refresh loaded the whole source (`--full`, full mode,
   or the first incremental build).
-- `ducklake.compaction: {enabled: true, schedule: 1d}` (interval or `@daily` etc.,
+- `cache.ducklake.compaction: {enabled: true, schedule: 1d}` (interval or `@daily` etc.,
   not cron) merges small files once per catalog; audit `sync_type` `compaction`
   (`GET /api/v1/_config/cache/audit?sync_type=compaction`). `delete-threshold`
   (≈ refreshes between compactions × delta share, e.g. `0.05`) rewrites files with
@@ -448,7 +450,7 @@ flapii cache audit /customers -o table      # mode, status, duration_ms, rows, s
 1. Inspect the source: row count, append-only or mutable, deletes (flag or hard),
    the cursor column and its type, the key, how late rows can arrive.
 2. Pick the mode from the tables above; declare `cursor` / `primary-key` to match.
-3. Enable `ducklake:` (the scheduler is on by default).
+3. Set `cache.backend: ducklake` in `flapi.yaml` (the scheduler is on by default).
 4. Write the populate SQL with the `{{^...}}` CTAS bootstrap and the guarded delta
    branch; write the serving template against `{{cache.catalog}}.{{cache.schema}}.{{cache.table}}`.
 5. `flapi -c flapi.yaml --validate-config`, then start with `--config-service`.

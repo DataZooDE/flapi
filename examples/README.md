@@ -385,17 +385,18 @@ cache:
 ### DuckLake in flapi.yaml
 
 ```yaml
-ducklake:
-  enabled: true
-  alias: cache                    # Access as cache.schema.table
-  metadata-path: ./data/cache.ducklake
-  data-path: ./data/cache
-  retention:
-    keep-last-snapshots: 10
-    max-snapshot-age: 30d
+cache:
+  backend: ducklake
   scheduler:
     enabled: true                 # the default
     scan-interval: 5m             # Check for refresh every 5 minutes
+  ducklake:
+    alias: cache                    # Access as cache.schema.table
+    metadata-path: ./data/cache.ducklake
+    data-path: ./data/cache
+    retention:
+      keep-last-snapshots: 10
+      max-snapshot-age: 30d
 ```
 
 **Note:** The publicis example requires BigQuery access. The pattern works the same with any data source.
@@ -526,7 +527,7 @@ To activate these examples, rename the file (remove `.inactive`) and ensure the 
 |---------|---------|
 | `connections` | Define data sources (databases, files, APIs) |
 | `duckdb` | DuckDB engine settings (memory, threads) |
-| `ducklake` | Cache configuration and scheduling |
+| `cache` | Where endpoint caches are stored, warm-up and scheduling |
 | `mcp` | MCP server settings |
 | `template.path` | Where to find endpoint configs |
 

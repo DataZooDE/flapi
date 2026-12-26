@@ -43,8 +43,8 @@ class _Server:
            "connections:\n  inmem:\n    properties:\n      database: ':memory:'\n"
            f"      csv: '{self.src}'\n"
            f"heartbeat:\n  enabled: true\n  worker-interval: {worker_interval}\n"
-           "ducklake:\n  enabled: true\n  alias: cache\n  metadata-path: ./cache.ducklake\n"
-           "  data-path: ./cache\n  scheduler:\n    enabled: true\n")
+           "cache:\n  backend: ducklake\n  ducklake:\n    alias: cache\n    metadata-path: ./cache.ducklake\n"
+           "    data-path: ./cache\n  scheduler:\n    enabled: true\n")
         _w(self.tmp, "sqls/c.yaml",
            "url-path: /c\nmethod: GET\ntemplate-source: c.sql\nconnection: [inmem]\n"
            f"cache:\n  enabled: true\n  table: c_cache\n  schedule: {schedule}\n"
@@ -217,11 +217,11 @@ class TestWriteEndpointCacheRequiresTemplateFile:
            "      CREATE TABLE IF NOT EXISTS app.items (id INTEGER, name VARCHAR);\n"
            "    properties:\n"
            "      name: app\n"
-           "ducklake:\n"
-           "  enabled: true\n"
-           "  alias: cache\n"
-           "  metadata-path: ./cache.ducklake\n"
-           "  data-path: ./cache_data\n")
+           "cache:\n"
+           "  backend: ducklake\n  ducklake:\n"
+           "    alias: cache\n"
+           "    metadata-path: ./cache.ducklake\n"
+           "    data-path: ./cache_data\n")
 
         cache_block = (
             "cache:\n"

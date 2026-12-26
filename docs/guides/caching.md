@@ -26,7 +26,7 @@ The five-minute cache in section 1 is fine on a laptop. Before you deploy one:
 - **Pick a topology:** one instance; one cache per instance (N replicas cost N
   times the warehouse queries and run N schedulers); or one writer with
   read-only replicas ([section 7](#7-run-it-in-production), [Serverless](./serverless.md)).
-- **Put `ducklake.data-path` (and a file catalog) on a persistent disk**, or
+- **Put `cache.ducklake.data-path` (and a file catalog) on a persistent disk**, or
   every restart rebuilds from the source.
 - **Monitor staleness:** a cache whose refreshes fail still answers `200`
   ([section 7](#monitoring)).
@@ -63,14 +63,15 @@ connections:
   targets:                          # used in section 5
     properties:
       path: ./src/targets.csv
-ducklake:
-  enabled: true
-  alias: cache                      # the catalog name: {{cache.catalog}}
-  metadata-path: ./cache.ducklake   # the catalog (a DuckDB file here)
-  data-path: ./cache_data           # a directory for the Parquet data files
+cache:
+  backend: ducklake
+  ducklake:
+    alias: cache                      # the catalog name: {{cache.catalog}}
+    metadata-path: ./cache.ducklake   # the catalog (a DuckDB file here)
+    data-path: ./cache_data           # a directory for the Parquet data files
 ```
 
-A cache table's full name has three parts: the catalog (`ducklake.alias`,
+A cache table's full name has three parts: the catalog (`cache.ducklake.alias`,
 here `cache`), a schema (`cache.schema`, default `cache`) and the table
 (`cache.table`). The table below is therefore `cache.cache.segments_cache`.
 Templates spell it `{{cache.catalog}}.{{cache.schema}}.{{cache.table}}`.
@@ -191,7 +192,7 @@ That is a working cache. The rest of this guide deepens it one step at a time.
 
 | Trigger | What happens |
 |---|---|
-| **Startup** | Caches are warmed: `ducklake.warmup` (or per cache `cache.warmup`) `always` (default) re-runs every populate template, `if-empty` builds only tables that do not exist yet, `never` builds none. |
+| **Startup** | Caches are warmed: `cache.warmup` in `flapi.yaml` (or in one endpoint's `cache:` block, which wins) `always` (default) re-runs every populate template, `if-empty` builds only tables that do not exist yet, `never` builds none. |
 | **Schedule** | `cache.schedule` (`30s`, `5m`, `6h`, `1d`). The first scheduled refresh comes one `schedule` after the last real refresh, not at boot. |
 | **On demand** | `flapii cache refresh <path>`, with `--full` to rebuild from scratch. |
 | **After a write** | `invalidate-on-write` / `refresh-on-write` on a write endpoint, see [section 4](#4-writes-that-keep-the-cache-fresh). |
@@ -230,11 +231,11 @@ the same table share one warm-up.
 
 ### On a schedule
 
-The scheduler is **on by default** (`ducklake.scheduler.enabled: false` opts
+The scheduler is **on by default** (`cache.scheduler.enabled: false` opts
 out; startup then warns). It runs per cache table: a cache is due one
 `schedule` after its last real refresh (this run's warm-up, else the table's
 newest snapshot, else process start), and manual refreshes count. Due caches
-are looked for every `ducklake.scheduler.scan-interval`, which defaults to
+are looked for every `cache.scheduler.scan-interval`, which defaults to
 min(`heartbeat.worker-interval` (60 s by default), the shortest
 `cache.schedule`). `cache.schedule` must be `<number>[s|m|h|d]`; anything else
 stops startup.
@@ -289,7 +290,7 @@ snapshot id:
 ```
 
 Run it after the upstream build; replicas then attach the same catalog with
-`ducklake.read-only: true` ([serverless.md](./serverless.md)). With a
+`cache.ducklake.read-only: true` ([serverless.md](./serverless.md)). With a
 DuckDB-file catalog it fails (exit `1`) while a server holds the file open:
 `a running flapi holds the DuckLake catalog lock; refresh through the server`.
 
@@ -356,11 +357,12 @@ connections:
       INSTALL sqlite;
       LOAD sqlite;
       ATTACH IF NOT EXISTS './data/northwind.sqlite' AS nw (TYPE sqlite, READ_ONLY);
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: ./cache.ducklake
-  data-path: ./cache_data
+cache:
+  backend: ducklake
+  ducklake:
+    alias: cache
+    metadata-path: ./cache.ducklake
+    data-path: ./cache_data
 ```
 
 The order id is the cursor:
@@ -445,11 +447,12 @@ connections:
   crm:
     properties:
       path: ./src/customers.csv
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: ./cache.ducklake
-  data-path: ./cache_data
+cache:
+  backend: ducklake
+  ducklake:
+    alias: cache
+    metadata-path: ./cache.ducklake
+    data-path: ./cache_data
 ```
 
 The extract, `src/customers.csv`:
@@ -676,11 +679,12 @@ connections:
   app:
     init: |
       CREATE TABLE IF NOT EXISTS items (id INTEGER, name VARCHAR);
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: ./cache.ducklake
-  data-path: ./cache_data
+cache:
+  backend: ducklake
+  ducklake:
+    alias: cache
+    metadata-path: ./cache.ducklake
+    data-path: ./cache_data
 ```
 
 The reading endpoint:
@@ -929,10 +933,12 @@ Without a policy, snapshots and their files accumulate. Set one per cache
 (`cache.retention`, as above) or once for every cache without its own block:
 
 ```yaml
-ducklake:
-  retention:
-    keep-last-snapshots: 10
-    max-snapshot-age: 14d
+cache:
+  backend: ducklake
+  ducklake:
+    retention:
+      keep-last-snapshots: 10
+      max-snapshot-age: 14d
 ```
 
 An endpoint's `retention:` block replaces the global one as a whole. Retention
@@ -947,7 +953,7 @@ flapii cache gc /targets     # {status, expired_snapshots, files_deleted, bytes_
 
 `"status": "no_policy"` means the cache has no retention. When another table's
 snapshots still pin the files, the answer says which (details:
-[CONFIG_REFERENCE §2.5](../CONFIG_REFERENCE.md#25-ducklake-configuration)).
+[CONFIG_REFERENCE §2.5](../CONFIG_REFERENCE.md#25-cache-configuration)).
 
 ---
 
@@ -977,14 +983,14 @@ What usually makes a refresh shorter, biggest win first:
 3. **Select only the columns you serve.**
 4. **Fit the schedule to the duration.** Overlapping refreshes of the same table
    are skipped, not queued.
-5. **Keep small deltas cheap.** `ducklake.data-inlining-row-limit` (a few
-   thousand rows) keeps small inserts in the catalog, and `ducklake.compaction`
+5. **Keep small deltas cheap.** `cache.ducklake.data-inlining-row-limit` (a few
+   thousand rows) keeps small inserts in the catalog, and `cache.ducklake.compaction`
    (`enabled: true` plus a `schedule` such as `@daily`) merges small files;
    `flapii cache compact` runs it now.
 6. **Watch merge-mode creep.** Every update or delete writes a delete file that
    readers apply, so merge refreshes slow down over time. Compact (set
-   `ducklake.compaction.delete-threshold`, see
-   [CONFIG_REFERENCE §2.5](../CONFIG_REFERENCE.md#25-ducklake-configuration)) or
+   `cache.ducklake.compaction.delete-threshold`, see
+   [CONFIG_REFERENCE §2.5](../CONFIG_REFERENCE.md#25-cache-configuration)) or
    rebuild now and then with `--full`.
 7. **Bound snapshot growth** with retention ([section 5](#retention-and-gc)).
 
@@ -1001,7 +1007,7 @@ walks through this loop with before/after numbers.
 |---|---|---|
 | **One instance** | one populate per schedule | simplest; a restart is a gap |
 | **One cache per instance** (N replicas, each its own catalog) | N times the populates; N schedulers | no coordination, N times the bill |
-| **One writer, read-only replicas** (`ducklake.read-only: true`) | one populate per schedule | needs a shared catalog (Postgres/SQLite/MySQL, or a DuckDB file built offline): [Serverless](./serverless.md) |
+| **One writer, read-only replicas** (`cache.ducklake.read-only: true`) | one populate per schedule | needs a shared catalog (Postgres/SQLite/MySQL, or a DuckDB file built offline): [Serverless](./serverless.md) |
 
 A rough sizing:
 
@@ -1097,4 +1103,4 @@ cache_table_in_use` while an endpoint still names it).
 
 - [spec/components/caching.md](../spec/components/caching.md): CacheManager, HeartbeatWorker, snapshots and time travel
 - [spec/DESIGN_DECISIONS.md § 5](../spec/DESIGN_DECISIONS.md): why DuckLake
-- [CONFIG_REFERENCE §2.5](../CONFIG_REFERENCE.md#25-ducklake-configuration): DuckLake, warm-up, scheduler, retention and compaction keys
+- [CONFIG_REFERENCE §2.5](../CONFIG_REFERENCE.md#25-cache-configuration): DuckLake, warm-up, scheduler, retention and compaction keys

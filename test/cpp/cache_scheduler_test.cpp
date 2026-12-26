@@ -115,11 +115,12 @@ project-description: Scheduler test
 http-port: 8080
 template:
   path: ./sqls
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: ./cache.ducklake
-  data-path: ./cache_data
+cache:
+  backend: ducklake
+  ducklake:
+    alias: cache
+    metadata-path: ./cache.ducklake
+    data-path: ./cache_data
 )" + extra + R"(
 connections:
   test:
@@ -191,7 +192,7 @@ TEST_CASE("The cache scheduler is on unless the config opts out", "[config_manag
     SECTION("no scheduler block: on") {
         TempTestConfig temp(ducklakeConfig(""), "sched_default");
         auto cm = temp.createConfigManager();
-        const auto& dl = cm->getDuckLakeConfig();
+        const auto& dl = cm->getGlobalCacheConfig();
         REQUIRE(dl.scheduler.enabled);
         REQUIRE_FALSE(dl.scheduler.enabled_explicit);
         REQUIRE(HeartbeatWorker::ShouldRunCacheMaintenance(dl));
@@ -199,14 +200,14 @@ TEST_CASE("The cache scheduler is on unless the config opts out", "[config_manag
     SECTION("a block without `enabled`: on") {
         TempTestConfig temp(ducklakeConfig("  scheduler:\n    scan-interval: 5s\n"), "sched_block");
         auto cm = temp.createConfigManager();
-        const auto& dl = cm->getDuckLakeConfig();
+        const auto& dl = cm->getGlobalCacheConfig();
         REQUIRE(dl.scheduler.enabled);
         REQUIRE(dl.scheduler.scan_interval.value() == "5s");
     }
     SECTION("explicit `enabled: false`: off") {
         TempTestConfig temp(ducklakeConfig("  scheduler:\n    enabled: false\n"), "sched_off");
         auto cm = temp.createConfigManager();
-        const auto& dl = cm->getDuckLakeConfig();
+        const auto& dl = cm->getGlobalCacheConfig();
         REQUIRE_FALSE(dl.scheduler.enabled);
         REQUIRE(dl.scheduler.enabled_explicit);
         REQUIRE_FALSE(HeartbeatWorker::ShouldRunCacheMaintenance(dl));
@@ -216,7 +217,7 @@ TEST_CASE("The cache scheduler is on unless the config opts out", "[config_manag
         REQUIRE_THROWS_AS(temp.createConfigManager(), ConfigurationError);
     }
     SECTION("an invalid compaction schedule is refused at load") {
-        TempTestConfig temp(ducklakeConfig("  compaction:\n    enabled: true\n    schedule: '0 3 * * *'\n"),
+        TempTestConfig temp(ducklakeConfig("    compaction:\n      enabled: true\n      schedule: '0 3 * * *'\n"),
                             "sched_bad_compaction");
         REQUIRE_THROWS_AS(temp.createConfigManager(), ConfigurationError);
     }
@@ -234,27 +235,27 @@ TEST_CASE("heartbeat.worker-interval has one default", "[config_manager][schedul
 }
 
 TEST_CASE("CacheScanInterval honours scan-interval, else the shortest schedule", "[heartbeat][scheduler]") {
-    DuckLakeConfig ducklake;
-    ducklake.enabled = true;
+    GlobalCacheConfig cache;
+    cache.backend = CacheBackend::DuckLake;
     GlobalHeartbeatConfig heartbeat;   // 60 s
     std::vector<EndpointConfig> endpoints;
 
-    REQUIRE(HeartbeatWorker::CacheScanInterval(ducklake, heartbeat, endpoints) == std::chrono::seconds(60));
+    REQUIRE(HeartbeatWorker::CacheScanInterval(cache, heartbeat, endpoints) == std::chrono::seconds(60));
 
     auto fast = cachedEndpoint("fast");
     fast.cache.schedule = "10s";
     auto slow = cachedEndpoint("slow");
     slow.cache.schedule = "6h";
     endpoints = {slow, fast};
-    REQUIRE(HeartbeatWorker::CacheScanInterval(ducklake, heartbeat, endpoints) == std::chrono::seconds(10));
+    REQUIRE(HeartbeatWorker::CacheScanInterval(cache, heartbeat, endpoints) == std::chrono::seconds(10));
 
-    ducklake.scheduler.scan_interval = "2s";
-    REQUIRE(HeartbeatWorker::CacheScanInterval(ducklake, heartbeat, endpoints) == std::chrono::seconds(2));
+    cache.scheduler.scan_interval = "2s";
+    REQUIRE(HeartbeatWorker::CacheScanInterval(cache, heartbeat, endpoints) == std::chrono::seconds(2));
 
     // A disabled cache's schedule does not set the cadence.
-    ducklake.scheduler.scan_interval.reset();
+    cache.scheduler.scan_interval.reset();
     endpoints[1].cache.enabled = false;
-    REQUIRE(HeartbeatWorker::CacheScanInterval(ducklake, heartbeat, endpoints) == std::chrono::seconds(60));
+    REQUIRE(HeartbeatWorker::CacheScanInterval(cache, heartbeat, endpoints) == std::chrono::seconds(60));
 }
 
 TEST_CASE("RefreshDue counts from the last real refresh", "[heartbeat][scheduler]") {
@@ -264,8 +265,8 @@ TEST_CASE("RefreshDue counts from the last real refresh", "[heartbeat][scheduler
     REQUIRE(HeartbeatWorker::RefreshDue(now - std::chrono::seconds(60), std::chrono::seconds(60), now));
 }
 
-TEST_CASE("Global ducklake.retention is the default for caches without their own", "[cache_manager][retention]") {
-    TempTestConfig temp(ducklakeConfig("  retention:\n    keep-last-snapshots: 2\n"), "retention_global");
+TEST_CASE("Global cache.ducklake.retention is the default for caches without their own", "[cache_manager][retention]") {
+    TempTestConfig temp(ducklakeConfig("    retention:\n      keep-last-snapshots: 2\n"), "retention_global");
     writeCached(temp, "orders", "orders");
     auto cm = temp.createConfigManager();
     auto adapter = std::make_shared<SchedulerCacheAdapter>();
@@ -396,7 +397,7 @@ TEST_CASE("Shutdown interrupts a running refresh and refuses new ones", "[cache_
 }
 
 TEST_CASE("Compaction runs once per catalog and is audited", "[cache_manager][compaction]") {
-    TempTestConfig temp(ducklakeConfig("  compaction:\n    enabled: true\n    schedule: '@daily'\n"), "compaction_once");
+    TempTestConfig temp(ducklakeConfig("    compaction:\n      enabled: true\n      schedule: '@daily'\n"), "compaction_once");
     writeCached(temp, "a", "a_cache");
     writeCached(temp, "b", "b_cache");
     auto cm = temp.createConfigManager();

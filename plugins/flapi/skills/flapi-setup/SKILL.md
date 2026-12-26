@@ -275,7 +275,7 @@ duckdb:
   default-extensions: [httpfs, parquet, json]   # default: httpfs ducklake fts json postgres sqlite parquet
 ```
 
-Every key, with its default and its gotcha (including `ducklake`, `heartbeat`,
+Every key, with its default and its gotcha (including `cache`, `heartbeat`,
 `enforce-https`, `rate_limit`, `auth`, `audit`, `tracing` and `telemetry`), is in
 [references/flapi-yaml.md](references/flapi-yaml.md).
 

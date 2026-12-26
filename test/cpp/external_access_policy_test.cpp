@@ -133,8 +133,8 @@ TEST_CASE("duckdb-hardening refuses an unknown mode or key", "[external_access][
 }
 
 TEST_CASE("The allow list covers the config dir, templates and the DuckLake data path", "[external_access]") {
-    TempTestConfig config(ConfigWith("ducklake:\n  enabled: true\n  alias: cache\n"
-                                     "  metadata-path: ./meta.ducklake\n  data-path: ./lake_data\n"
+    TempTestConfig config(ConfigWith("cache:\n  backend: ducklake\n  ducklake:\n    alias: cache\n"
+                                     "    metadata-path: ./meta.ducklake\n    data-path: ./lake_data\n"
                                      "duckdb-hardening:\n  allowed-paths: [/etc/hostname]\n"),
                           "flapi_hardening_allow");
     auto manager = config.createConfigManager();

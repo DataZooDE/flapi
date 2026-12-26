@@ -41,12 +41,12 @@ void HeartbeatWorker::stop() {
     }
 }
 
-std::chrono::seconds HeartbeatWorker::CacheScanInterval(const DuckLakeConfig& ducklake_config,
+std::chrono::seconds HeartbeatWorker::CacheScanInterval(const GlobalCacheConfig& cache,
                                                         const GlobalHeartbeatConfig& heartbeat_config,
                                                         const std::vector<EndpointConfig>& endpoints) {
     constexpr std::chrono::seconds kFloor{1};
-    if (ducklake_config.scheduler.scan_interval) {
-        if (const auto parsed = TimeInterval::parseInterval(*ducklake_config.scheduler.scan_interval)) {
+    if (cache.scheduler.scan_interval) {
+        if (const auto parsed = TimeInterval::parseInterval(*cache.scheduler.scan_interval)) {
             return std::max(kFloor, *parsed);
         }
     }
@@ -74,11 +74,12 @@ bool HeartbeatWorker::RefreshDue(std::optional<std::chrono::system_clock::time_p
 }
 
 void HeartbeatWorker::logSchedulerSetup(std::chrono::seconds scan_interval) {
-    const auto& ducklake = config_manager->getDuckLakeConfig();
+    const auto& cache = config_manager->getGlobalCacheConfig();
+    const auto& ducklake = cache.ducklake;
     // When compaction next runs. It is catalog-wide and audited under no endpoint,
     // so nothing else said whether a configured schedule was alive at all.
-    if (ducklake.enabled && ducklake.compaction.enabled && ducklake.compaction.schedule &&
-        ShouldRunCacheMaintenance(ducklake)) {
+    if (cache.usesDuckLake() && ducklake.compaction.enabled && ducklake.compaction.schedule &&
+        ShouldRunCacheMaintenance(cache)) {
         if (const auto interval = TimeInterval::parseSchedule(*ducklake.compaction.schedule)) {
             if (auto cache_manager = api_server.getCacheManager()) {
                 const auto last = cache_manager->lastCompactionTime(config_manager);
@@ -97,7 +98,7 @@ void HeartbeatWorker::logSchedulerSetup(std::chrono::seconds scan_interval) {
             ++scheduled;
         }
     }
-    if (scheduled == 0 || !ducklake.enabled) {
+    if (scheduled == 0 || !cache.usesDuckLake()) {
         return;
     }
     if (ducklake.read_only) {
@@ -105,14 +106,14 @@ void HeartbeatWorker::logSchedulerSetup(std::chrono::seconds scan_interval) {
                       << " cache.schedule setting(s) are not run by this process";
         return;
     }
-    if (!ducklake.scheduler.enabled) {
-        CROW_LOG_WARNING << "Cache scheduler off (ducklake.scheduler.enabled: false): " << scheduled
+    if (!cache.scheduler.enabled) {
+        CROW_LOG_WARNING << "Cache scheduler off (cache.scheduler.enabled: false): " << scheduled
                          << " endpoint(s) declare cache.schedule and will NOT be refreshed on schedule";
         return;
     }
     CROW_LOG_INFO << "Cache scheduler on: " << scheduled << " scheduled cache(s), checked every "
                   << scan_interval.count() << " s"
-                  << (ducklake.scheduler.scan_interval ? " (ducklake.scheduler.scan-interval)" : "");
+                  << (cache.scheduler.scan_interval ? " (cache.scheduler.scan-interval)" : "");
     for (const auto& endpoint : *endpoints) {
         if (!isScheduledCache(endpoint)) {
             continue;
@@ -132,7 +133,7 @@ void HeartbeatWorker::workerLoop() {
     // not immediate: warm-up is still starting at that point, and a scan there only
     // raced it.
     const auto heartbeat_interval = config_manager->getGlobalHeartbeatConfig().workerInterval;
-    auto scan_interval = CacheScanInterval(config_manager->getDuckLakeConfig(),
+    auto scan_interval = CacheScanInterval(config_manager->getGlobalCacheConfig(),
                                            config_manager->getGlobalHeartbeatConfig(),
                                            *config_manager->getEndpoints());
     logSchedulerSetup(scan_interval);
@@ -166,7 +167,7 @@ void HeartbeatWorker::workerLoop() {
             }
             performDuckLakeScheduledTasks();
             // Recomputed: the config service can add or change a schedule at runtime.
-            scan_interval = CacheScanInterval(config_manager->getDuckLakeConfig(),
+            scan_interval = CacheScanInterval(config_manager->getGlobalCacheConfig(),
                                               config_manager->getGlobalHeartbeatConfig(),
                                               *config_manager->getEndpoints());
             next_scan = std::chrono::steady_clock::now() + scan_interval;
@@ -228,7 +229,7 @@ std::chrono::system_clock::time_point HeartbeatWorker::seedLastRefresh(const End
 
 void HeartbeatWorker::performDuckLakeScheduledTasks() {
     const auto& ducklakeConfig = config_manager->getDuckLakeConfig();
-    if (!ShouldRunCacheMaintenance(ducklakeConfig)) {
+    if (!ShouldRunCacheMaintenance(config_manager->getGlobalCacheConfig())) {
         return;
     }
     auto cache_manager = api_server.getCacheManager();
@@ -316,8 +317,8 @@ void HeartbeatWorker::performDuckLakeScheduledTasks() {
     }
 }
 
-bool HeartbeatWorker::ShouldRunCacheMaintenance(const DuckLakeConfig& ducklake_config) {
-    return ducklake_config.enabled && ducklake_config.scheduler.enabled && !ducklake_config.read_only;
+bool HeartbeatWorker::ShouldRunCacheMaintenance(const GlobalCacheConfig& cache) {
+    return cache.usesDuckLake() && cache.scheduler.enabled && !cache.ducklake.read_only;
 }
 
 } // namespace flapi

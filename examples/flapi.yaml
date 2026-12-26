@@ -155,20 +155,21 @@ duckdb:
 #     ratio: 1.0
 
 # DuckLake configuration (for advanced caching with snapshots and time-travel)
-ducklake:
-  enabled: true
-  alias: cache  # Catalog alias for DuckLake tables
-  metadata-path: ./data/cache.ducklake  # Path to DuckLake metadata
-  data-path: ./data/cache  # Path to DuckLake data files
-  retention:
-    keep-last-snapshots: 10  # Keep last 10 snapshots for each table without its own retention
-    max-snapshot-age: 30d    # Delete snapshots older than 30 days
-  compaction:
-    enabled: true
-    schedule: '@daily'  # Run compaction daily
+cache:
+  backend: ducklake
   scheduler:
     enabled: true      # the default; set false to stop scheduled refreshes
     scan-interval: 5m  # Check for scheduled cache refreshes every 5 minutes (default: min(worker-interval, shortest cache.schedule))
+  ducklake:
+    alias: cache  # Catalog alias for DuckLake tables
+    metadata-path: ./data/cache.ducklake  # Path to DuckLake metadata
+    data-path: ./data/cache  # Path to DuckLake data files
+    retention:
+      keep-last-snapshots: 10  # Keep last 10 snapshots for each table without its own retention
+      max-snapshot-age: 30d    # Delete snapshots older than 30 days
+    compaction:
+      enabled: true
+      schedule: '@daily'  # Run compaction daily
 
 # ====================================================================================
 # MCP (Model Context Protocol) Support

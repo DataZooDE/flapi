@@ -85,8 +85,8 @@ TEST_CASE("validateScript parses, binds and never runs a populate script", "[f2]
         std::ofstream(temp_dir / "templates" / "dummy.sql") << "SELECT 1";
         std::ofstream config(temp_dir / "flapi.yaml");
         config << "project-name: f2\nproject-description: f2\ntemplate:\n  path: " << (temp_dir / "templates").string()
-               << "\nducklake:\n  enabled: true\n  alias: cache\n  metadata-path: "
-               << (temp_dir / "metadata.ducklake").string() << "\n  data-path: " << (temp_dir / "cache_data").string()
+               << "\ncache:\n  backend: ducklake\n  ducklake:\n    alias: cache\n    metadata-path: "
+               << (temp_dir / "metadata.ducklake").string() << "\n    data-path: " << (temp_dir / "cache_data").string()
                << "\nconnections:\n  default:\n    init: \"SELECT 1;\"\n";
     }
     auto config_manager = std::make_shared<ConfigManager>(temp_dir / "flapi.yaml");

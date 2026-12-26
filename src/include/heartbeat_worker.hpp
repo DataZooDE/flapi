@@ -24,14 +24,14 @@ public:
     void stop();
 
     // Scheduled refresh, retention and compaction write to the catalog. A read-only
-    // replica must do none of them, and `ducklake.scheduler.enabled: false` written in
+    // replica must do none of them, and `cache.scheduler.enabled: false` written in
     // the config opts out; otherwise they run (a `cache.schedule` is the opt-in).
-    static bool ShouldRunCacheMaintenance(const DuckLakeConfig& ducklake_config);
+    static bool ShouldRunCacheMaintenance(const GlobalCacheConfig& cache);
 
-    // How often cache schedules are checked: `ducklake.scheduler.scan-interval` when
+    // How often cache schedules are checked: `cache.scheduler.scan-interval` when
     // set, else min(heartbeat.worker-interval, the shortest cache.schedule), never
     // below one second.
-    static std::chrono::seconds CacheScanInterval(const DuckLakeConfig& ducklake_config,
+    static std::chrono::seconds CacheScanInterval(const GlobalCacheConfig& cache,
                                                   const GlobalHeartbeatConfig& heartbeat_config,
                                                   const std::vector<EndpointConfig>& endpoints);
 

@@ -30,8 +30,8 @@ BASE_CONFIG = (
     "project-name: p\nproject-description: d\n"
     "template:\n  path: ./sqls\n"
     "connections:\n  inmem:\n    properties:\n      database: ':memory:'\n"
-    "ducklake:\n  enabled: true\n  alias: cache\n  metadata-path: ./cache.ducklake\n  data-path: ./cache\n"
-    "  compaction:\n    schedule: 6h\n"
+    "cache:\n  backend: ducklake\n  ducklake:\n    alias: cache\n    metadata-path: ./cache.ducklake\n    data-path: ./cache\n"
+    "    compaction:\n      schedule: 6h\n"
     "mcp:\n  enabled: true\n"
 )
 

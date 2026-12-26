@@ -482,8 +482,8 @@ def test_a_capped_tool_over_a_ducklake_cache_is_read_twice_and_refreshed(edge_ro
         "lake.sql": "SELECT * FROM {{{cache.catalog}}}.{{{cache.schema}}}.{{{cache.table}}} ORDER BY id\n",
         "lake_populate.sql": ("CREATE OR REPLACE TABLE {{{cache.catalog}}}.{{{cache.schema}}}.{{{cache.table}}} AS "
                               "SELECT i AS id, md5(i::VARCHAR) AS h FROM range(1000000) t(i)\n"),
-    }, extra=("ducklake:\n  enabled: true\n  alias: cache\n  metadata-path: ./cache.ducklake\n"
-              "  data-path: ./cache\n"))
+    }, extra=("cache:\n  backend: ducklake\n  ducklake:\n    alias: cache\n    metadata-path: ./cache.ducklake\n"
+              "    data-path: ./cache\n"))
     run = Run(flapi_binary(), edge_root)
 
     def refresh():
