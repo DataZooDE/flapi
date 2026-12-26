@@ -30,6 +30,7 @@ import urllib.request
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 from conftest import get_flapi_binary  # noqa: E402
+from otel_helpers import popen_logged  # noqa: E402
 
 
 pytestmark = pytest.mark.standalone_server
@@ -119,13 +120,10 @@ def _start_server(
     # NOTE: FLAPI_PORT lands in a separate PR (#63); for now we pass --port
     # on the CLI so this suite works against main and against PR #63 alike.
     cmd = list(args) + ["--port", str(port)]
-    return subprocess.Popen(
+    return popen_logged(
         cmd,
         cwd=str(cwd),
         env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
     )
 
 

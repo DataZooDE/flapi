@@ -27,6 +27,11 @@ Run a specific test file:
 uv run python -m pytest test_customers.tavern.yaml -v
 ```
 
+Half of the suite, as CI runs it (`1/2` and `2/2` together are every test file):
+```bash
+uv run python -m pytest --shard=1/2
+```
+
 ## Test Structure
 
 The test suite consists of several components:

@@ -218,7 +218,7 @@ Validation failure returns 400 with details:
 #### 5. Cache readiness (cache_manager.cpp)
 
 **There is no per-request cache hit/miss check.** The "cache" is a materialised
-DuckLake table that the endpoint's template queries directly, refreshed on a
+table that the endpoint's template queries directly, refreshed on a
 schedule by `HeartbeatWorker`. A cached endpoint runs the same SQL path as any
 other; it simply reads a table that is already populated. Earlier revisions of
 this document described a per-request hit/miss branch that never existed.
@@ -229,7 +229,7 @@ with a 503 and `Retry-After: 5` rather than serving an empty table. The body's
 `error` says why: `cache_warming` (first build running), `cache_build_failed`
 (the first build failed; detail in the server log) or `cache_not_built`
 (warm-up skipped and no table yet). A cache that was built once keeps serving
-its last snapshot when a later refresh fails.
+its previous data when a later refresh fails.
 
 See [components/caching.md](./components/caching.md) for the refresh lifecycle.
 

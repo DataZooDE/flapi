@@ -60,11 +60,12 @@ project-description: cluster F1
 http-port: 8080
 template:
   path: ./sqls
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: ./cache.ducklake
-  data-path: ./cache_data
+cache:
+  backend: ducklake
+  ducklake:
+    alias: cache
+    metadata-path: ./cache.ducklake
+    data-path: ./cache_data
 )" + extra + R"(
 connections:
   test:
@@ -101,7 +102,7 @@ TEST_CASE("a read-only replica notices a cache the writer built", "[cache_manage
     // A replica started before the writer built a table answered 503
     // cache_not_built FOREVER: Unbuilt lived in memory and only a local refresh -
     // which a replica cannot run - cleared it.
-    TempTestConfig temp(ducklakeConfig("  read-only: true\n"), "f1_replica_recheck");
+    TempTestConfig temp(ducklakeConfig("    read-only: true\n"), "f1_replica_recheck");
     writeCachedEndpoint(temp, "orders");
     auto cm = temp.createConfigManager();
     auto adapter = std::make_shared<TableListingAdapter>();
@@ -170,13 +171,14 @@ project-name: f1-test
 project-description: cluster F1
 template:
   path: ./sqls
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: "postgres:dbname=lake host=db user=flapi password=hunter2"
-  data-path: ./cache_data
-  read-only: true
+cache:
+  backend: ducklake
   warmup: always
+  ducklake:
+    alias: cache
+    metadata-path: "postgres:dbname=lake host=db user=flapi password=hunter2"
+    data-path: ./cache_data
+    read-only: true
 connections:
   test:
     properties:
@@ -250,16 +252,16 @@ TEST_CASE("embed:// outside a bundle resolves inside the configuration directory
     REQUIRE_THROWS(fs.MapPath("embed:///etc/passwd"));
 }
 
-TEST_CASE("ducklake.compaction.delete-threshold is a fraction", "[config_manager][compaction][f1]") {
+TEST_CASE("cache.ducklake.compaction.delete-threshold is a fraction", "[config_manager][compaction][f1]") {
     SECTION("accepted") {
-        TempTestConfig temp(ducklakeConfig("  compaction:\n    enabled: true\n    delete-threshold: 0.25\n"),
+        TempTestConfig temp(ducklakeConfig("    compaction:\n      enabled: true\n      delete-threshold: 0.25\n"),
                             "f1_threshold_ok");
         auto cm = temp.createConfigManager();
         REQUIRE(cm->getDuckLakeConfig().compaction.delete_threshold == 0.25);
         REQUIRE(cm->getFlapiConfig().dump().find("\"delete-threshold\":0.25") != std::string::npos);
     }
     SECTION("out of range is refused at load") {
-        TempTestConfig temp(ducklakeConfig("  compaction:\n    enabled: true\n    delete-threshold: 1.5\n"),
+        TempTestConfig temp(ducklakeConfig("    compaction:\n      enabled: true\n      delete-threshold: 1.5\n"),
                             "f1_threshold_bad");
         REQUIRE_THROWS(temp.createConfigManager());
     }

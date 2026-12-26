@@ -351,7 +351,7 @@ read_parquet('/srv/data/customers.parquet')`) and query the view.
 
 ## 5. Postgres and MySQL
 
-*Not run here; needs a reachable server.*
+*The Postgres part is tested against a real server; the MySQL part is not run here.*
 
 Credentials come from the environment. Write `{{env.NAME}}` anywhere in the YAML
 and list the variable in `template.environment-whitelist` (regular expressions,
@@ -652,7 +652,7 @@ What it means for data sources:
   downgrade to `full`.
 - **No URL userinfo and no `write_log()` under `restricted`:** any `http://` or
   `https://` URL containing userinfo (`user@host` or `user:pass@host`) in
-  `allowed-directories`, `allowed-paths`, `template.path`, `ducklake.data-path`,
+  `allowed-directories`, `allowed-paths`, `template.path`, `cache.ducklake.data-path`,
   or `--config` is refused at startup and `--validate-config` (without disclosing
   the password). Templates are also blocked from calling `write_log(...)` under
   `restricted`.
@@ -668,15 +668,15 @@ The full rules are in [CONFIG_REFERENCE § 2.4.1](../CONFIG_REFERENCE.md#241-duc
 ## 13. Live query or cache?
 
 An endpoint without a cache runs its template against the source on every request.
-With a cache, a scheduled refresh copies the data into a **DuckLake** table (flAPI's
-local, snapshot-versioned cache store) and requests read only that table; see
+With a cache, a scheduled refresh copies the data into a table of flAPI's own and
+requests read only that table; see
 [Caching an expensive query](./caching.md).
 
 | | Live query | Cache |
 |---|---|---|
 | Source queries per request | 1, plus a `SELECT COUNT(*)` for `total_count` when the page is full (`total-count: false` drops it; paginated GETs over remote URIs use single-pass `COUNT(*) OVER()` so the remote file is fetched once) | 0; one populate run per `schedule` |
 | Freshness | current | as of the last refresh |
-| Source down | that request fails (500) | the last snapshot is still served |
+| Source down | that request fails (500) | the data of the last refresh is still served |
 | `/health` | knows nothing about the source; only `stalled` (below) | `starting` while the first build runs, `degraded` when it failed or is stale |
 
 | Source | Usually |
@@ -694,9 +694,11 @@ local, snapshot-versioned cache store) and requests read only that table; see
   half-working instance.
 - **After startup**, a source that goes away makes each request that touches it
   fail with a 500 whose `request_id` leads to the error in the log; endpoints on
-  other sources keep working. Whether DuckDB's postgres or mysql extension
-  reconnects by itself after the database comes back is not verified here; if
-  requests keep failing, restart flAPI.
+  other sources keep working. An endpoint with a [cache](./caching.md) keeps
+  answering from it, and `/health` reports the cache as stale once a refresh is
+  overdue. When a Postgres server comes back, the next refresh reads it again
+  without a restart (tested). MySQL is not tested here; if requests keep failing,
+  restart flAPI.
 - **There is no query timeout.** A REST query runs until the source answers.
   `stall-timeout-s` (default 60 s) only makes `GET /health` answer `503` with
   `"status":"stalled"` while a request has been in flight longer than that, so a
@@ -731,7 +733,7 @@ How to follow a `request_id` and read `/health`: [Observability](./observability
 ## Next
 
 - [Building a REST endpoint](./rest-endpoints.md): parameters, validators, pagination
-- [Caching an expensive query](./caching.md): serve a slow source from DuckLake
+- [Caching an expensive query](./caching.md): serve a slow source from a local table
 - [Reading from cloud storage](./cloud-storage.md): S3, GCS, Azure, remote configs
 - [Observability](./observability.md): request ids, `/health`, what DuckDB fetches
 - [Shipping one self-contained binary](./self-packaging.md): pack config, data and extensions

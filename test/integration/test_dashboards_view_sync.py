@@ -12,7 +12,7 @@ import jwt
 import pytest
 import requests
 
-from otel_helpers import flapi_binary, free_port
+from otel_helpers import flapi_binary, free_port, popen_logged
 
 JWT_SECRET = "dash-view-sync-jwt-secret-must-be-32-bytes"
 
@@ -172,12 +172,9 @@ def view_server() -> Iterator[str]:
                 "    jwt-issuer: flapi\n"
             )
 
-        proc = subprocess.Popen(
+        proc = popen_logged(
             [flapi_binary(), "--config", cfg_path],
             cwd=tmpdir,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
         )
         try:
             deadline = time.time() + 15.0

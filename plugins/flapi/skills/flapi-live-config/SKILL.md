@@ -34,7 +34,7 @@ tools (`flapi_*`) inside the server. `flapii` is its CLI client. It is **off by 
   that file declared (200 `"status":"removed"`, `"removed":["GET /x"]`). A reload that
   changes `cache.table` makes the endpoint 503 `cache_not_built` until a refresh (or
   serves at once if that table exists) and drops the old table from `/health`. Changes to
-  `flapi.yaml` (connections, auth, ducklake, mcp) need a restart.
+  `flapi.yaml` (connections, auth, cache, mcp) need a restart.
 - **Several endpoints can share a url-path** (`GET /orders` + `POST /orders`). Every slug
   route then needs `?method=` (`flapii ... --method POST`); without it the answer is 400
   `Ambiguous: /orders is served by GET (...), POST (...); specify ?method=GET|POST`. The
@@ -205,7 +205,7 @@ older docs is wrong (404).
 | An existing endpoint YAML (request fields, validators, auth, cache keys, `mcp-*` blocks) | `flapii endpoints reload <path> [--method M]` or `flapii endpoints reload --file <yaml>`. REST, `tools/call` and `tools/list` use it at once |
 | A new endpoint YAML file in `template.path` | `flapii endpoints reload --file <yaml>` (loads it; `endpoints create -f` of a file already there answers 409 and points here) |
 | A renamed or moved YAML file | Restart |
-| `flapi.yaml` (connections, `template`, `auth`, `ducklake`, `mcp`, `rate_limit`) | **Restart**. There is no full-config reload: `DELETE /config` is 405 (`Allow: GET`) |
+| `flapi.yaml` (connections, `template`, `auth`, `cache`, `mcp`, `rate_limit`) | **Restart**. There is no full-config reload: `DELETE /config` is 405 (`Allow: GET`) |
 | Log level | `flapii config log-level set <debug\|info\|warning\|error>` (until restart; `warn` is accepted as `warning`) |
 | AWS Secrets Manager users | `POST /api/v1/_config/auth/secrets/refresh` (re-fetches `from-aws-secretmanager` secrets and clears the PBKDF2 cache on change; no restart) |
 
@@ -229,7 +229,7 @@ and a replica) (`plugins/flapi/hooks/validate_and_reload.py`, PostToolUse on Edi
    `flapi.yaml`'s `project-name` - otherwise the hook names the URL and project it found and
    sends nothing there. Then a server running from a packed bundle (`"bundled": true` in
    `GET /api/v1/_config/project`), one whose `template-path` is another directory, or one
-   started before `flapi.yaml` changed when its `ducklake.enabled/alias/read-only`,
+   started before `flapi.yaml` changed when its `cache.backend`, `cache.ducklake.alias/read-only`,
    `auth.enabled` or `mcp.enabled` differ from the file ("restart the server first"), is not
    reloaded - the hook says why. Otherwise a YAML file is reloaded BY FILE with
    `POST /api/v1/_config/endpoints/reload-file` - which also loads a new file, handles

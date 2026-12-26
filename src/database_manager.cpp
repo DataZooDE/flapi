@@ -10,7 +10,9 @@
 
 #include "dashboard_loader.hpp"
 #include "duckdb.hpp"
+#include "duckdb/catalog/catalog.hpp"
 #include "duckdb/main/capi/capi_internal.hpp"
+#include "duckdb/storage/database_size.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/statement/create_statement.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
@@ -107,6 +109,52 @@ void DatabaseManager::shutdown() {
     closeDatabaseLocked(/*graceful=*/initialized);
 }
 
+// What the main database's file holds, replaced tables included until a
+// checkpoint frees them; 0 for `:memory:`. Asked of its catalog and not with
+// `PRAGMA database_size`, which asks every attached source for its size too.
+static std::uintmax_t usedFileBytes(duckdb_database db) {
+    duckdb::Connection connection(*reinterpret_cast<duckdb::DatabaseWrapper*>(db)->database);
+    std::uintmax_t used = 0;
+    connection.context->RunFunctionInTransaction([&]() {
+        const auto size = duckdb::Catalog::GetCatalog(*connection.context, INVALID_CATALOG).GetDatabaseSize(*connection.context);
+        used = static_cast<std::uintmax_t>(size.used_blocks) * size.block_size;
+    });
+    return used;
+}
+
+void DatabaseManager::checkpointGrownFile(std::chrono::milliseconds wait) {
+    constexpr std::uintmax_t kGrowth = 16 * 1024 * 1024;
+    if (host_owned_ || !db) {
+        return;  // the host decides when its instance is checkpointed
+    }
+    const auto deadline = std::chrono::steady_clock::now() + wait;
+    try {
+        const auto used = usedFileBytes(db);
+        // Less than after our last checkpoint: DuckDB made one of its own since.
+        checkpointed_size_ = std::min<std::uintmax_t>(checkpointed_size_, used);
+        if (used < checkpointed_size_ + kGrowth) {
+            return;
+        }
+        while (true) {
+            try {
+                executeInitStatement("CHECKPOINT;");
+                break;
+            } catch (const std::exception&) {
+                // Refused while another transaction writes, and while a request runs that began before
+                // the last commit: DuckDB keeps that transaction, and its lock, for it.
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    throw;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        checkpointed_size_ = usedFileBytes(db);
+    } catch (const std::exception& ex) {
+        // Every refresh tries twice, before it writes and after.
+        CROW_LOG_DEBUG << "The cache database could not be checkpointed yet: " << ex.what();
+    }
+}
+
 void DatabaseManager::closeDatabaseLocked(bool graceful) {
     if (!db) {
         return;
@@ -140,7 +188,7 @@ void DatabaseManager::closeDatabaseLocked(bool graceful) {
         const auto& ducklake_config = config_manager->getDuckLakeConfig();
         // Only what was attached: a one-shot refresh that lost the lock race
         // printed "Failed to detach DuckLake catalog ... database not found".
-        if (ducklake_config.enabled && ducklake_attached_) {
+        if (config_manager->usesDuckLake() && ducklake_attached_) {
             const std::string detach = "DETACH " + sql::QuoteIdentifier(ducklake_config.alias) + ";";
             if (run(detach.c_str(), error)) {
                 CROW_LOG_INFO << "Detached DuckLake catalog: " << ducklake_config.alias;
@@ -262,7 +310,7 @@ std::optional<std::string> DatabaseManager::PrepareDuckLakeDirectories(const Duc
         }
         if (ducklake.read_only) {
             return "directory " + RedactConnectionSecrets(dir.string()) +
-                   " does not exist (ducklake.read-only: a replica does not create the catalog; "
+                   " does not exist (cache.ducklake.read-only: a replica does not create the catalog; "
                    "start the writer first or fix metadata-path/data-path)";
         }
         fs::create_directories(dir, ec);
@@ -305,6 +353,29 @@ std::string DatabaseManager::DuckLakeAttachErrorMessage(const DuckLakeConfig& du
     return "Failed to attach DuckLake catalog: " + detail;
 }
 
+namespace {
+
+// Why the main database did not open, and what to set. The path is absolute: with a relative or
+// chosen one the question is usually "which file?".
+std::string OpenDatabaseErrorMessage(const ConfigManager& config_manager, const std::string& db_path,
+                                     const std::string& raw) {
+    std::error_code ec;
+    const auto absolute = std::filesystem::absolute(db_path, ec);
+    std::string message = "Failed to open database " + (ec ? db_path : absolute.string()) + ": " + raw + ". ";
+    if (IsCatalogLockError(raw)) {
+        message += "A DuckDB file serves one process at a time: stop the other one, or give this one a file of its "
+                   "own with `duckdb.db_path`";
+        if (config_manager.hasNativeCaches()) {
+            message += ". To share one cache between several flapi, use `cache.backend: ducklake`";
+        }
+        return message;
+    }
+    return message + "Set `duckdb.db_path` to a file flapi can write, or to ':memory:'" +
+           (config_manager.hasNativeCaches() ? " (caches are then rebuilt on every start)" : "");
+}
+
+} // namespace
+
 void DatabaseManager::initializeDBManagerFromConfig(std::shared_ptr<ConfigManager> config_manager) {
     {
         std::lock_guard<std::mutex> lock(db_mutex);
@@ -312,7 +383,16 @@ void DatabaseManager::initializeDBManagerFromConfig(std::shared_ptr<ConfigManage
             duckdb_config config;
             std::string db_path = config_manager->getDuckDBPath();
             createAndInitializeDuckDBConfig(config_manager, config);
-            
+
+            // As for a DuckLake catalog. When it fails, opening the file fails too and says why.
+            const auto directory = std::filesystem::path(db_path).parent_path();
+            if (config_manager->hasNativeCaches() && !directory.empty() && db_path.find("://") == std::string::npos) {
+                std::error_code ec;
+                if (std::filesystem::create_directories(directory, ec)) {
+                    CROW_LOG_INFO << "Created the directory of the cache database: " << directory.string();
+                }
+            }
+
             // Open the database using the configuration
             char* error = nullptr;
             if (duckdb_open_ext(db_path.c_str(), &db, config, &error) == DuckDBError) {
@@ -322,7 +402,7 @@ void DatabaseManager::initializeDBManagerFromConfig(std::shared_ptr<ConfigManage
                     error_message = "Unknown error";
                 }
                 duckdb_destroy_config(&config);
-                throw std::runtime_error("Failed to open database: " + error_message);
+                throw std::runtime_error(OpenDatabaseErrorMessage(*config_manager, db_path, error_message));
             }
 
             // Cleanup the configuration object
@@ -458,7 +538,7 @@ void DatabaseManager::initializeOpenDatabaseLocked(std::shared_ptr<ConfigManager
     this->config_manager = config_manager;
 
     const auto& ducklake_config = config_manager->getDuckLakeConfig();
-    if (ducklake_config.enabled) {
+    if (config_manager->usesDuckLake()) {
         CROW_LOG_INFO << "Attaching DuckLake catalog at alias '" << ducklake_config.alias << "'";
         std::string attach_stmt = "ATTACH 'ducklake:" + sql::EscapeSqlLiteral(ducklake_config.metadata_path) + "' AS " +
                                   sql::QuoteIdentifier(ducklake_config.alias) + " (DATA_PATH '" +
@@ -507,6 +587,11 @@ void DatabaseManager::initializeOpenDatabaseLocked(std::shared_ptr<ConfigManager
         }
     }
 
+    // Native caches live in the main database. DuckDB names it after its file.
+    if (const auto name = mainDatabaseName()) {
+        config_manager->setMainDatabaseName(*name);
+    }
+
     sql_processor = std::make_shared<SQLTemplateProcessor>(config_manager);
 
     cache_manager = std::make_unique<CacheManager>(shared_from_this());
@@ -544,6 +629,22 @@ QueryExecutor DatabaseManager::createQueryExecutor()
     // setting, so DuckLake's own connection keeps the ascending default it
     // depends on.
     return QueryExecutor(db, session_default_order_, session_time_zone_fallback_);
+}
+
+std::optional<std::string> DatabaseManager::mainDatabaseName() {
+    duckdb_connection conn = nullptr;
+    if (duckdb_connect(db, &conn) != DuckDBSuccess) {
+        return std::nullopt;
+    }
+    std::optional<std::string> name;
+    duckdb_result result;
+    if (duckdb_query(conn, "SELECT current_database()", &result) == DuckDBSuccess) {
+        DuckDBString value(duckdb_value_varchar(&result, 0, 0));
+        name = value.to_string();
+    }
+    duckdb_destroy_result(&result);
+    duckdb_disconnect(&conn);
+    return name;
 }
 
 void DatabaseManager::applyTimeZone() {
@@ -685,7 +786,7 @@ DatabaseManager::ExternalAccessAllowList DatabaseManager::ComputeExternalAccessA
     }
 
     const auto& ducklake = config.getDuckLakeConfig();
-    if (ducklake.enabled && IsPlainPath(ducklake.data_path)) {
+    if (config.usesDuckLake() && IsPlainPath(ducklake.data_path)) {
         add_directory(ducklake.data_path);
     }
     // The DuckLake metadata file and the main database are added by DuckDB itself
@@ -737,7 +838,7 @@ DatabaseManager::ExternalAccessAllowList DatabaseManager::ComputeExternalAccessA
 
 std::vector<std::string> DatabaseManager::ComputeExternalAccessPreload(const ConfigManager& config) {
     std::vector<std::string> preload = {"httpfs"};
-    if (config.getDuckLakeConfig().enabled) {
+    if (config.usesDuckLake()) {
         preload.push_back("ducklake");
     }
     // The same places main() looks for az:// when it decides to set up Azure.
@@ -1097,7 +1198,7 @@ void DatabaseManager::createAndInitializeDuckDBConfig(std::shared_ptr<ConfigMana
         // Could not convert string 'analytics' to INT64") - every cache build
         // and every audit event. Applied per flapi connection instead, so
         // endpoint and cache templates still see the configured order.
-        if (key == "default_order" && config_manager->getDuckLakeConfig().enabled) {
+        if (key == "default_order" && config_manager->usesDuckLake()) {
             session_default_order_ = value;
             continue;
         }
@@ -1359,7 +1460,15 @@ void DatabaseManager::initializeConnections(std::shared_ptr<ConfigManager> confi
                 ValidateSqliteAttachmentsExist(init);
                 executeInitStatement(init);
             } catch (const std::exception& e) {
-                throw std::runtime_error("connection '" + connection_name + "' init: " + e.what());
+                std::string message = "connection '" + connection_name + "' init: " + e.what();
+                if (config_manager->getDuckDBPath() != ":memory:" && !host_owned_ &&
+                    message.find("already exists") != std::string::npos) {
+                    // Every start used to be the first one: the database was in memory.
+                    message += " (the database " + config_manager->getDuckDBPath() + " keeps what an earlier start "
+                               "created: write CREATE ... IF NOT EXISTS or CREATE OR REPLACE, or set "
+                               "`duckdb.db_path: ':memory:'`)";
+                }
+                throw std::runtime_error(message);
             }
         }
     }
@@ -2332,6 +2441,9 @@ std::optional<int64_t> DatabaseManager::executeDuckLakeScript(const std::string&
         }
         run();
         require_target();
+        if (target && target->record) {
+            executor.execute(target->record(total), "cache refresh");
+        }
         if (!own_transaction) {
             executor.execute("COMMIT", "cache refresh");
         }

@@ -4,6 +4,8 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <regex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -105,11 +107,12 @@ template:
 duckdb:
   db_path: )" << (temp_dir / "wm.db").string() << R"(
 
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: )" << (temp_dir / "metadata.ducklake").string() << R"(
-  data-path: )" << (temp_dir / "data").string() << R"(
+cache:
+  backend: ducklake
+  ducklake:
+    alias: cache
+    metadata-path: )" << (temp_dir / "metadata.ducklake").string() << R"(
+    data-path: )" << (temp_dir / "data").string() << R"(
 
 connections:
   default:
@@ -253,11 +256,12 @@ template:
 duckdb:
   db_path: )" << (temp_dir / "rt.db").string() << R"(
 
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: )" << (temp_dir / "metadata.ducklake").string() << R"(
-  data-path: )" << (temp_dir / "data").string() << R"(
+cache:
+  backend: ducklake
+  ducklake:
+    alias: cache
+    metadata-path: )" << (temp_dir / "metadata.ducklake").string() << R"(
+    data-path: )" << (temp_dir / "data").string() << R"(
 
 connections:
   default:
@@ -349,11 +353,12 @@ template:
 duckdb:
   db_path: )" << (temp_dir / "rt.db").string() << R"(
 
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: )" << (temp_dir / "metadata.ducklake").string() << R"(
-  data-path: )" << (temp_dir / "data").string() << R"(
+cache:
+  backend: ducklake
+  ducklake:
+    alias: cache
+    metadata-path: )" << (temp_dir / "metadata.ducklake").string() << R"(
+    data-path: )" << (temp_dir / "data").string() << R"(
 
 connections:
   default:
@@ -414,14 +419,18 @@ connections:
         REQUIRE(snapshotsOf("b") == b_before);
     }
 
-    SECTION("the expire call names no snapshot that belongs to b") {
-        std::string expire;
+    SECTION("no expire call names a snapshot that belongs to b") {
+        // Every call: the audit log's own history is expired after a's.
+        std::set<std::string> expired;
         for (const auto& q : adapter->executed) {
             if (q.find("ducklake_expire_snapshots") != std::string::npos) {
-                expire = q;
+                const std::regex number("[0-9]+");
+                for (std::sregex_iterator it(q.begin(), q.end(), number), end; it != end; ++it) {
+                    expired.insert(it->str());
+                }
             }
         }
-        REQUIRE_FALSE(expire.empty());
+        REQUIRE(expired.size() >= static_cast<size_t>(a_before - 2));
 
         std::map<std::string, std::string> q;
         auto r = db->executeQuery(
@@ -434,8 +443,8 @@ connections:
         REQUIRE(rows.size() > 0);
         for (size_t i = 0; i < rows.size(); ++i) {
             const auto id = std::to_string(static_cast<int64_t>(rows[i]["snapshot_id"].d()));
-            INFO("expire call: " << expire << " must not name b's snapshot " << id);
-            REQUIRE(expire.find(id) == std::string::npos);
+            INFO("an expire call names b's snapshot " << id);
+            REQUIRE(expired.count(id) == 0);
         }
     }
 
@@ -480,11 +489,12 @@ template:
 duckdb:
   db_path: )" << (temp_dir / "wr.db").string() << R"(
 
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: )" << (temp_dir / "metadata.ducklake").string() << R"(
-  data-path: )" << (temp_dir / "data").string() << R"(
+cache:
+  backend: ducklake
+  ducklake:
+    alias: cache
+    metadata-path: )" << (temp_dir / "metadata.ducklake").string() << R"(
+    data-path: )" << (temp_dir / "data").string() << R"(
 
 connections:
   default:
@@ -573,7 +583,7 @@ struct TwoTableCatalog {
     std::shared_ptr<DatabaseManager> db;
     std::shared_ptr<CapturingRealAdapter> adapter;
 
-    // `ducklake_extra`: more lines of the ducklake: block, each indented two spaces.
+    // `ducklake_extra`: more lines of the cache.ducklake: block, each indented four spaces.
     explicit TwoTableCatalog(const std::string& name, const std::string& ducklake_extra = "") {
         dir = fs::temp_directory_path() / name;
         fs::remove_all(dir);
@@ -584,9 +594,9 @@ struct TwoTableCatalog {
                 << "\nproject-description: retention must stay per endpoint\n\n"
                 << "template:\n  path: " << dir.string() << "\n\n"
                 << "duckdb:\n  db_path: " << (dir / "t.db").string() << "\n\n"
-                << "ducklake:\n  enabled: true\n  alias: cache\n"
-                << "  metadata-path: " << (dir / "metadata.ducklake").string() << "\n"
-                << "  data-path: " << (dir / "data").string() << "\n"
+                << "cache:\n  backend: ducklake\n  ducklake:\n    alias: cache\n"
+                << "    metadata-path: " << (dir / "metadata.ducklake").string() << "\n"
+                << "    data-path: " << (dir / "data").string() << "\n"
                 << ducklake_extra << "\n"
                 << "connections:\n  default:\n    init: \"SELECT 1;\"\n";
         }
@@ -1087,7 +1097,7 @@ TEST_CASE("retention expires CTAS full refreshes of a cache in the default `cach
     // disk grew forever. Measured with the file and the Postgres catalog.
     for (const std::string table : {"full_cache", "order"}) {   // `order`: a keyword table name
         DYNAMIC_SECTION("table " << table) {
-            TwoTableCatalog cat("flapi_retention_default_schema", "  data-inlining-row-limit: 0\n");
+            TwoTableCatalog cat("flapi_retention_default_schema", "    data-inlining-row-limit: 0\n");
             CacheManager cache_manager(cat.adapter);
             const std::string qualified = "cache.cache.\"" + table + "\"";
             cat.sql("CREATE SCHEMA IF NOT EXISTS cache.cache");
@@ -1121,7 +1131,7 @@ TEST_CASE("retention expires the previous incarnation after a --full rebuild",
     // The old incarnation's snapshots (`tables_inserted_into=[old id]`, nothing
     // else) matched neither the name nor the live id, so they were never expired
     // and every rebuild leaked the previous base files.
-    TwoTableCatalog cat("flapi_retention_rebuild", "  data-inlining-row-limit: 0\n");
+    TwoTableCatalog cat("flapi_retention_rebuild", "    data-inlining-row-limit: 0\n");
     CacheManager cache_manager(cat.adapter);
     cat.sql("CREATE SCHEMA IF NOT EXISTS cache.s");
     cat.sql("CREATE TABLE cache.s.m AS SELECT range AS i FROM range(100)");
@@ -1151,7 +1161,7 @@ TEST_CASE("an obsolete cache table can be dropped and its files reclaimed",
           "[cache][ducklake][retention][f1]") {
     // Changing `schema:` leaves the old table behind; no endpoint's retention
     // matches it, so its snapshots and files stayed forever.
-    TwoTableCatalog cat("flapi_drop_obsolete", "  data-inlining-row-limit: 0\n");
+    TwoTableCatalog cat("flapi_drop_obsolete", "    data-inlining-row-limit: 0\n");
     CacheManager cache_manager(cat.adapter);
     cat.sql("CREATE SCHEMA IF NOT EXISTS cache.old");
     cat.sql("CREATE SCHEMA IF NOT EXISTS cache.s");
@@ -1178,7 +1188,7 @@ TEST_CASE("an obsolete cache table can be dropped and its files reclaimed",
 }
 
 TEST_CASE("garbage collection says what it did", "[cache][ducklake][retention][f1]") {
-    TwoTableCatalog cat("flapi_gc_result", "  data-inlining-row-limit: 0\n");
+    TwoTableCatalog cat("flapi_gc_result", "    data-inlining-row-limit: 0\n");
     CacheManager cache_manager(cat.adapter);
     cat.sql("CREATE SCHEMA IF NOT EXISTS cache.s");
     cat.sql("CREATE TABLE cache.s.g AS SELECT 1 AS i");
@@ -1194,10 +1204,14 @@ TEST_CASE("garbage collection says what it did", "[cache][ducklake][retention][f
     SECTION("with a policy and nothing old enough") {
         auto endpoint = cachedEndpoint("/g", "g");
         endpoint.cache.retention.keep_last_snapshots = 5;
-        const auto before = snapshotCount(cat);
+        const auto before = snapshotCount(cat);   // ids 0 to before - 1
         const auto result = cache_manager.performGarbageCollection(cat.config, endpoint, {});
         REQUIRE(result.status == "nothing_to_expire");
-        REQUIRE(snapshotCount(cat) == before);
+        // All still there. The run is recorded in the audit log, which adds snapshots of its own.
+        std::map<std::string, std::string> p;
+        const auto kept = cat.db->executeQuery("SELECT count(*) AS n FROM ducklake_snapshots('cache') "
+                                               "WHERE snapshot_id < " + std::to_string(before), p, false);
+        REQUIRE(crow::json::load(kept.data.dump())[0]["n"].d() == before);
     }
 
     SECTION("snapshots shared with another table are reported, not silently kept") {
@@ -1222,7 +1236,7 @@ TEST_CASE("compaction passes ducklake.compaction.delete-threshold to the rewrite
     // merge cache's delete files did not get there: compaction left 52 files and
     // 24 delete files as it found them while refreshes slowed down.
     TwoTableCatalog cat("flapi_compaction_threshold",
-                        "  data-inlining-row-limit: 0\n  compaction:\n    enabled: true\n    delete-threshold: 0.2\n");
+                        "    data-inlining-row-limit: 0\n    compaction:\n      enabled: true\n      delete-threshold: 0.2\n");
     REQUIRE(cat.config->getDuckLakeConfig().compaction.delete_threshold == 0.2);
     CacheManager cache_manager(cat.adapter);
     cat.sql("CREATE SCHEMA IF NOT EXISTS cache.s");

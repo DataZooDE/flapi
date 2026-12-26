@@ -11,11 +11,12 @@ template:
 duckdb:
   db_path: ":memory:"
   default-extensions: [httpfs, ducklake, fts, json, postgres, sqlite, parquet, bigquery]
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: /tmp/flapi-offline-cache.ducklake
-  data-path: /tmp/flapi-offline-cache-data/
+cache:
+  backend: ducklake
+  ducklake:
+    alias: cache
+    metadata-path: /tmp/flapi-offline-cache.ducklake
+    data-path: /tmp/flapi-offline-cache-data/
 connections:
   local:
     properties:

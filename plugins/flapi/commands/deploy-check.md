@@ -25,8 +25,9 @@ Work through this list and report each item as PASS / FIX / N/A with evidence:
    `FLAPI_EXTERNAL_ACCESS_FLOOR=restricted`) when untrusted configs or templates must stay
    sandboxed.
 4. Caches & dashboards: warm-up mode fits the target (`if-empty`/`never` + a prebuilt cache for
-   serverless; `always` only if startup time allows); replicas use
-   `ducklake.read-only: true` on a shared catalog; retention is set. If dashboards are
+   serverless; `always` only if startup time allows); native caches have `duckdb.db_path` on a
+   writable, persistent path (one process per file); instances that share a cache use
+   `cache.backend: ducklake`, replicas `cache.ducklake.read-only: true`, and retention is set. If dashboards are
    configured, verify `dashboards.ui-assets-dir` exists and is included in the image or
    auto-bundled by `flapi pack` (and set `dashboards.public-origin` when served behind a
    public origin).

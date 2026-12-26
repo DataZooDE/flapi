@@ -147,8 +147,9 @@ Authorization: Bearer <token>
   "template-path": "/srv/api/sqls",
   "connections": {"customers": {"init": "...", "properties": {"path": "./data/customers.parquet"}}},
   "auth": {"enabled": false},
-  "ducklake": {"enabled": true, "alias": "cache", "metadata-path": "postgres:dbname=lake host=db password=<redacted>",
-               "warmup": "always", "warmup_effective": "always", "read-only": false},
+  "cache": {"backend": "ducklake", "warmup": "always", "warmup_effective": "always",
+            "ducklake": {"alias": "cache", "metadata-path": "postgres:dbname=lake host=db password=<redacted>",
+                         "data-path": "s3://lake/cache/", "read-only": false}},
   "bundled": false
 }
 ```
@@ -537,8 +538,8 @@ still served, they are unloaded and the answer is `200`:
  "message": "Endpoint file no longer exists; its endpoints were unloaded"}
 ```
 
-It used to answer `404` and leave the routes loaded. `POST .../endpoints/{slug}/reload` on an endpoint whose
-YAML was deleted does the same (`"status": "removed"`).
+`POST .../endpoints/{slug}/reload` on an endpoint whose
+YAML was deleted unloads it, too (`"status": "removed"`).
 
 **CLI:** `flapii endpoints reload --file sqls/orders_post.yaml`
 
@@ -724,8 +725,7 @@ Content-Type: application/json
 `expanded` is the SQL the serving path runs: a `{{ params.x }}` whose field has a typed validator
 (`int`, `number`, `boolean`, `date`, `time`, ...) is a `?` placeholder and its value is bound, listed in
 `bindings` in placeholder order (`value` is `null` for an absent parameter: the placeholder binds NULL).
-The value used to be pasted into `expanded`, which showed SQL that never runs (`ALFKI IS NULL OR ...`,
-or `( IS NULL OR c <= )` for an absent value). `{{{ }}}` and untyped fields are still substituted.
+`{{{ }}}` and untyped fields are substituted.
 
 `?target=cache` renders the cache populate template as the next refresh would (no bindings). When the
 cursor watermark read from the cache table does not match `cursor.type` (it is then dropped and the
@@ -750,7 +750,7 @@ and then checked, **never run**:
    transaction, and a `CREATE TABLE ... AS` as `... WITH NO DATA`, so a later statement that writes the
    table they create (`MERGE INTO` on a first build) is bound against its real columns.
 4. for `target=cache`, an `ATTACH ... (READ_ONLY)` in the template is executed, so the statements that
-   read the attached database are checked against it (they used to fail with `schema src does not exist`).
+   read the attached database are checked against it.
    A `DETACH` is executed only for a database this check attached; a database the server already has
    attached is used as it is (a `not_checked` warning, or `stale` if its file was replaced since). Everything the check attached is detached again afterwards. An `ATTACH`
    without `READ_ONLY` is not executed: it is a `not_checked` warning, and so is every statement that
@@ -937,7 +937,7 @@ Content-Type: application/json
 }
 ```
 
-On a read-only replica (`ducklake.read-only: true`) this answers `409 read_only_cache` ("the populate
+On a read-only replica (`cache.ducklake.read-only: true`) this answers `409 read_only_cache` ("the populate
 template belongs to the writer; edit it there"). A replica shares the populate SQL with the writer.
 
 **CLI:** `flapii cache update-template /customers -f cache.sql`
@@ -983,20 +983,19 @@ this refresh committed; it is absent when the refresh committed none (for exampl
 change). When a refresh of the same
 table is already running (warm-up, the scheduler, another request) nothing is started and the answer is
 **`409`** with a `Retry-After: 5` header and the body
-`{"status": "already_running", "endpoint": ..., "full": ...}`. It used to be a `200` with that body, which a
-script could not tell from a refresh that ran. A client that only needs the cache to be fresh can wait
+`{"status": "already_running", "endpoint": ..., "full": ...}`. A client that only needs the cache to be fresh can wait
 `Retry-After` seconds and ask again; `flapii cache refresh` reports it and exits non-zero.
 
 `full` is `true` when the refresh loaded the whole source: `?full=true`, a full-mode cache (no
 `cursor`), or an incremental cache's first build (no watermark yet). It used to echo `?full=` only.
 The audit row records the same value (column `full`).
 
-Refreshes run **one at a time per DuckLake catalog** - populate script, retention and audit row - and so
+Refreshes run **one at a time** - populate script, retention and audit row - and so
 do compaction, garbage collection, `drop-table` and `?target=cache&validate_only=1`. A refresh of another
 table waits for the running one; a second refresh of the SAME table answers `409 already_running` at once.
-Two populate templates that `DETACH DATABASE IF EXISTS src; ATTACH ... AS src` used to run in parallel
-and collide on the alias ("Database name src was already used by a different database for this meta
-transaction"), which invalidates the DuckDB database (see `503 database_invalidated` below).
+Two populate templates that `DETACH DATABASE IF EXISTS src; ATTACH ... AS src` would, run in parallel,
+collide on the alias ("Database name src was already used by a different database for this meta
+transaction"), and that invalidates the DuckDB database (see `503 database_invalidated` below).
 Serialisation prevents that crash; still give each populate template its own alias (`src_orders`,
 `src_events`), because an attach is process-wide and a shared one is detached under whatever else reads it.
 
@@ -1004,10 +1003,10 @@ Errors are JSON `{"error": ..., "reason": ...}`:
 
 | Status | When |
 |--------|------|
-| `200` | refreshed, or already running |
+| `200` | refreshed |
 | `400` | cache not enabled (`"error": "Cache is not enabled for this endpoint"`), or the refresh failed (`"error": "Cache refresh failed"`, `"reason"`: the error) |
 | `404` | unknown endpoint (`"error": "Endpoint not found"`) |
-| `409` | `ducklake.read-only: true`: `{"error":"read_only_cache","message":"... refresh it from the writer, e.g. `flapi cache refresh`"}` |
+| `409` | `cache.ducklake.read-only: true`: `{"error":"read_only_cache","message":"... refresh it from the writer, e.g. `flapi cache refresh`"}` |
 | `503` | `database_invalidated`: the DuckDB database was invalidated by an internal error; restart flapi |
 
 The `/cache/*` routes (`cache`, `cache/template`, `cache/refresh`, `cache/gc`, `cache/audit`) count only
@@ -1024,7 +1023,7 @@ refresh is one `schedule` later.
 
 #### POST /api/v1/_config/endpoints/{slug}/cache/gc
 
-Apply the cache's retention policy now (`cache.retention`, else `ducklake.retention`): expire the
+Apply the cache's retention policy now (`cache.retention`, else `cache.ducklake.retention`): expire the
 snapshots it allows, then delete the files no snapshot references any more. Only this table's snapshots
 are expired, including those of earlier incarnations (each CTAS full refresh and `--full` rebuild gives
 the table a new id). A file stays on disk while any retained snapshot can still see it, including another
@@ -1047,24 +1046,25 @@ Authorization: Bearer <token>
 }
 ```
 
-`status` is `expired`, `nothing_to_expire`, `no_policy` or `error`. `no_policy` has the message
-`no retention policy configured; nothing expired (set cache.retention or ducklake.retention)`.
+`status` is `expired`, `nothing_to_expire`, `no_policy`, `not_applicable` or `error`. `not_applicable` is the
+answer on a native cache, which keeps no snapshots. `no_policy` has the message
+`no retention policy configured; nothing expired (set the endpoint's cache.retention or cache.ducklake.retention in flapi.yaml)`.
 `bytes_freed` is the size of the data and delete files the expiry released.
 `warning` is present when snapshots beyond the policy are shared with another table and were kept
 (expiring them would discard that table's data too).
 `pinned_by` and `pinned_bytes` are present when files this table no longer needs (an old incarnation's, or
 superseded by a later refresh) are still on disk because ANOTHER table's retained snapshot can see them: one
 `pinned_by` entry per such endpoint, e.g. `"/orders (main.orders_cache: 3 snapshot(s) kept by no retention
-policy; set cache.retention or ducklake.retention)"`, and `pinned_bytes` is the size of those files. The
+policy; set the endpoint's cache.retention or cache.ducklake.retention in flapi.yaml)"`, and `pinned_bytes` is the size of those files. The
 status stays `nothing_to_expire` (nothing of THIS table was left to expire); the files go when that table's
 retention expires its snapshots. Without them the answer read `nothing_to_expire` / 0 bytes while the disk
 still held the old files.
 
 | Status | When |
 |--------|------|
-| `200` | `expired`, `nothing_to_expire`, `no_policy` |
+| `200` | `expired`, `nothing_to_expire`, `no_policy`, `not_applicable` |
 | `404` | unknown endpoint |
-| `409` | `ducklake.read-only: true` (`read_only_cache`: "snapshots are expired by the writer: ...") |
+| `409` | `cache.ducklake.read-only: true` (`read_only_cache`: "snapshots are expired by the writer: ...") |
 | `500` | `status: "error"`; the expiry failed (the audit row has the scrubbed error) |
 
 **CLI:** `flapii cache gc /customers`
@@ -1074,10 +1074,13 @@ still held the old files.
 #### POST /api/v1/_config/cache/drop-table
 
 Drop a cache table that no endpoint uses any more. A changed `schema:` or `table:` leaves the old one
-behind, and no endpoint's retention matches it. The table is dropped. Every snapshot since its first one
+behind, and no endpoint's retention matches it. The table is dropped. With DuckLake, every snapshot since its first one
 that touched no live table is expired (its own history, the `DROP`, a `CREATE SCHEMA`). Then the files no
 snapshot references are deleted. Snapshots of live tables are left to their own retention. Its last files
 are deleted once those snapshots expire too. An audit row with `sync_type` `drop_table` is recorded.
+
+The database of a native cache can hold tables of your own. There the route drops only a table that, by the
+audit log, a refresh built and nobody dropped since; anything else answers `409 not_a_cache_table`.
 
 ```http
 POST /api/v1/_config/cache/drop-table HTTP/1.1
@@ -1097,9 +1100,9 @@ Content-Type: application/json
 
 | Status | When |
 |--------|------|
-| `400` | `invalid_request` (no `table`), or `ducklake_disabled` |
+| `400` | `invalid_request` (no `table`) |
 | `404` | `table_not_found` |
-| `409` | `cache_table_in_use` (a configured endpoint caches into it), `protected_table` (schema `audit`), `read_only_cache` |
+| `409` | `cache_table_in_use` (a configured endpoint caches into it), `not_a_cache_table` (native: flAPI did not build it), `protected_table` (schema `audit`), `read_only_cache` |
 
 Snapshots in the dropped table's window that touched a live table belong to that table's history. Its
 retention policy is applied right away (not at its next refresh), so the dropped table's files go as soon
@@ -1115,7 +1118,7 @@ An endpoint without a retention policy is named with `no retention policy`.
 
 Run DuckLake compaction now: merge adjacent small files, rewrite delete-heavy files
 (`compaction.delete-threshold`), and delete the files they replaced. The scheduled job
-(`ducklake.compaction.schedule`) does the same for the whole catalog. This route runs whether or not
+(`cache.ducklake.compaction.schedule`) does the same for the whole catalog. This route runs whether or not
 `compaction.enabled` is set.
 
 ```http
@@ -1137,12 +1140,12 @@ No body (or `{}`) compacts the whole catalog. `endpoint` (with an optional `meth
 
 `files_rewritten` is present when DuckLake reports how many files it replaced. An audit row with
 `sync_type` `compaction` is recorded: a catalog-wide run under an empty `cache_table` AND an empty
-`cache_schema` (it used to be `main`), a table run under that table.
+`cache_schema`, a table run under that table.
 
 | Status | When |
 |--------|------|
 | `200` | compacted |
-| `400` | `ducklake_disabled`, `invalid_request`, or `no_cache` (the endpoint has no cache) |
+| `400` | `ducklake_disabled` (a native cache has nothing to compact), `invalid_request`, or `no_cache` (the endpoint has no cache) |
 | `404` | `endpoint_not_found` |
 | `409` | `read_only_cache` |
 | `500` | `status: "error"`: a compaction step failed (`message` names it) |
@@ -1184,7 +1187,8 @@ Authorization: Bearer <token>
 
 `full` is `true` for a refresh that loaded the whole source (a forced `--full`, a full-mode cache, or an
 incremental cache's first build). The column is added to an existing audit table (`ALTER TABLE ... ADD
-COLUMN IF NOT EXISTS "full"`) when a writer starts; rows written before read `false`.
+COLUMN IF NOT EXISTS "full"`) when a writer starts; rows written before read `false`. `snapshot_id` is null
+on a native cache, and for a refresh that changed nothing. The answer is `[]` while nothing has been recorded.
 
 ---
 
@@ -1207,9 +1211,9 @@ Authorization: Bearer <token>
 
 `event_id` is a UUIDv4. `sync_type` is the refresh mode (`full`, `append`, `merge`),
 `garbage_collection`, `compaction` or `drop_table`. `rows_affected` is the sum over the template's statements. The log is bounded: the
-newest 1000 rows per cache table are kept.
+newest 1000 rows per cache table are kept, and the row of its last successful refresh.
 
-> **Implementation:** `src/config_service.cpp`, `src/cache_manager.cpp` | **Tests:** `test/integration/test_ducklake_cache.tavern.yaml`, `test/integration/test_ducklake_comprehensive.tavern.yaml`
+> **Implementation:** `src/config_service.cpp`, `src/cache_manager.cpp` | **Tests:** `test/integration/test_cache_native.py`, `test/integration/test_ducklake_cache.tavern.yaml`, `test/integration/test_ducklake_comprehensive.tavern.yaml`
 
 ---
 
@@ -2031,7 +2035,7 @@ Prints the server's answer (`status`, `duration_ms`, `files_rewritten` when Duck
 
 #### cache gc
 
-Apply a cache's retention policy now (`POST /api/v1/_config/endpoints/{slug}/cache/gc`) to expire old snapshots and delete unreferenced files.
+Apply a cache's retention policy now (`POST /api/v1/_config/endpoints/{slug}/cache/gc`) to expire old snapshots and delete unreferenced files. On a native cache there is nothing to do (`not_applicable`).
 
 ```bash
 flapii cache gc /customers
@@ -2042,7 +2046,7 @@ flapii cache gc /orders --method GET
 
 #### cache drop-table
 
-Drop an unused DuckLake cache table (`POST /api/v1/_config/cache/drop-table`) and clean up its unreferenced snapshots and files.
+Drop an unused cache table (`POST /api/v1/_config/cache/drop-table`); with DuckLake also its unreferenced snapshots and files.
 
 ```bash
 flapii cache drop-table old.customers_cache

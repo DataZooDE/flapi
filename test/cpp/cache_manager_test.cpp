@@ -30,6 +30,24 @@
 using namespace flapi;
 using namespace flapi::test;
 
+const char* kDuckLakeConfig = R"(
+project-name: audit-test
+project-description: Audit timing test
+http-port: 8080
+template:
+  path: ./sqls
+cache:
+  backend: ducklake
+  ducklake:
+    alias: cache
+    metadata-path: ./cache.ducklake
+    data-path: ./cache_data
+connections:
+  test:
+    properties:
+      path: ./data.parquet
+)";
+
 TEST_CASE("CacheManager determineCacheMode respects cursor and primary keys", "[cache_manager]") {
     CacheConfig config;
     config.enabled = true;
@@ -52,7 +70,7 @@ TEST_CASE("CacheManager joinStrings produces comma separated values", "[cache_ma
 }
 
 TEST_CASE("CacheManager addQueryCacheParamsIfNecessary toggles based on cache enablement", "[cache_manager]") {
-    TempTestConfig temp("cache_manager_params");
+    TempTestConfig temp(kDuckLakeConfig, "cache_manager_params");
     auto config_manager = temp.createConfigManager();
 
     // Use explicit type to avoid ambiguous constructor call
@@ -235,7 +253,7 @@ public:
 };
 
 TEST_CASE("CacheManager refreshDuckLakeCache builds correct params", "[cache_manager]") {
-    TempTestConfig temp("cache_refresh_params");
+    TempTestConfig temp(kDuckLakeConfig, "cache_refresh_params");
     auto config_manager = temp.createConfigManager();
 
     auto adapter = std::make_shared<RecordingCacheAdapter>();
@@ -300,7 +318,7 @@ TEST_CASE("CacheManager refreshDuckLakeCache builds correct params", "[cache_man
 }
 
 TEST_CASE("CacheManager refreshDuckLakeCache snapshot fallback", "[cache_manager]") {
-    TempTestConfig temp("cache_snapshot_fallback");
+    TempTestConfig temp(kDuckLakeConfig, "cache_snapshot_fallback");
     auto config_manager = temp.createConfigManager();
 
     auto adapter = std::make_shared<RecordingCacheAdapter>();
@@ -325,7 +343,7 @@ TEST_CASE("CacheManager refreshDuckLakeCache snapshot fallback", "[cache_manager
 }
 
 TEST_CASE("CacheManager refreshDuckLakeCache retention SQL generation", "[cache_manager]") {
-    TempTestConfig temp("cache_retention");
+    TempTestConfig temp(kDuckLakeConfig, "cache_retention");
     auto config_manager = temp.createConfigManager();
 
     auto adapter = std::make_shared<RecordingCacheAdapter>();
@@ -621,7 +639,7 @@ TEST_CASE("CacheManager refreshDuckLakeCache retention SQL generation", "[cache_
 }
 
 TEST_CASE("CacheManager recordSyncEvent does not throw", "[cache_manager]") {
-    TempTestConfig temp("cache_sync_event");
+    TempTestConfig temp(kDuckLakeConfig, "cache_sync_event");
     auto config_manager = temp.createConfigManager();
 
     auto adapter = std::make_shared<RecordingCacheAdapter>();
@@ -781,8 +799,11 @@ public:
 
     void executeDuckLakeQuery(const std::string& query,
                               const std::map<std::string, std::string>& params) override {
-        ++refresh_count;
-        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        // The refresh's own writes to the audit log are not refreshes.
+        if (query.find("audit") == std::string::npos) {
+            ++refresh_count;
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        }
         std::lock_guard<std::mutex> lock(mutex);
         RecordingCacheAdapter::executeDuckLakeQuery(query, params);
     }
@@ -794,7 +815,7 @@ public:
 };
 
 TEST_CASE("CacheManager suppresses duplicate in-flight refreshes per table", "[cache_manager][inflight]") {
-    TempTestConfig temp("cache_inflight");
+    TempTestConfig temp(kDuckLakeConfig, "cache_inflight");
     auto config_manager = temp.createConfigManager();
     auto adapter = std::make_shared<SlowCountingCacheAdapter>();
     CacheManager cache_manager(adapter);
@@ -914,27 +935,8 @@ cache:
     REQUIRE(adapter->refresh_count.load() >= 1);
 }
 
-namespace {
-const char* kDuckLakeAuditConfig = R"(
-project-name: audit-test
-project-description: Audit timing test
-http-port: 8080
-template:
-  path: ./sqls
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: ./cache.ducklake
-  data-path: ./cache_data
-connections:
-  test:
-    properties:
-      path: ./data.parquet
-)";
-}
-
 TEST_CASE("CacheManager records refresh timing, rows and snapshot in the audit", "[cache_manager][audit]") {
-    TempTestConfig temp(kDuckLakeAuditConfig, "cache_audit_timing");
+    TempTestConfig temp(kDuckLakeConfig, "cache_audit_timing");
     auto config_manager = temp.createConfigManager();
 
     auto adapter = std::make_shared<RecordingCacheAdapter>();
@@ -968,7 +970,7 @@ TEST_CASE("A refresh that committed no snapshot records no snapshot_id", "[cache
     // The audit and the refresh answer used to carry whatever snapshot the
     // table lookup found newest - a guessed id, or a PREVIOUS refresh's. A
     // refresh that committed nothing has no snapshot of its own: null.
-    TempTestConfig temp(kDuckLakeAuditConfig, "cache_audit_no_snapshot");
+    TempTestConfig temp(kDuckLakeConfig, "cache_audit_no_snapshot");
     auto config_manager = temp.createConfigManager();
 
     auto adapter = std::make_shared<RecordingCacheAdapter>();
@@ -996,7 +998,7 @@ TEST_CASE("A refresh that committed no snapshot records no snapshot_id", "[cache
 }
 
 TEST_CASE("CacheManager failed refresh still records a duration", "[cache_manager][audit]") {
-    TempTestConfig temp(kDuckLakeAuditConfig, "cache_audit_failure");
+    TempTestConfig temp(kDuckLakeConfig, "cache_audit_failure");
     auto config_manager = temp.createConfigManager();
 
     EndpointConfig endpoint;

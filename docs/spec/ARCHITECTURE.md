@@ -55,7 +55,7 @@ graph TB
     subgraph "Data Layer"
         DuckDB[(DuckDB Engine)]
         Extensions[DuckDB Extensions<br/>postgres, httpfs, etc.]
-        DuckLake[(DuckLake Cache)]
+        CacheTables[(Cache tables<br/>native or DuckLake)]
     end
 
     HTTP --> APIServer
@@ -88,7 +88,7 @@ graph TB
 
     DatabaseManager --> DuckDB
     DuckDB --> Extensions
-    CacheManager --> DuckLake
+    CacheManager --> CacheTables
 ```
 
 ## Layered Architecture
@@ -117,7 +117,7 @@ Business logic for handling requests:
 Shared services and state management:
 - **ConfigManager** - Configuration facade (see [components/config-system.md](./components/config-system.md))
 - **DatabaseManager** - DuckDB access, one per server, injected (see [components/query-execution.md](./components/query-execution.md))
-- **CacheManager** - DuckLake caching (see [components/caching.md](./components/caching.md))
+- **CacheManager** - Endpoint caches, native or DuckLake (see [components/caching.md](./components/caching.md))
 
 ### Layer 5: Execution Layer
 Query preparation and execution:
@@ -129,7 +129,7 @@ Query preparation and execution:
 Storage and external data access:
 - **DuckDB** - In-process OLAP database engine
 - **Extensions** - Data source connectors (postgres, httpfs, json, etc.)
-- **DuckLake** - Table versioning for cached results
+- **DuckLake** - Optional store for the caches: snapshots, and several instances on one catalog
 
 ## Key Components
 
@@ -146,8 +146,8 @@ Storage and external data access:
 | **SQLTemplateProcessor** | `src/sql_template_processor.cpp` | Mustache template processing |
 | **RequestHandler** | `src/request_handler.cpp` | HTTP request processing |
 | **RequestValidator** | `src/request_validator.cpp` | Parameter validation |
-| **CacheManager** | `src/cache_manager.cpp` | DuckLake cache operations |
-| **HeartbeatWorker** | `src/heartbeat_worker.cpp` | Background endpoint warm-up (every `heartbeat.worker-interval`, default 60 s) and cache refresh scheduler (on by default; checks every `ducklake.scheduler.scan-interval`, default `min(worker-interval, shortest cache.schedule)`) plus DuckLake compaction on `ducklake.compaction.schedule`; calls `APIServer::warmEndpoint()` / `CacheManager::refreshCache()` directly, never the HTTP router |
+| **CacheManager** | `src/cache_manager.cpp` | Cache operations, native and DuckLake |
+| **HeartbeatWorker** | `src/heartbeat_worker.cpp` | Background endpoint warm-up (every `heartbeat.worker-interval`, default 60 s) and cache refresh scheduler (on by default; checks every `cache.scheduler.scan-interval`, default `min(worker-interval, shortest cache.schedule)`) plus DuckLake compaction on `cache.ducklake.compaction.schedule`; calls `APIServer::warmEndpoint()` / `CacheManager::refreshCache()` directly, never the HTTP router |
 | **MCPRouteHandlers** | `src/mcp_route_handlers.cpp` | MCP JSON-RPC, SSE `listChanged` stream, Tasks, and MCP `2026-07-28` handlers |
 | **MCPToolHandler** | `src/mcp_tool_handler.cpp` | MCP tool execution and response shaping |
 | **MCPSessionManager** | `src/mcp_session_manager.cpp` | Legacy MCP session state and SSE subscriber tracking |

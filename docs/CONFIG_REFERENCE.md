@@ -19,7 +19,7 @@ This document provides a complete reference for all configuration options in flA
    - [2.3 Connections](#23-connections)
    - [2.4 DuckDB Configuration](#24-duckdb-configuration)
    - [2.4.1 DuckDB Hardening (`duckdb-hardening`)](#241-duckdb-hardening-duckdb-hardening)
-   - [2.5 DuckLake Configuration](#25-ducklake-configuration)
+   - [2.5 Cache Configuration](#25-cache-configuration)
    - [2.6 MCP Configuration](#26-mcp-configuration)
    - [2.7 Authentication (Global)](#27-authentication-global)
    - [2.8 Rate Limiting (Global)](#28-rate-limiting-global)
@@ -107,7 +107,7 @@ project/
 │   └── common/             # Shared configuration fragments
 │       └── auth.yaml
 ├── data/                   # Local data files (Parquet, CSV, etc.)
-└── cache/                  # DuckLake cache storage (auto-created)
+└── flapi_cache.db          # Endpoint caches (created when an endpoint has one)
 ```
 
 ### Quick Start
@@ -405,7 +405,7 @@ connections:
       ATTACH '/data/snapshot.sqlite' AS snap (TYPE sqlite);
 ```
 
-A **read served from the DuckLake cache** (an endpoint with `cache.enabled` and a `cache.template-file`)
+A **read served from the cache** (an endpoint with `cache.enabled` and a `cache.template-file`)
 does not take the lock: its serving template reads the cache table, not the source. The populate
 template and every uncached read still do. A cached endpoint without a `template-file` serves its source
 query, so it keeps the lock. Do not join the source into a cached endpoint's serving template on a
@@ -415,7 +415,7 @@ An explicit value always wins over the detection.
 
 A **cache populate** that reads the source takes the same lock for the duration of the populate script, so a
 write to a SQLite source issued during a slow populate waits for it (and the populate is never run against a
-concurrent writer). Lock order is always the DuckLake catalog write lock first, the source lock second; a
+concurrent writer). Lock order is always the cache's write lock first, the source lock second; a
 write releases its source lock before any `refresh-on-write` / `invalidate-on-write` refresh starts.
 - **SQLite startup validation (fail-fast):** When a connection `init` attaches a SQLite database (`ATTACH ... (TYPE sqlite)`), flAPI validates local file paths and `file:` URIs (non-memory paths) at startup so missing or unreadable SQLite files fail fast with a clear error instead of silently creating an empty database or failing at first request.
 - Use environment variable substitution for sensitive values
@@ -428,11 +428,11 @@ Configures the embedded DuckDB database engine.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `duckdb.db_path` | string | `:memory:` | Path to persistent database file |
+| `duckdb.db_path` | string | see below | Path of flAPI's own database file, or `:memory:` |
 | `duckdb.access_mode` | string | `READ_WRITE` | Database access mode: `READ_WRITE` or `READ_ONLY` |
 | `duckdb.threads` | integer | auto | Number of threads for query parallelism |
 | `duckdb.max_memory` | string | auto | Memory limit (e.g., `4GB`, `512MB`) |
-| `duckdb.default_order` | string | - | Default sort order: `ASC` or `DESC`. With `ducklake.enabled` it is set per flAPI connection, not globally, because DuckLake's own catalog queries need the ascending default |
+| `duckdb.default_order` | string | - | Default sort order: `ASC` or `DESC`. With `cache.backend: ducklake` it is set per flAPI connection, not globally, because DuckLake's own catalog queries need the ascending default |
 | `duckdb.default-extensions` | list | `[httpfs, ducklake, fts, json, postgres, sqlite, parquet]` | Extensions installed and loaded at startup. Extensions built into the binary (`core_functions`, `parquet`, `json`, `icu`) are skipped: nothing is downloaded for them. `[]` loads none. A scalar is refused. |
 | `duckdb.allow-unsigned-extensions` | boolean | `true` | Passed as DuckDB's `allow_unsigned_extensions` at engine initialization. Defaults to `true` so custom/third-party extensions (such as ERPL or URL-repository extensions) can load; emits a startup/`--validate-config` warning when `true` while `external-access: restricted`. Set `false` to disallow unsigned extensions. |
 | `duckdb.TimeZone` | string | `UTC` | The session time zone (IANA name). Defaults to `UTC` whatever the host `TZ` is; the key is matched case-insensitively (`timezone:` works). Applied with `SET GLOBAL` once the engine is open (the setting belongs to ICU, which is not loaded when the config is read) and logged at startup as `DuckDB TimeZone: UTC`. If that fails, each connection retries with its own `SET` and a warning says so |
@@ -450,7 +450,13 @@ duckdb:
 ```
 
 **Notes:**
-- Omit `db_path` or set to `:memory:` for an in-memory database
+- **Without `db_path`** the database is in memory, unless an endpoint has a cache and `cache.backend` is `native`
+  (the default): then it is `flapi_cache.db` in the directory flAPI is started from, and startup logs
+  `Endpoint caches are kept in <absolute path>`. Set `db_path: ':memory:'` to stay in memory: every start then builds
+  the caches again. `--validate-config`, `flapi pack` and an embedding host never create the file.
+- Only one process can have a database file open. A second flAPI on it exits with `1` and names the file.
+- A database file keeps what a connection's `init` creates in it, so write `CREATE TABLE IF NOT EXISTS`: a plain
+  `CREATE TABLE` stops the second start.
 - Any other key-value pairs are passed directly as DuckDB settings
 - **Persistent DuckDB secrets are visible to templates.** DuckDB loads the secrets in
   `~/.duckdb/stored_secrets` of the user flAPI runs as, and any template can list them (values redacted) with
@@ -520,7 +526,7 @@ scalar there is handed to DuckDB as a setting).
 | `duckdb-hardening.allowed-paths` | list | `[]` | Extra single files, same rules without the trailing `/` |
 
 An unknown key inside the block, a scalar where a list belongs, or an empty entry stops startup.
-An operator can enforce a minimum restriction floor with `--external-access-floor <full|restricted>` or `FLAPI_EXTERNAL_ACCESS_FLOOR` (CLI overrides env; effective mode is `max(floor, config)` where `restricted` > `full`). Under `restricted` (by config, `auto` on remote, or floor), any `http://` or `https://` URL containing userinfo (`user@host` or `user:pass@host`) in `allowed-directories`, `allowed-paths`, `template.path`, `ducklake.data-path`, or `--config` is refused at startup and `--validate-config` without disclosing the password.
+An operator can enforce a minimum restriction floor with `--external-access-floor <full|restricted>` or `FLAPI_EXTERNAL_ACCESS_FLOOR` (CLI overrides env; effective mode is `max(floor, config)` where `restricted` > `full`). Under `restricted` (by config, `auto` on remote, or floor), any `http://` or `https://` URL containing userinfo (`user@host` or `user:pass@host`) in `allowed-directories`, `allowed-paths`, `template.path`, `cache.ducklake.data-path`, or `--config` is refused at startup and `--validate-config` without disclosing the password.
 
 ```yaml
 duckdb-hardening:
@@ -533,7 +539,7 @@ duckdb-hardening:
 **What `restricted` does**, once, at the very end of startup (after the DuckLake ATTACH, connection inits and
 the cloud credentials), in this order:
 
-1. Loads the extensions flAPI needs: `httpfs`, `ducklake` (cache on), `azure` (when something names `az://`),
+1. Loads the extensions flAPI needs: `httpfs`, `ducklake` (with `cache.backend: ducklake`), `azure` (when something names `az://`),
    every extension a connection `init` LOADs/INSTALLs, and `aws` for its `CREDENTIAL_CHAIN` (an AWS Secrets
    Manager `init` runs in a private DuckDB and is not affected). Turns
    `autoinstall_known_extensions` off.
@@ -604,34 +610,78 @@ The policy is logged once at startup:
 > **Implementation:** `src/database_manager.cpp` (`applyExternalAccessPolicy`), `src/external_access_policy.cpp` |
 > **Tests:** `test/integration/test_external_access.py`
 
-### 2.5 DuckLake Configuration
+### 2.5 Cache Configuration
 
-Configures DuckLake for snapshot-based caching with time-travel capabilities.
+The top-level `cache:` block sets where endpoint caches are stored and when they are built. An endpoint
+switches its own cache on with a `cache:` block in its own file ([§6](#6-cache-configuration)); the two
+blocks share a name, not their keys.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `ducklake.enabled` | boolean | `false` | Enable DuckLake caching system |
-| `ducklake.alias` | string | `"cache"` | Catalog alias for DuckLake tables |
-| `ducklake.metadata-path` | string | - | DuckLake metadata catalog: a DuckDB file path, or `sqlite:`/`postgres:`/`mysql:` connection string. A missing parent directory of a local file is created (a read-only replica refuses to start instead). Shown redacted (`password=<redacted>`) in config API answers and logs |
-| `ducklake.data-path` | string | - | Directory (or object-store prefix) for DuckLake data files; a missing local directory is created |
-| `ducklake.data-inlining-row-limit` | integer | - | Maximum rows to inline in metadata. Keep it to a few thousand: at or above the size of a large merge delta (~112k rows at 200000) refreshes were 60-100x slower |
-| `ducklake.override-data-path` | boolean | `false` | Attach with `OVERRIDE_DATA_PATH`: use this `data-path` although the catalog recorded another one. A catalog stores its data path as an absolute path, so a catalog prebuilt elsewhere (CI, another directory, another image path) otherwise fails with `DATA_PATH parameter ... does not match existing data path in the catalog` |
-| `ducklake.warmup` | string | `always` | When caches are built at startup: `always` (re-run every populate query), `if-empty` (only tables that do not exist yet), `never` (none). See below. |
-| `ducklake.read-only` | boolean | `false` | Attach the catalog `READ_ONLY`, for replicas serving a catalog another process writes. Implies `warmup: never`, no scheduled refresh, retention or compaction, and `409` from the config service's cache mutations. A cache not yet built is checked again (at most every 5 s on requests, and on every scheduler scan) and served once the writer has built it; that needs a shared Postgres/SQLite/MySQL catalog while the writer runs: several replicas can share a DuckDB-file catalog, but no writer can open it while one of them holds it, and a replica does not start while a writer server holds it. A replica needs the writer's `connections:` names (placeholder properties are fine) and logs that its scheduler is off. |
+| `cache.backend` | string | `native` | Where cache tables live: `native`, flAPI's own database ([`duckdb.db_path`](#24-duckdb-configuration), by default `./flapi_cache.db`), or `ducklake`. [Which one?](guides/caching.md#native-or-ducklake) |
+| `cache.warmup` | string | `always` | When caches are built at startup: `always` (re-run every populate query), `if-empty` (only tables that do not exist yet), `never` (none). An endpoint's own `cache.warmup` overrides it. See below. |
+| `cache.scheduler.enabled` | boolean | `true` | Run endpoint `cache.schedule` refreshes; see [Scheduler](#cache-scheduler) |
+| `cache.scheduler.scan-interval` | string | see below | How often due caches are looked for; see [Scheduler](#cache-scheduler) |
+| `cache.ducklake` | map | - | Settings of the DuckLake catalog, below. Refused unless `backend: ducklake` |
 
-**Warm-up.** `if-empty` suits a persistent `db_path` or a shared catalog: a restart serves what is already
+An unknown key inside the block is a startup warning, and an endpoint key written here by mistake
+(`schedule`, `table`, ...) is named as such.
+
+#### Native backend
+
+Needs no settings. The cache tables and the audit log (`audit.sync_events`) are ordinary tables in flAPI's own
+database, which belongs to one process at a time. It keeps the current data only, so on a native cache
+
+- `cache.retention` has no effect; startup and `--validate-config` warn,
+- `AT (VERSION => ...)` and `AT (TIMESTAMP => ...)` on a cached endpoint answer `400 time_travel_requires_ducklake`,
+  and startup and `--validate-config` warn when the template names the cache table that way,
+- `flapii cache gc` reports `not_applicable`, and `flapii cache compact` answers `400 ducklake_disabled`,
+- flAPI writes and drops only tables that, by the audit log, a refresh built. A refresh whose `cache.table` is
+  already in the database as somebody else's table fails, leaves it alone, and the endpoint answers
+  `503 cache_build_failed`: choose another `table` or `schema`.
+  Data and audit row are committed together (a template with its own `BEGIN`/`COMMIT` commits before its row).
+
+The caches of an [embedded](guides/embedding.md) flAPI go into the host's database. An endpoint whose cache is the
+server's first, added through the config service, is cached in memory until the next start (without `db_path`); the
+answer to a refresh says so in `warning`.
+
+#### DuckLake backend
+
+Snapshot-based caching with time travel, retention and a catalog that several instances can share.
+`metadata-path` and `data-path` are required.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `cache.ducklake.alias` | string | `"cache"` | Catalog alias for DuckLake tables |
+| `cache.ducklake.metadata-path` | string | - | DuckLake metadata catalog: a DuckDB file path, or `sqlite:`/`postgres:`/`mysql:` connection string. A missing parent directory of a local file is created (a read-only replica refuses to start instead). Shown redacted (`password=<redacted>`) in config API answers and logs |
+| `cache.ducklake.data-path` | string | - | Directory (or object-store prefix) for DuckLake data files; a missing local directory is created |
+| `cache.ducklake.read-only` | boolean | `false` | Attach the catalog `READ_ONLY`, for replicas serving a catalog another process writes. Implies `warmup: never`, no scheduled refresh, retention or compaction, and `409` from the config service's cache mutations. A cache not yet built is checked again (at most every 5 s on requests, and on every scheduler scan) and served once the writer has built it; that needs a shared Postgres/SQLite/MySQL catalog while the writer runs: several replicas can share a DuckDB-file catalog, but no writer can open it while one of them holds it, and a replica does not start while a writer server holds it. A replica needs the writer's `connections:` names (placeholder properties are fine) and logs that its scheduler is off. |
+| `cache.ducklake.data-inlining-row-limit` | integer | - | Maximum rows to inline in metadata. Keep it to a few thousand: at or above the size of a large merge delta (~112k rows at 200000) refreshes were 60-100x slower |
+| `cache.ducklake.override-data-path` | boolean | `false` | Attach with `OVERRIDE_DATA_PATH`: use this `data-path` although the catalog recorded another one. A catalog stores its data path as an absolute path, so a catalog prebuilt elsewhere (CI, another directory, another image path) otherwise fails with `DATA_PATH parameter ... does not match existing data path in the catalog` |
+
+```yaml
+cache:
+  backend: ducklake
+  warmup: if-empty
+  ducklake:
+    metadata-path: ./cache.ducklake
+    data-path: ./cache_data
+```
+
+**Warm-up.** `if-empty` suits a cache that survives a restart (a database file on a volume, or a DuckLake
+catalog): a restart serves what is already
 there. With `never`, a cache whose table does not exist is **unbuilt**: its endpoint answers `503`
 `cache_not_built`, and `/health` answers `200` with `status: degraded` and an `unbuilt` list, so a startup
 probe or CI smoke test passes while a monitor still sees it. The scheduler, `POST …/cache/refresh` and
 `flapi cache refresh` build it later. Precedence: `read-only` > `--cache-warmup` / `FLAPI_CACHE_WARMUP` >
-endpoint `cache.warmup` > `ducklake.warmup`.
+the endpoint's `cache.warmup` > the top-level `cache.warmup`.
 
-**Retention Configuration:**
+**Retention Configuration (DuckLake):**
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `ducklake.retention.keep-last-snapshots` | integer | - | Number of snapshots to retain per table |
-| `ducklake.retention.max-snapshot-age` | string | - | Delete snapshots older than this (e.g., `30d`, `7d`) |
+| `cache.ducklake.retention.keep-last-snapshots` | integer | - | Number of snapshots to retain per table |
+| `cache.ducklake.retention.max-snapshot-age` | string | - | Delete snapshots older than this (e.g., `30d`, `7d`) |
 
 The global block is the default for every cache that has **no `retention:` block of its own**. An
 endpoint's `cache.retention` replaces it as a whole (the two are not merged). Retention runs after each
@@ -645,13 +695,13 @@ after a `--full` the old copy stays until the last snapshot before the rebuild l
 To remove a table no endpoint uses any more (for example after changing `cache.schema`), call
 `POST /api/v1/_config/cache/drop-table` (`flapii cache drop-table schema.table`).
 
-**Compaction Configuration:**
+**Compaction Configuration (DuckLake):**
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `ducklake.compaction.enabled` | boolean | `false` | Enable automatic compaction. Needs a `schedule` as well |
-| `ducklake.compaction.schedule` | string | - | How often: an interval (`30m`, `6h`, `1d`) or `@hourly`, `@daily`, `@midnight`, `@weekly`. Anything else (including a cron expression) stops startup with an error naming the key. Without `compaction.enabled: true` it has no effect, and startup warns |
-| `ducklake.compaction.delete-threshold` | number | DuckLake's `0.95` | Fraction of deleted rows (`0 < x <= 1`) above which `ducklake_rewrite_data_files` rewrites a data file. A merge cache's delete files rarely reach DuckLake's default, so refreshes slow down as they pile up. Set about refreshes between compactions × the share of rows a refresh changes (1% x 5 = `0.05`); `0.2` never triggered with 1% deltas. Out of range stops startup |
+| `cache.ducklake.compaction.enabled` | boolean | `false` | Enable automatic compaction. Needs a `schedule` as well |
+| `cache.ducklake.compaction.schedule` | string | - | How often: an interval (`30m`, `6h`, `1d`) or `@hourly`, `@daily`, `@midnight`, `@weekly`. Anything else (including a cron expression) stops startup with an error naming the key. Without `compaction.enabled: true` it has no effect, and startup warns |
+| `cache.ducklake.compaction.delete-threshold` | number | DuckLake's `0.95` | Fraction of deleted rows (`0 < x <= 1`) above which `ducklake_rewrite_data_files` rewrites a data file. A merge cache's delete files rarely reach DuckLake's default, so refreshes slow down as they pile up. Set about refreshes between compactions × the share of rows a refresh changes (1% x 5 = `0.05`); `0.2` never triggered with 1% deltas. Out of range stops startup |
 
 Compaction runs once per catalog per period: `ducklake_merge_adjacent_files`, `ducklake_rewrite_data_files`
 and a file cleanup. Each run writes an audit row with `sync_type` `compaction`, and when it last ran
@@ -662,12 +712,12 @@ survives a restart. A one-shot `flapi cache refresh` also compacts when compacti
 `cache_table` and `cache_schema`. To compact now, whatever the schedule (and even with
 `compaction.enabled: false`): `flapii cache compact [path]` / `POST /api/v1/_config/cache/compact`.
 
-**Scheduler Configuration:**
+<a id="cache-scheduler"></a>**Scheduler Configuration:**
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `ducklake.scheduler.enabled` | boolean | `true` | Run `cache.schedule` refreshes. On by default; `false` turns scheduled refreshes off (startup logs a warning naming how many caches are affected) |
-| `ducklake.scheduler.scan-interval` | string | see below | How often the scheduler checks which caches are due (`1s`, `30s`, `5m`). An invalid value stops startup |
+| `cache.scheduler.enabled` | boolean | `true` | Run `cache.schedule` refreshes. On by default; `false` turns scheduled refreshes off (startup logs a warning naming how many caches are affected) |
+| `cache.scheduler.scan-interval` | string | see below | How often the scheduler checks which caches are due (`1s`, `30s`, `5m`). An invalid value stops startup |
 
 Without `scan-interval`, schedules are checked every `min(heartbeat.worker-interval, shortest cache.schedule)`,
 never more often than once a second. Startup logs `Cache scheduler on: N scheduled cache(s), checked every X s`,
@@ -676,33 +726,34 @@ scan). Endpoints that share one cache table share one schedule.
 
 **No refresh at boot.** Startup warm-up builds the caches (see `warmup` above); the scheduler does not
 refresh them again straight away. A cache's first scheduled refresh is one `schedule` after its last real
-refresh — this run's warm-up, else the newest snapshot in the catalog, else process start. A refresh through
+refresh — this run's warm-up, else the last one of an earlier process, else process start. A refresh through
 the config service counts as a real refresh.
 
 **Example:**
 
 ```yaml
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: ./data/cache.ducklake
-  data-path: ./data/cache
-  retention:
-    keep-last-snapshots: 10
-    max-snapshot-age: 30d
-  compaction:
-    enabled: true
-    schedule: '@daily'
+cache:
+  backend: ducklake
   scheduler:
     scan-interval: 30s
+  ducklake:
+    alias: cache
+    metadata-path: ./data/cache.ducklake
+    data-path: ./data/cache
+    retention:
+      keep-last-snapshots: 10
+      max-snapshot-age: 30d
+    compaction:
+      enabled: true
+      schedule: '@daily'
 ```
 
-**Audit log.** Every refresh and compaction writes a row to the catalog's `audit.sync_events` table
-(`event_id` is a UUIDv4). Its `full` column (BOOLEAN) is `true` for a refresh that loaded the whole
-source: a forced `--full`, a full-mode cache, or an incremental cache's first build. It is bounded: the newest 1000 rows per cache table are kept, and older audit
-snapshots are expired together with the cache's own.
+**Audit log.** Every refresh and compaction writes a row to the `audit.sync_events` table next to the caches
+(`event_id` is a UUIDv4; `snapshot_id` is null on a native cache). Its `full` column (BOOLEAN) is `true` for a refresh that loaded the whole
+source: a forced `--full`, a full-mode cache, or an incremental cache's first build. It is bounded: the newest 1000 rows per cache table are kept, and the row of its last successful refresh however
+old it is (a native cache takes its watermark from it). With DuckLake, older audit snapshots are expired as well.
 
-> **Implementation:** `src/cache_manager.cpp` | **Tests:** `test/cpp/database_manager_ducklake_test.cpp`, `test/integration/test_ducklake_cache.tavern.yaml`
+> **Implementation:** `src/cache_manager.cpp` | **Tests:** `test/cpp/database_manager_ducklake_test.cpp`, `test/cpp/cache_native_test.cpp`, `test/integration/test_cache_native.py`, `test/integration/test_cache_backends_e2e.py`, `test/integration/test_ducklake_cache.tavern.yaml`
 
 ### 2.6 MCP Configuration
 
@@ -728,8 +779,8 @@ Configures the Model Context Protocol (MCP) server.
 > **MCP has no port or host of its own.** It is served by the same server as the
 > REST API, on the HTTP port and host (`http-port`, `-p/--port`/`FLAPI_PORT`,
 > `--host`/`FLAPI_HOST`), at `mcp.path` (default `/mcp`) and at `/mcp/jsonrpc`. `mcp.port`, `mcp.host` and
-> `mcp.allow-list-changed-notifications` were documented in earlier versions but
-> never took effect; flAPI now logs a warning when any of them is set.
+> `mcp.allow-list-changed-notifications` have no effect; flAPI logs a warning when any of
+> them is set.
 
 **MCP Authentication:**
 
@@ -816,8 +867,7 @@ applies per block, and the same goes for the global block and `mcp.auth`.
 An enabled block whose `type` is not a scheme flAPI has (a typo such as `basci`) fails to load, and is
 refused on reload, with `AUTH_UNKNOWN_TYPE: Endpoint GET /x has auth type 'basci', which is not a scheme
 flAPI supports. Valid types: basic, bearer, jwt (alias of bearer), oidc.` The same applies to the global
-block and to `mcp.auth.type` (which also accepts `jwt`). Such a block used to answer 401 to every request
-and log nothing.
+block and to `mcp.auth.type` (which also accepts `jwt`).
 
 **Basic-auth cost.** A PBKDF2 hash at 600 000 iterations costs ~165 ms of CPU to check, and Basic auth
 sends the password with every request. flAPI remembers a **successful** check for 5 minutes (at most
@@ -1004,7 +1054,7 @@ heartbeat:
 ```
 
 `worker-interval` also bounds how often cache schedules are checked when
-`ducklake.scheduler.scan-interval` is not set (see [§2.5](#25-ducklake-configuration)).
+`cache.scheduler.scan-interval` is not set (see [§2.5](#25-cache-configuration)).
 
 Both keys are global. An endpoint opts in with its own `heartbeat:` block (see
 [§3 Endpoint Configuration](#3-endpoint-configuration)); the global block
@@ -1140,7 +1190,7 @@ storage:
   restart to pick up changes (`POST /api/v1/_config/endpoints/reload-file` answers 501 for remote paths). The
   config service reads a remote template (`GET .../template`) but refuses to write one (501): edit it in storage.
 - A relative `template.path` inside a remote `--config` resolves against the config's URL (keeping its `?query`);
-  relative *local* paths in such a config (`ducklake.metadata-path`, connection paths) resolve against the server's
+  relative *local* paths in such a config (`cache.ducklake.metadata-path`, connection paths) resolve against the server's
   working directory.
 - Offline hosts: set `FLAPI_EXTENSION_DIRECTORY` (httpfs pre-installed) and `FLAPI_EXTENSIONS_OFFLINE=1`; the
   bootstrap then neither installs nor auto-loads anything.
@@ -1963,7 +2013,9 @@ legitimately contains such characters (e.g. a free-text name with an apostrophe 
 
 ## 6. Cache Configuration
 
-DuckLake caching enables snapshot-based query result caching with automatic refresh.
+A cached endpoint serves a table that flAPI fills from a slow source and refreshes on a schedule. Where the
+tables live is a setting of the whole server, [`cache.backend`](#25-cache-configuration); everything in this
+section except [retention](#64-retention-policies) is the same for both backends.
 
 ### 6.1 Basic Cache Settings
 
@@ -1974,7 +2026,7 @@ DuckLake caching enables snapshot-based query result caching with automatic refr
 | `cache.schema` | string | `"cache"` | DuckDB schema name |
 | `cache.schedule` | string | - | Refresh schedule (e.g., `5m`, `1h`, `30s`) |
 | `cache.template-file` | string | - | Cache populate SQL template. Without it the endpoint's `template-source` is materialised with a full refresh (startup warns) |
-| `cache.warmup` | string | - | Overrides `ducklake.warmup` for this endpoint: `always`, `if-empty` or `never` |
+| `cache.warmup` | string | - | Overrides the top-level `cache.warmup` for this endpoint: `always`, `if-empty` or `never` |
 
 **Schedule Format:**
 - `30s` = 30 seconds
@@ -2023,9 +2075,9 @@ If the **first build** fails, the endpoint keeps returning `503` with `Retry-Aft
 }
 ```
 
-The failure detail is only in the server log, logged once. This is intentional: a cached endpoint must
+The failure detail is in the server log and the refresh history (`flapii cache audit`), not in this answer. This is intentional: a cached endpoint must
 never return `200` with empty or partial results from a half-built cache. A failing **refresh** of a cache
-that was already built does not take the endpoint offline: it keeps serving the last snapshot (see
+that was already built does not take the endpoint offline: it keeps serving the previous data (see
 `/health`: `stale`). That includes a restart with `warmup: always` whose rebuild fails while the table
 from the previous run still exists.
 
@@ -2114,12 +2166,15 @@ cache:
 
 ### 6.4 Retention Policies
 
+Only with `cache.backend: ducklake`. A native cache keeps no snapshots: the block has no effect there, and startup
+warns.
+
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `cache.retention.keep-last-snapshots` | integer | - | Number of snapshots to keep |
 | `cache.retention.max-snapshot-age` | string | - | Maximum snapshot age (e.g., `7d`, `2h`) |
 
-Without its own `retention:` block a cache uses `ducklake.retention`; with one, the endpoint's block
+Without its own `retention:` block a cache uses `cache.ducklake.retention`; with one, the endpoint's block
 replaces the global one entirely. Expired snapshots' data files are deleted from storage afterwards.
 
 | Parameter | Type | Default | Description |
@@ -2151,14 +2206,13 @@ Special variables available in cache-enabled SQL templates:
 |----------|-------------|
 | `{{cache.table}}` | Cache table name |
 | `{{cache.schema}}` | Cache schema name |
-| `{{cache.catalog}}` | DuckLake catalog alias |
-| `{{cache.previousSnapshotTimestamp}}` | The watermark for an incremental refresh. With a `cursor:` configured it is `max(<cursor column>)` over the rows actually cached; without one it falls back to the commit timestamp of this table's last completed refresh. |
-| `{{cache.snapshotTimestamp}}` / `{{cache.snapshotId}}` | Commit time (UTC) and id of the newest snapshot that wrote this table before this refresh, i.e. its last refresh that changed rows (a 0-row refresh writes none). Read before this refresh writes anything, so it is never this refresh's own snapshot. **Not** the same value as `previousSnapshotTimestamp` when a `cursor:` is configured — see below. Do not use it as an incremental watermark. Kept with `--full`. |
-| `{{cache.previousSnapshotId}}` | The same snapshot id. Absent for a table no snapshot has touched yet, and with `--full`. It is **kept** when a `cursor:` is configured but no watermark can be read (an empty cache table, a value that does not match `cursor.type`): there only `previousSnapshotTimestamp` is erased, so guard the full-load branch on `{{^cache.previousSnapshotTimestamp}}`. |
+| `{{cache.catalog}}` | The database the cache is in: the name of flAPI's own (its file name without the extension, `flapi_cache` by default, `memory` for `:memory:`), or the DuckLake alias. A file name that is no plain SQL name (`my-cache.db`) is rendered quoted |
+| `{{cache.previousSnapshotTimestamp}}` | The watermark for an incremental refresh. With a `cursor:` configured it is `max(<cursor column>)` over the rows actually cached; without one it falls back to the time (UTC) of this table's last successful refresh: when it started on a native cache, when it committed with DuckLake. |
+| `{{cache.snapshotTimestamp}}` / `{{cache.snapshotId}}` | Native: the start (UTC) of the last successful refresh, and no id. DuckLake: commit time (UTC) and id of the newest snapshot that wrote this table before this refresh, i.e. its last refresh that changed rows (a 0-row refresh writes none). Read before this refresh writes anything, so it is never this refresh's own snapshot. **Not** the same value as `previousSnapshotTimestamp` when a `cursor:` is configured — see below. Do not use it as an incremental watermark. Kept with `--full`. |
+| `{{cache.previousSnapshotId}}` | The same snapshot id. Absent on a native cache, for a table no snapshot has touched yet, and with `--full`. It is **kept** when a `cursor:` is configured but no watermark can be read (an empty cache table, a value that does not match `cursor.type`): there only `previousSnapshotTimestamp` is erased, so guard the full-load branch on `{{^cache.previousSnapshotTimestamp}}`. |
 
-> `{{cache.currentSnapshotTimestamp}}` appeared in an earlier version of this
-> table and has never existed — the implemented name is
-> `{{cache.snapshotTimestamp}}`. A template using the old name renders an empty
+> `{{cache.currentSnapshotTimestamp}}` does not exist; the name is
+> `{{cache.snapshotTimestamp}}`. A template using the wrong name renders an empty
 > string, which inside a `WHERE ... > TIMESTAMP '...'` is a SQL error rather
 > than a silent one.
 >
@@ -2166,8 +2220,8 @@ Special variables available in cache-enabled SQL templates:
 > an append template re-read rows the previous refresh had already appended.
 > It is now the last completed refresh, as documented here.
 >
-> **With a `cursor:` it is derived from the data, not from snapshot metadata.**
-> A snapshot's timestamp is the instant a refresh *committed*, but that refresh
+> **With a `cursor:` it is derived from the data, not from when a refresh ran.**
+> A DuckLake snapshot's timestamp is the instant a refresh *committed*, but that refresh
 > read the source at some earlier instant. A source row written in between was
 > never read by that refresh, and a `WHERE updated_at > '<commit time>'` filter
 > excludes it from the next one too — so on a continuously-written source every
@@ -2193,8 +2247,9 @@ Special variables available in cache-enabled SQL templates:
 > containing a quote.
 >
 > **`{{cache.snapshotTimestamp}}` is a different value.** It is still the
-> snapshot commit time, so a template using it as a watermark keeps the
-> row-dropping behaviour described above. Use `previousSnapshotTimestamp`.
+> time of a refresh, and with DuckLake that of its commit, so a template using it
+> as a watermark keeps the row-dropping behaviour described above. Use
+> `previousSnapshotTimestamp`.
 >
 > **The comparison should match your mode.** The templates here use `>`, so a
 > row arriving later that carries *exactly* `max(<cursor>)` is not re-read —
@@ -2209,9 +2264,13 @@ Special variables available in cache-enabled SQL templates:
 
 ```sql
 -- Incremental refresh template
+{{^cache.previousSnapshotTimestamp}}
+CREATE OR REPLACE TABLE {{cache.catalog}}.{{cache.schema}}.{{cache.table}} AS
+SELECT * FROM source_table
+{{/cache.previousSnapshotTimestamp}}
+{{#cache.previousSnapshotTimestamp}}
 INSERT INTO {{cache.catalog}}.{{cache.schema}}.{{cache.table}}
 SELECT * FROM source_table
-{{#cache.previousSnapshotTimestamp}}
 WHERE updated_at > TIMESTAMP '{{{cache.previousSnapshotTimestamp}}}'
 {{/cache.previousSnapshotTimestamp}}
 ```
@@ -2727,18 +2786,19 @@ duckdb:
   threads: 4
   max_memory: 4GB
 
-# DuckLake caching
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: ./cache/metadata
-  data-path: ./cache/data
-  retention:
-    keep-last-snapshots: 10
-    max-snapshot-age: 30d
+# Endpoint caches in DuckLake; without this block they are kept in db_path
+cache:
+  backend: ducklake
   # The scheduler is on by default; scan-interval only overrides how often it checks.
   scheduler:
     scan-interval: 1m
+  ducklake:
+    alias: cache
+    metadata-path: ./cache/metadata
+    data-path: ./cache/data
+    retention:
+      keep-last-snapshots: 10
+      max-snapshot-age: 30d
 
 # MCP server (shares the HTTP port)
 mcp:
@@ -2889,14 +2949,15 @@ flAPI supports both hyphenated and camelCase naming for backward compatibility:
 | `cors.reject-disallowed-origins` | `false` |
 | `max-request-body-bytes` | `16777216` (16 MiB) |
 | `template.strict-endpoint-keys` | `false` |
-| `duckdb.db_path` | `:memory:` |
+| `duckdb.db_path` | `./flapi_cache.db` when an endpoint has a native cache, else `:memory:` |
 | `duckdb.access_mode` | `READ_WRITE` |
 | `duckdb.allow-unsigned-extensions` | `true` |
-| `ducklake.alias` | `"cache"` |
-| `ducklake.enabled` | `false` |
-| `ducklake.scheduler.enabled` | `true` |
-| `ducklake.scheduler.scan-interval` | `min(heartbeat.worker-interval, shortest cache.schedule)`, at least 1 s |
-| `ducklake.compaction.enabled` | `false` |
+| `cache.ducklake.alias` | `"cache"` |
+| `cache.backend` | `native` |
+| `cache.warmup` | `always` |
+| `cache.scheduler.enabled` | `true` |
+| `cache.scheduler.scan-interval` | `min(heartbeat.worker-interval, shortest cache.schedule)`, at least 1 s |
+| `cache.ducklake.compaction.enabled` | `false` |
 | `mcp.enabled` | `true` |
 | `mcp.path` | `"/mcp"` |
 | `mcp.page-size` | `0` (disabled) |

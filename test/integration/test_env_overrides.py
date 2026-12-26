@@ -25,6 +25,7 @@ import pytest
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 from conftest import get_flapi_binary  # noqa: E402
+from otel_helpers import popen_logged  # noqa: E402
 
 
 pytestmark = pytest.mark.standalone_server
@@ -179,12 +180,9 @@ def _start_server(config: pathlib.Path, env_overrides: dict, extra_args=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith("FLAPI_")}
     env.update(env_overrides)
     args = [str(_flapi()), "-c", str(config)] + (extra_args or [])
-    return subprocess.Popen(
+    return popen_logged(
         args,
         env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
     )
 
 

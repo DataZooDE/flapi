@@ -56,11 +56,12 @@ template:
 duckdb:
   db_path: )" << db_path.string() << R"(
 
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: )" << metadata_path.string() << R"(
-  data-path: )" << data_path.string() << R"(
+cache:
+  backend: ducklake
+  ducklake:
+    alias: cache
+    metadata-path: )" << metadata_path.string() << R"(
+    data-path: )" << data_path.string() << R"(
 
 connections:
   default:

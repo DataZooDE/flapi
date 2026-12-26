@@ -597,6 +597,19 @@ void RequestHandler::handleGetRequest(const crow::request& req, crow::response& 
             res.end();
             return;
         }
+        // A template written for DuckLake: a native cache has one state, the current one.
+        if (endpoint.cache.enabled && !config_manager->usesDuckLake() &&
+            isTimeTravelWithoutDuckLake(e.what())) {
+            CROW_LOG_WARNING << "time travel on a native cache: " << endpoint.urlPath;
+            res.code = 400;
+            res.set_header("Content-Type", "application/json");
+            crow::json::wvalue body;
+            body["error"] = "time_travel_requires_ducklake";
+            body["message"] = "This cache keeps no history. " + std::string(kDuckLakeNotEnabled);
+            res.write(body.dump());
+            res.end();
+            return;
+        }
         // Time travel on a cached endpoint to a snapshot that does not exist (or
         // that retention expired) is the caller asking for something absent, not
         // a server fault: it was a 500.

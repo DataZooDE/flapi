@@ -32,7 +32,7 @@ class _Server:
             f.write("project-name: p\nproject-description: d\n"
                     "template:\n  path: ./sqls\n"
                     "connections:\n  inmem:\n    properties:\n      database: ':memory:'\n"
-                    "ducklake:\n  enabled: true\n  alias: cache\n  metadata-path: ./cache.ducklake\n  data-path: ./cache\n"
+                    "cache:\n  backend: ducklake\n  ducklake:\n    alias: cache\n    metadata-path: ./cache.ducklake\n    data-path: ./cache\n"
                     "mcp:\n  enabled: true\n" + extra_config)
         with open(os.path.join(self.tmp, "sqls", "ok.yaml"), "w") as f:
             f.write("url-path: /ok\nmethod: GET\ntemplate-source: ok.sql\nconnection: [inmem]\n"

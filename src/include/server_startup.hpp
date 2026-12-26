@@ -9,6 +9,12 @@ class DatabaseManager;
 
 // Startup steps shared by the `flapi` server and flapi::Embedder.
 
+/// Gives native endpoint caches a database file: without a `duckdb.db_path` it becomes
+/// `flapi_cache.db` in the current directory. Nothing changes when `db_path` is set (`:memory:`
+/// included), without a cached endpoint, or with DuckLake. Before the database is opened, and only
+/// where the caches are used: not to validate or pack a configuration, nor in a host's DuckDB.
+void ChooseNativeCacheDatabase(ConfigManager& config_manager);
+
 /// Reads cloud storage credentials (S3, GCS, Azure) from the environment.
 void LoadCloudCredentialsFromEnvironment();
 

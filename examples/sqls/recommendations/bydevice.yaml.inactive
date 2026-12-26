@@ -19,7 +19,6 @@ cache:
   schedule: 10m
   primary-key: [material_number, country_code]  # Composite primary key
   # Full refresh mode for recommendations (no cursor)
-  retention:
-    keep-last-snapshots: 3
-    max-snapshot-age: 7d
+  # With `cache.backend: ducklake`, which keeps one snapshot per refresh:
+  # retention: {keep-last-snapshots: 3, max-snapshot-age: 7d}
   template-file: bydevice_cache.sql

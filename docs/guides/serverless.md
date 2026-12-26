@@ -17,7 +17,7 @@ startup. When the data changes in batches (a nightly `dbt build`), produce it
 
 | Your data | Pattern | Startup cost | Query cost |
 |---|---|---|---|
-| Small (< ~500 MB), changes rarely | Per-instance cache with `ducklake.warmup: if-empty` on a persistent `ducklake.metadata-path` and `data-path`, or plain `always` if a load takes seconds | one load per instance | local DuckLake table |
+| Small (< ~500 MB), changes rarely | Per-instance native cache: no settings, and every start loads it. Where an instance has a disk of its own that survives restarts, put `duckdb.db_path` on it and set `cache.warmup: if-empty` | one load per instance | local table |
 | Batch-exported Parquet (any size) | **Read in place**: no `cache:`; the template reads the files (§ 2) | none | file scan with row-group pruning |
 | Needs snapshots, incremental merge or time travel | **Shared DuckLake**: one writer job (`flapi cache refresh`), read-only replicas (§ 3) | catalog attach only | catalog look-ups + file scan |
 
@@ -77,18 +77,19 @@ flapi cache refresh --config flapi.yaml --all     # exit 0 / 1 / 2, JSON summary
 Replicas attach the same catalog read-only:
 
 ```yaml
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: postgres:dbname=flapi host=10.0.0.5 user=flapi   # password from PGPASSWORD
-  data-path: gs://my-api-data/cache/
-  read-only: true          # no warm-up, no refresh/retention/compaction, 409 on mutations
+cache:
+  backend: ducklake
+  ducklake:
+    alias: cache
+    metadata-path: postgres:dbname=flapi host=10.0.0.5 user=flapi   # password from PGPASSWORD
+    data-path: gs://my-api-data/cache/
+    read-only: true          # no warm-up, no refresh/retention/compaction, 409 on mutations
 ```
 
 - Replicas need the writer's `connections:` **names** (the properties can be
   placeholders: a replica never runs a populate template) and the same endpoint
   YAMLs. A replica logs `Cache scheduler off` by itself; it needs no
-  `ducklake.scheduler.enabled: false`.
+  `cache.scheduler.enabled: false`.
 - Put the Postgres password in `PGPASSWORD`, not in the DSN. (A `password=` in
   `metadata-path` is shown as `<redacted>` in logs and config API answers.)
 - With a Postgres catalog the writer can run while replicas serve: each commit is
@@ -117,7 +118,7 @@ flapi cache refresh -c flapi.yaml --all     # writes ./state/cache.ducklake + ./
 - **The catalog stores its data path as an absolute path.** Copied anywhere else,
   startup fails with `DATA_PATH parameter ... does not match existing data path in
   the catalog`. Build at the absolute path the server uses, or set
-  `ducklake.override-data-path: true`.
+  `cache.ducklake.override-data-path: true`.
 - Relative `metadata-path` / `data-path` resolve against the config directory (in
   the image below: `/app/config`), but against the working directory for a packed
   binary.
@@ -127,8 +128,8 @@ flapi cache refresh -c flapi.yaml --all     # writes ./state/cache.ducklake + ./
   or its data path.
 - **A shipped catalog older than its `schedule` is refreshed at the first scheduler
   scan after every cold start.** On scale-to-zero set
-  `ducklake.scheduler.enabled: false` (the job refreshes) or a schedule longer than
-  the catalog's age, together with `ducklake.warmup: if-empty` or `never`.
+  `cache.scheduler.enabled: false` (the job refreshes) or a schedule longer than
+  the catalog's age, together with `cache.warmup: if-empty` or `never`.
 
 ## 4. Fast, offline startup
 

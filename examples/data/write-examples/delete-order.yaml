@@ -25,13 +25,12 @@ template-source: delete-order.sql
 connection:
   - order-db
 
-# Note: write endpoints with `cache.enabled: true` require `cache.template-file`
-# so cache refreshes never execute the write template itself (#276). Disabled here
-# because this standalone example does not ship an `orders_cache.sql` file.
+# `template-file` is required here: it is the SQL that rebuilds the cache, so that a refresh
+# never runs this endpoint's write again.
 cache:
-  enabled: false
+  enabled: true
   table: orders_cache
-  # template-file: orders_cache.sql
+  template-file: orders_cache.sql
   invalidate-on-write: true   # Refresh the cache before the delete's response
   refresh-on-write: false
 

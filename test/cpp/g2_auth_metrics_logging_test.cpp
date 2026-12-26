@@ -34,7 +34,7 @@ namespace test {
 namespace {
 
 std::string b64(const unsigned char* data, std::size_t n) {
-    std::string out = crow::utility::base64encode(reinterpret_cast<const char*>(data), n);
+    std::string out = crow::utility::base64encode(std::string(reinterpret_cast<const char*>(data), n), n);
     while (!out.empty() && out.back() == '=') {
         out.pop_back();
     }

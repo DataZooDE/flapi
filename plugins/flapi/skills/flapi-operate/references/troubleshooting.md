@@ -164,9 +164,10 @@ grep -i "cache build failed" server.log
 | Body / health | Cause | Fix |
 |---|---|---|
 | `cache_warming` "still being built"; health `starting` | Warm-up in progress | Wait; size the startup probe for the build time |
+| `the table <schema>.<table> is already in the database and flAPI did not build it` | `cache.table` names one of your own tables; the refresh did not start and the endpoint answers 503 | Another `cache.table` or `cache.schema`, or drop the table yourself |
 | `cache_build_failed`; health `degraded` (503) | First build failed: SQL error, a bare `SELECT` (`statement N of the template is a bare SELECT`), or the script left no table | Fix the cache template, `flapii cache refresh <path>` |
 | `cache_not_built`; health `degraded` (200) with `unbuilt` | Warm-up skipped | `flapii cache refresh <path>` or drop `--no-cache-warmup`. On a read-only replica: refresh on the writer; the replica serves it within ~5 s (log `now exists in the shared catalog`) |
-| `The database is busy; retry shortly.` | Lock contention (a write or another process) | Retry; avoid a second process on the same DuckDB/DuckLake |
+| `The database is busy; retry shortly.` | Lock contention (a write or another process) | Retry; avoid a second process on the same DuckLake catalog |
 | `Server is at capacity. Try again shortly.` | Handler queue full | Find slow queries (metrics), add instances |
 | health `stalled` | A request older than `stall-timeout-s` | Find the wedged source (log, `requests.oldest_ms`); restart the instance |
 
@@ -181,7 +182,7 @@ Run it in the foreground and read the last `[ERROR]` lines. `flapi -c flapi.yaml
 |---|---|---|
 | `environment variable DB_PASSWORD referenced as {{env.NAME}} but not whitelisted` | `{{env.X}}` not matched by `template.environment-whitelist` | Add a regex such as `'^DB_.*'` |
 | `Failed to parse YAML: ... yaml-cpp: error at line 2, column 18: illegal map value` (with the file name) | YAML syntax / indentation | Fix that file |
-| `Invalid compaction schedule '0 3 * * *'` | Cron in `ducklake.compaction.schedule` | An interval (`1d`) or `@hourly`/`@daily`/`@midnight`/`@weekly` |
+| `Invalid compaction schedule '0 3 * * *'` | Cron in `cache.ducklake.compaction.schedule` | An interval (`1d`) or `@hourly`/`@daily`/`@midnight`/`@weekly` |
 | `heartbeat.worker-interval must be a positive number of seconds` / `Invalid scheduler scan-interval` | `0`, negative or unparseable | A positive value (`60`, `30s`) |
 | `'issuer-url' (...{tenant}...) still contains the {tenant} placeholder. Set tenant-id` | OIDC preset without `tenant-id` / `realm` / `domain` | Add the key the message names |
 | `has a description that failed strict validation (mcp.strict-descriptions is true)` | Description scanner | Rephrase the description (`flapi-mcp`) |
@@ -192,8 +193,12 @@ Run it in the foreground and read the last `[ERROR]` lines. `flapi -c flapi.yaml
 | `OIDC error: JWKS has 2 keys with kid '<kid>' that fit ES256; refusing the token rather than guessing` | The IdP publishes two keys with one `kid` | Give each key its own `kid` in the IdP |
 | `OIDC error: JWT signature is not canonical base64url` | The client re-encoded the token (padding `=`, `+`/`/`) | Send the token exactly as the IdP issued it |
 | `IO Error: Extension ".../nosuchext.duckdb_extension" not found` | `LOAD` of an extension that is not installed / offline | `INSTALL` it in `init`, or `flapi extensions install -c flapi.yaml` at build time |
+| `Failed to open database .../flapi_cache.db: ... A DuckDB file serves one process at a time` (raw: `Conflicting lock is held in .../flapi (PID n)`) | Another flAPI was started from the same directory, or shares `duckdb.db_path` | Stop it, or give each its own `duckdb.db_path`. To share one cache: `cache.backend: ducklake` |
+| `Failed to open database .../flapi_cache.db: ... Permission denied ... Set duckdb.db_path` | An endpoint has a cache and flAPI cannot write in the directory it is started from (non-root container, read-only root) | `duckdb.db_path` on a writable volume, or `':memory:'` |
+| `Table with name ... already exists` from a connection `init`, on the second start | The database is a file now (an endpoint has a cache), so the table from the first start is still there | `CREATE TABLE IF NOT EXISTS` / `CREATE OR REPLACE` in `init`, or `db_path: ':memory:'` |
+| ``Configuration error at ducklake: the top-level `ducklake:` block was replaced by `cache:` `` | DuckLake settings at the top level of `flapi.yaml` | Put them under `cache.ducklake` and set `cache.backend: ducklake`; the message lists where each key goes |
 | `Failed to attach DuckLake catalog: another process holds the lock on the DuckDB-file catalog ...` (raw: `Conflicting lock is held in .../flapi (PID n)`) | Another flAPI process (a writer, a replica, or `flapi cache refresh`) holds the DuckDB-file catalog | Stop it (`ps -p n`), or give each process its own `metadata-path`; a writer with replicas needs a Postgres/SQLite/MySQL catalog |
-| `Failed to attach DuckLake catalog: directory ... does not exist (ducklake.read-only: ...)` | Replica started before the catalog exists | Start the writer first, or fix `metadata-path` / `data-path` (a writer creates them) |
+| `Failed to attach DuckLake catalog: directory ... does not exist (cache.ducklake.read-only: ...)` | Replica started before the catalog exists | Start the writer first, or fix `metadata-path` / `data-path` (a writer creates them) |
 | `Cannot list endpoint files under s3://... : listing failed (...) and the manifest ... could not be read` | A remote `template.path` (bucket or http dir): empty/missing prefix, bad credentials, or an http dir with no `manifest.txt` | Check the quoted listing error (403 = credentials: `AWS_*`, `GCS_ACCESS_KEY_ID`/`GCS_SECRET_ACCESS_KEY` for gs://, `AZURE_STORAGE_*` for az://); for plain http(s) add `manifest.txt` (one endpoint YAML per line) |
 | `Bootstrap DuckDB: \`LOAD httpfs\` failed` | Remote `--config`/`template.path` on a host without httpfs (offline) | Pre-install httpfs into `FLAPI_EXTENSION_DIRECTORY` and set `FLAPI_EXTENSIONS_OFFLINE=1` |
 | `the server could not start: bind: Address already in use` | Port taken | `-p <port>` / `FLAPI_PORT`, or stop the other process |

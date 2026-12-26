@@ -35,7 +35,7 @@ def server():
     _w(tmp, "flapi.yaml",
        "project-name: p\nproject-description: d\ntemplate:\n  path: ./sqls\n"
        "connections:\n  inmem:\n    properties:\n      database: ':memory:'\n"
-       "ducklake:\n  enabled: true\n  alias: cache\n  metadata-path: ./cache.ducklake\n  data-path: ./cache\n")
+       "cache:\n  backend: ducklake\n  ducklake:\n    alias: cache\n    metadata-path: ./cache.ducklake\n    data-path: ./cache\n")
     _w(tmp, "sqls/v.yaml",
        "url-path: /v\nmethod: GET\ntemplate-source: v.sql\nconnection: [inmem]\n"
        "request-fields-validation: true\n"

@@ -1,7 +1,8 @@
 ---
 name: flapi-cache-design
 description: >
-  Designing flAPI DuckLake caches: how full refresh, incremental append and
+  Designing flAPI caches (native DuckDB tables by default, DuckLake for shared
+  caches and history): how full refresh, incremental append and
   incremental merge are inferred from cursor / primary-key, writing the populate
   SQL (first-run CTAS bootstrap, watermark, late rows, overlap windows, soft and
   hard deletes), the serving template, warm-up modes and 503 cache_warming /
@@ -19,7 +20,7 @@ user-invocable: false
 
 **flAPI:** v26.12.20 | **Skill:** Develop | **See also:** `flapi-cache-tuning`, `flapi-rest`, `flapi-setup`, `flapi-deploy`, `flapi-testing`
 
-A flAPI cache is a **DuckLake table that you populate with your own SQL**. The
+A flAPI cache is a **table that you populate with your own SQL**. The
 populate template (`cache.template-file`) runs at warm-up, on a schedule or on
 demand. The serving template (`template-source`) reads the table on every
 request. There is no hit/miss logic on the request path, and a GET never
@@ -38,9 +39,10 @@ triggers a refresh.
   (`Parser Error: syntax error at end of input`). Put the whole predicate,
   `WHERE` included, inside the section, or use `WHERE 1=1` with `AND ...` inside.
 - **DuckLake `MERGE` allows only ONE `UPDATE`/`DELETE` action.** `WHEN MATCHED
-  AND s.is_deleted THEN DELETE` plus `WHEN MATCHED THEN UPDATE` fails with
+  AND s.is_deleted THEN DELETE` plus `WHEN MATCHED THEN UPDATE` fails there with
   `Not implemented Error: MERGE INTO with DuckLake only supports a single
-  UPDATE/DELETE action`. Keep tombstones (below) or run a separate `DELETE`.
+  UPDATE/DELETE action`. Keep tombstones (below) or run a separate `DELETE`; both work
+  on every backend. (The native backend takes both actions in one `MERGE`.)
 - **`INSERT (*) VALUES (s.*)` is not DuckDB.** Write `WHEN NOT MATCHED THEN INSERT *`,
   bare `INSERT` (by name), or list the columns.
 - **A populate template must write the table, and no statement may be a bare
@@ -58,10 +60,13 @@ triggers a refresh.
   load/validation error so a refresh can never accidentally re-run the write template.
   Always declare `template-file` for write endpoints and incremental modes.
 - **No refresh at startup beyond warm-up.** The first scheduled refresh comes one
-  `schedule` after the last real refresh (this run's warm-up, else the newest
-  snapshot, else process start). A restart does not re-run every cache.
-- **`schema` defaults to `cache`**, so the table is `cache.cache.<table>` with the
-  default alias. Always address it as `{{cache.catalog}}.{{cache.schema}}.{{cache.table}}`.
+  `schedule` after the last real refresh (this run's warm-up, else the last one of an
+  earlier process, else process start). A restart does not re-run every cache.
+- **Always address the table as `{{cache.catalog}}.{{cache.schema}}.{{cache.table}}`.**
+  The catalog is the database's name (`flapi_cache` for `flapi_cache.db`) on the native
+  backend and the alias (default `cache`) on DuckLake; `schema` defaults to `cache`. An
+  endpoint without `cache:` has no such variables and writes the name out:
+  `flapi_cache.cache.<table>` or `cache.cache.<table>`.
 - **`rollback-window` and `delete-handling` are deprecated and have no effect**
   (startup logs a warning). Deletes are SQL in your template.
 - **A failed first build answers 503** `{"error": "cache_build_failed"}` with
@@ -92,20 +97,49 @@ in the column's own type, and should be indexed or partitioned at the source.
 Good: an identity/sequence id, `updated_at` maintained by the database, an ingest
 timestamp. Bad: a business date a user can edit backwards, a client clock.
 
-## Enable DuckLake (flapi.yaml)
+## Where the tables live: native or DuckLake
+
+**Native is the default and needs nothing in `flapi.yaml`.** The tables are in
+flAPI's own DuckDB database: `duckdb.db_path`, else `./flapi_cache.db` in the directory
+flapi is **started from**, created only when an endpoint has a cache. Startup logs
+`Endpoint caches are kept in <file>`.
+
+| | `native` (default) | `ducklake` |
+|---|---|---|
+| Several flAPI processes on one cache | no: one process per file | one writer, many read-only replicas |
+| Time travel, retention, `gc`, compaction | no | yes |
+| Cache in a bucket | no | yes |
+| Modes, schedules, warm-up, write-through, audit log | yes | yes |
+
+- **Container: put the file on a volume** (`duckdb.db_path: /var/lib/flapi/flapi.db`).
+  Otherwise every restart rebuilds every cache.
+- Two projects started from the same directory would share `./flapi_cache.db`; the
+  second process does not start. Give each its own `db_path`.
+- `duckdb.db_path: ':memory:'` keeps no file and rebuilds on every start.
+- The file is flAPI's main database, so tables that a connection's `init` creates are
+  kept too: write `CREATE TABLE IF NOT EXISTS`.
+- flAPI refreshes and drops only tables it built. A `cache.table` that is already in the
+  database fails with `flAPI did not build it`: choose another `table` or `schema`.
+- On native, `AT (...)` answers `400 time_travel_requires_ducklake` and
+  `cache.retention` has no effect (`--validate-config` warns about both).
+
+Choose DuckLake when several instances share a cache, it belongs in a bucket, or its
+history is needed. The endpoint YAML and the templates stay the same; a switch copies
+nothing, the new backend is built on the next start:
 
 ```yaml
-ducklake:
-  enabled: true
-  alias: cache                       # {{cache.catalog}}
-  metadata-path: ./cache.ducklake    # DuckDB-file catalog, or postgres:dbname=... for a fleet
-  data-path: ./cache_data            # Parquet files; s3:// gs:// work
-  warmup: always                     # always | if-empty | never
+cache:
+  backend: ducklake
+  ducklake:
+    alias: cache                       # {{cache.catalog}}
+    metadata-path: ./cache.ducklake    # DuckDB-file catalog, or postgres:dbname=... for a fleet
+    data-path: ./cache_data            # Parquet files; s3:// gs:// work
 ```
 
-The scheduler is **on by default**: every `cache.schedule` runs without further
+`cache.warmup` and `cache.scheduler` apply to both backends. The scheduler is **on by
+default**: every `cache.schedule` runs without further
 config. Startup logs `Cache scheduler on: N scheduled cache(s), checked every X s`.
-`ducklake.scheduler.enabled: false` turns it off (with a warning).
+`cache.scheduler.enabled: false` turns it off (with a warning).
 
 ## Full refresh
 
@@ -166,7 +200,8 @@ must not read (it exists only after a refresh).
 over the rows already cached, in the cursor's own type. It is **absent** when the
 table does not exist, is empty, or the value does not look like `cursor.type`.
 Then the `{{^...}}` branch rebuilds the table in full. (Without a `cursor:` it is
-the commit time of the newest snapshot that wrote this table, not a data value.)
+the time of the last refresh, not a data value: when it began on native, the commit time
+of the newest snapshot that wrote this table on DuckLake.)
 
 ```yaml
 # flapi: endpoint group=order-feed file=order-feed.yaml
@@ -234,7 +269,7 @@ ORDER BY OrderID DESC
 ## Incremental merge, with deletes as tombstones
 
 Keep deleted rows in the cache with their flag and filter them when serving.
-It is one `MERGE` with one `UPDATE` action (DuckLake's limit), it is atomic,
+It is one `MERGE` with one `UPDATE` action (all DuckLake takes), it is atomic,
 and because the tombstone keeps its `updated_at` the watermark moves past the
 delete.
 
@@ -248,11 +283,6 @@ connections:
   crm:
     properties:
       path: ./src/customers.csv
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: ./cache.ducklake
-  data-path: ./cache_data
 ```
 
 ```text
@@ -268,13 +298,6 @@ id,name,tier,updated_at,is_deleted
 url-path: /customers
 template-source: customers.sql
 connection: [crm]
-request:
-  - field-name: version
-    field-in: query
-    required: false
-    validators:
-      - type: int
-        min: 0
 cache:
   enabled: true
   table: customers_cache
@@ -312,7 +335,6 @@ WHEN NOT MATCHED THEN INSERT (id, name, tier, updated_at, is_deleted)
 -- flapi: template group=crm file=customers.sql
 SELECT id, name, tier, updated_at
 FROM {{cache.catalog}}.{{cache.schema}}.{{cache.table}}
-{{#params.version}}AT (VERSION => {{ params.version }}){{/params.version}}
 WHERE NOT is_deleted
 ORDER BY id
 ```
@@ -332,7 +354,7 @@ ORDER BY id
 `flapii cache refresh <path> --full` (server) or `flapi cache refresh -c flapi.yaml
 --endpoint <path> --full` (one-shot) erases the watermark **and** drops the table in
 the refresh's transaction, so the `{{^...}}` branch rebuilds from scratch (an append
-cache is rebuilt, not re-appended); a failed rebuild restores the old snapshot.
+cache is rebuilt, not re-appended); a failed rebuild leaves the old data in place.
 Details: [references/write-through-and-rebuild.md](references/write-through-and-rebuild.md#forcing-a-full-rebuild).
 
 ## The serving template
@@ -343,7 +365,7 @@ Details: [references/write-through-and-rebuild.md](references/write-through-and-
 - Typed request fields outside a section are bound parameters (`flapi-rest`).
 - `limit` / `offset` are reserved for pagination, which wraps your query; do not
   write `LIMIT {{ params.limit }}` in a serving template.
-- Time travel: `AT (VERSION => n)` (a catalog snapshot id, e.g. from
+- Time travel (DuckLake): `AT (VERSION => n)` (a catalog snapshot id, e.g. from
   `snapshot_id` in the audit log) or `AT (TIMESTAMP => TIMESTAMP '...')` inside a
   section. An expired or unknown version or timestamp answers `404
   snapshot_not_found`. Snapshot listing endpoint, timestamp parameters (a bound
@@ -353,20 +375,31 @@ Details: [references/write-through-and-rebuild.md](references/write-through-and-
 
 | Trigger | How |
 |---|---|
-| Startup warm-up | `ducklake.warmup` / `cache.warmup`: `always` (default, re-run every populate SQL), `if-empty` (only missing tables), `never`. Override per run: `--cache-warmup if-empty`, `--no-cache-warmup`, env `FLAPI_CACHE_WARMUP`. Precedence: `read-only` > flag/env > `cache.warmup` > `ducklake.warmup`. |
-| Schedule | `cache.schedule: 30s / 10m / 6h / 1d`. Checked every `ducklake.scheduler.scan-interval` (default: the shorter of `heartbeat.worker-interval`, 60 s, and the shortest schedule; floor 1 s). Due one schedule after the last real refresh, so not at boot. Endpoints sharing a table share one schedule. |
+| Startup warm-up | `cache.warmup`, in `flapi.yaml` or in one endpoint: `always` (default, re-run every populate SQL), `if-empty` (only missing tables), `never`. Override per run: `--cache-warmup if-empty`, `--no-cache-warmup`, env `FLAPI_CACHE_WARMUP`. Precedence: `read-only` > flag/env > endpoint > `flapi.yaml`. |
+| Schedule | `cache.schedule: 30s / 10m / 6h / 1d`. Checked every `cache.scheduler.scan-interval` (default: the shorter of `heartbeat.worker-interval`, 60 s, and the shortest schedule; floor 1 s). Due one schedule after the last real refresh, so not at boot. Endpoints sharing a table share one schedule. |
 | On demand | `flapii cache refresh <path> [--full]`, `POST /api/v1/_config/endpoints/{slug}/cache/refresh[?full=true]`, MCP config tool `flapi_refresh_cache`. Counts as the last refresh for the schedule. |
 | After a write | `invalidate-on-write` (synchronous) or `refresh-on-write` (after the response) on the write endpoint (below) |
 | Pipeline / CI | `flapi cache refresh -c flapi.yaml --all` or `--endpoint <path>` (repeatable) `[--full]`, no server |
 
 - The config-service slug is the path with `/` → `-` and a literal `-` → `~1`:
   `/orders` is `-orders`, `/order-feed` is `-order~1feed`. `flapii` encodes it for you.
-- A refresh of a table that is already refreshing is skipped, not queued.
+- Refreshes run one at a time: a refresh of another table waits, one of the same table
+  answers `409 already_running` with `Retry-After` (a scheduled one is skipped, not
+  queued). Still give each populate template its own ATTACH alias: an attach is
+  process-wide.
+- The audit row's `full` says the refresh loaded the whole source (`--full`, full mode,
+  or the first incremental build).
 - A failed refresh changes nothing. Do not add your own `BEGIN` / `COMMIT` to a
   populate template (`--full` then only clears the watermark, and warns).
 - Never built: `503` + `Retry-After: 5` with `cache_warming`, `cache_build_failed`
   or `cache_not_built`; `/health` is `degraded`. A **later** failed refresh keeps
-  serving the last snapshot and marks the cache `stale`.
+  serving the last good data and marks the cache `stale`.
+- A table left behind by a `table:`/`schema:` change: `flapii cache drop-table
+  <schema>.<table>` (409 `cache_table_in_use` while an endpoint still names it). On
+  native it drops only tables that the audit log shows flAPI built (else 409
+  `not_a_cache_table`), because the database can hold your own tables. On DuckLake it also
+  applies the retention of live tables whose snapshots still pin the dropped table's
+  files, and `pinned_by` names the endpoint whose policy keeps the rest.
 
 ## Write-through: refresh after a write
 
@@ -376,9 +409,12 @@ endpoint), plus `invalidate-on-write: true` (populate runs before the
 response: read-your-write) or `refresh-on-write: true` (after the response,
 coalesced). Example: [references/write-through-and-rebuild.md](references/write-through-and-rebuild.md).
 
-## Replicas and prebuilt caches
+## Replicas and prebuilt caches (DuckLake)
 
-- `ducklake.read-only: true` makes an instance a replica of a catalog another process
+A native cache belongs to one process: N instances mean N copies, N refreshes and N times
+the load on the source. To share one:
+
+- `cache.ducklake.read-only: true` makes an instance a replica of a catalog another process
   writes: no warm-up, schedule, retention or compaction; cache mutations answer
   `409 read_only_cache`; a table the writer builds later is served within ~5 s.
   Replicas need the writer's `connections:` names and the same endpoint YAMLs.
@@ -387,14 +423,17 @@ coalesced). Example: [references/write-through-and-rebuild.md](references/write-
   a live writer. Writer jobs, the lock table, prebuilt catalogs (absolute `data_path`!):
   [references/deployment-patterns.md](references/deployment-patterns.md).
 
-## Snapshots, time travel, retention
+## Snapshots, time travel, retention (DuckLake)
+
+A native cache holds only the current data: `snapshot_id` is null, `flapii cache gc`
+answers `not_applicable`, `compact` a 400, and there is nothing to expire.
 
 - Every committed write to the cache table is a DuckLake snapshot; the audit row
   records its `snapshot_id` (null for a 0-row refresh, which writes none). The
   audit log keeps the ids of expired snapshots: list the live ones
   ([references/time-travel.md](references/time-travel.md)).
 - `cache.retention.keep-last-snapshots: N` / `max-snapshot-age: 7d` (or global
-  `ducklake.retention` for caches without their own block; no merge) expire this
+  `cache.ducklake.retention` for caches without their own block; no merge) expire this
   table's old snapshots, every incarnation a CTAS or `--full` left included,
   **after every refresh**, then delete the unreferenced files. Verified in the
   default schema `cache` and across `--full`: five CTAS refreshes under
@@ -406,16 +445,7 @@ coalesced). Example: [references/write-through-and-rebuild.md](references/write-
   refreshes of every table, or run one more refresh round before expecting the space back. Until then the disk holds both copies. `flapii cache gc <path>` runs it on
   demand: `{status, expired_snapshots, files_deleted, bytes_freed}` (`no_policy`
   without retention).
-- A table left behind by a `table:`/`schema:` change: `flapii cache drop-table
-  <schema>.<table>` (409 `cache_table_in_use` while an endpoint still names it). It
-  applies the retention of live tables whose snapshots still pin the dropped table's
-  files right away, and `pinned_by` names the endpoint whose policy keeps the rest.
-- Refreshes run one at a time per catalog (a refresh of another table waits; one of the
-  same table answers `409 already_running` with `Retry-After`). Still give each populate template its own
-  ATTACH alias: an attach is process-wide.
-- The audit row's `full` says the refresh loaded the whole source (`--full`, full mode,
-  or the first incremental build).
-- `ducklake.compaction: {enabled: true, schedule: 1d}` (interval or `@daily` etc.,
+- `cache.ducklake.compaction: {enabled: true, schedule: 1d}` (interval or `@daily` etc.,
   not cron) merges small files once per catalog; audit `sync_type` `compaction`
   (`GET /api/v1/_config/cache/audit?sync_type=compaction`). `delete-threshold`
   (≈ refreshes between compactions × delta share, e.g. `0.05`) rewrites files with
@@ -448,7 +478,8 @@ flapii cache audit /customers -o table      # mode, status, duration_ms, rows, s
 1. Inspect the source: row count, append-only or mutable, deletes (flag or hard),
    the cursor column and its type, the key, how late rows can arrive.
 2. Pick the mode from the tables above; declare `cursor` / `primary-key` to match.
-3. Enable `ducklake:` (the scheduler is on by default).
+3. Decide where the table lives: native needs nothing in `flapi.yaml` (in a container, a
+   `duckdb.db_path` on a volume); DuckLake for a shared cache or history.
 4. Write the populate SQL with the `{{^...}}` CTAS bootstrap and the guarded delta
    branch; write the serving template against `{{cache.catalog}}.{{cache.schema}}.{{cache.table}}`.
 5. `flapi -c flapi.yaml --validate-config`, then start with `--config-service`.

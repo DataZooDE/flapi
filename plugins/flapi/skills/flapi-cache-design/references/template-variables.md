@@ -7,23 +7,23 @@ by `SQLTemplateProcessor::createTemplateContext` (`src/sql_template_processor.cp
 
 | Variable | Value |
 |---|---|
-| `{{cache.catalog}}` | `ducklake.alias` (default `cache`) |
+| `{{cache.catalog}}` | native: the name of flAPI's database (`flapi_cache` for `flapi_cache.db`, `memory` for `:memory:`; quoted for you when it is no plain identifier). DuckLake: `cache.ducklake.alias` (default `cache`) |
 | `{{cache.schema}}` | `cache.schema` (default `cache`) |
 | `{{cache.table}}` | `cache.table` |
 | `{{cache.schedule}}` | `cache.schedule`, if set |
-| `{{cache.snapshotId}}` / `{{cache.snapshotTimestamp}}` | the newest snapshot that wrote this table **before** this refresh, i.e. the last refresh that changed it (id, commit time, UTC). Read before this refresh writes anything; it is not this refresh's snapshot (that id is in the audit row afterwards). Not a watermark. Absent for a table no snapshot has touched yet. Kept with `--full`. |
-| `{{cache.previousSnapshotId}}` | the same snapshot id. Kept when the cursor watermark is dropped (an empty table, a value that does not match `cursor.type`); erased with `--full`. |
-| `{{cache.previousSnapshotTimestamp}}` | **the watermark.** With a `cursor:` it is `max(<cursor column>)` over the cached rows, as text in the cursor's type. Without a cursor (full mode) it is the commit time of that same snapshot, i.e. `{{cache.snapshotTimestamp}}`. Erased with `--full`. |
+| `{{cache.snapshotId}}` / `{{cache.snapshotTimestamp}}` | DuckLake: the newest snapshot that wrote this table **before** this refresh, i.e. the last refresh that changed it (id, commit time, UTC). Read before this refresh writes anything; it is not this refresh's snapshot (that id is in the audit row afterwards). Not a watermark. Absent for a table no snapshot has touched yet. Kept with `--full`. Native: `snapshotTimestamp` is when the last successful refresh began (UTC, from the audit log), and there is no `snapshotId`. |
+| `{{cache.previousSnapshotId}}` | DuckLake only: the same snapshot id. Kept when the cursor watermark is dropped (an empty table, a value that does not match `cursor.type`); erased with `--full`. |
+| `{{cache.previousSnapshotTimestamp}}` | **the watermark.** With a `cursor:` it is `max(<cursor column>)` over the cached rows, as text in the cursor's type. Without a cursor (full mode) it is `{{cache.snapshotTimestamp}}`. Erased with `--full`. |
 | `{{cache.cursorColumn}}` / `{{cache.cursorType}}` | from `cache.cursor` |
 | `{{cache.primaryKeys}}` | `cache.primary-key`, comma-joined |
 | `{{params.cacheMode}}` | `full`, `append` or `merge` |
 | `{{conn.*}}`, `{{env.*}}` | first connection's properties, whitelisted environment variables (read at render time) |
 
-A 0-row incremental refresh writes no snapshot for the table, so the next refresh
-still sees the last refresh that changed it.
+On DuckLake a 0-row incremental refresh writes no snapshot for the table, so the next
+refresh still sees the last refresh that changed it.
 
 `{{cache.previousSnapshotTimestamp}}` is **absent** (so `{{^...}}` renders) with
-`--full`, for a table no snapshot has touched, and when a cursor is configured and:
+`--full`, for a table that was never refreshed, and when a cursor is configured and:
 
 - the table does not exist yet, or is empty, or
 - `max(cursor)` does not look like `cursor.type` (for `timestamp`/`date`/`time`
@@ -60,7 +60,7 @@ them.
 ## Guards and proving a rollback
 
 The populate script runs as one transaction, so a check that raises an error rolls
-back everything before it, and the previous snapshot keeps serving. **Every**
+back everything before it, and the previous data keeps serving. **Every**
 statement must write something: a bare `SELECT` anywhere in the script is refused
 before anything runs (`statement N of M is a bare SELECT; its result is
 discarded`), so `SELECT error('...')` never fires. Write the check into a temp table:
@@ -79,7 +79,7 @@ endpoint before and after a refresh that trips the check:
 ```sql
 -- sqls/items-fingerprint.sql (endpoint without cache:, so name the table)
 SELECT count(*) AS n, count(DISTINCT id) AS keys, bit_xor(hash(id, name)) AS checksum
-FROM cache.cache.items_cache
+FROM flapi_cache.cache.items_cache   -- cache.cache.items_cache with DuckLake's default alias
 ```
 
 Verified: the refresh answers `400 Cache refresh failed` with `reason` `Invalid Input

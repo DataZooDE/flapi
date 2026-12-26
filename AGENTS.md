@@ -10,7 +10,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - **No backend coding**: REST API emerges from SQL + YAML configuration
 - **Data analyst-friendly**: Uses SQL (familiar skill) instead of requiring backend developers
 - **Multi-protocol**: REST and MCP (Model Context Protocol) equally supported
-- **Built-in intelligence**: Validators, caching (DuckLake), authentication, rate-limiting
+- **Built-in intelligence**: Validators, caching (native DuckDB tables, or DuckLake), authentication, rate-limiting
 - **DuckDB-powered**: Access 50+ data sources (BigQuery, Postgres, S3, Snowflake, etc.)
 
 **Key Characteristics:**
@@ -31,7 +31,7 @@ Architecture and design (the "how it works" tree):
 - **[docs/spec/components/](docs/spec/components/)** - Component-level documentation:
   - [config-system.md](docs/spec/components/config-system.md) - Configuration, copy-on-write endpoints
   - [query-execution.md](docs/spec/components/query-execution.md) - SQL templates and DuckDB
-  - [caching.md](docs/spec/components/caching.md) - DuckLake caching system
+  - [caching.md](docs/spec/components/caching.md) - Caching: native tables and DuckLake
   - [mcp-protocol.md](docs/spec/components/mcp-protocol.md) - MCP server, SEP-414 trace context
   - [security.md](docs/spec/components/security.md) - Auth, validation, telemetry egress
   - [observability.md](docs/spec/components/observability.md) - Request identity, spans, capture tiers
@@ -202,7 +202,7 @@ flapi.yaml (main config)
 **Layer 4: Response Handling**
 - JSON serialization
 - HTTP response formatting
-- Optional caching (DuckLake)
+- Optional caching
 
 ### Key Components
 
@@ -213,7 +213,7 @@ flapi.yaml (main config)
 | **DatabaseManager** | `src/database_manager.cpp` | DuckDB connection pooling, extension management |
 | **RequestHandler** | `src/request_handler.cpp` | HTTP request processing, parameter validation |
 | **QueryExecutor** | `src/query_executor.cpp` | SQL template rendering and execution |
-| **CacheManager** | `src/cache_manager.cpp` | DuckLake caching: TTL, refresh, materialization |
+| **CacheManager** | `src/cache_manager.cpp` | Caching on both backends: schedule, refresh, audit log, retention |
 | **AuthMiddleware** | `src/auth_middleware.cpp` | JWT/Basic auth validation |
 | **RateLimitMiddleware** | `src/rate_limit_middleware.cpp` | Request rate limiting |
 | **MCPToolHandler** | `src/mcp_*.cpp` | Model Context Protocol server implementation |
@@ -336,9 +336,19 @@ validators:
    SQL literals. Note this is NOT escaping — see the security note in §3.
 3. Never trust user input even with both layers
 
-### 5. DuckLake Caching
+### 5. Caching
 
-**DuckLake** is a table versioning system for snapshot-based caching.
+A `cache:` block on an endpoint keeps a copy of the query result in a table.
+`cache.backend` in `flapi.yaml` says where the tables live:
+
+- **`native`** (default, needs no config): plain tables in flAPI's own DuckDB
+  database. `duckdb.db_path` names the file; without it flAPI uses
+  `./flapi_cache.db` in the directory it is started from, created only when an
+  endpoint has a cache. `db_path: ':memory:'` rebuilds every cache at startup.
+- **`ducklake`**: Parquet files plus a snapshot catalog. Choose it when several
+  instances share one cache, or for time travel and snapshot retention.
+
+The endpoint YAML and the SQL templates are the same on both.
 
 **Cache Modes:**
 - **Full Refresh**: Recreate entire table each refresh (simple, slow for large tables)
@@ -360,22 +370,23 @@ cache:
 **Cache Template Variables:**
 - `{{cache.table}}` - Cache table name
 - `{{cache.schema}}` - Schema name
-- `{{cache.previousSnapshotTimestamp}}` - Last refresh time
-- `{{cache.snapshotTimestamp}}` - This refresh time (`{{cache.currentSnapshotTimestamp}}` does not exist and renders empty)
+- `{{cache.previousSnapshotTimestamp}}` - The watermark: `max(<cursor column>)` over the cached rows, or the last refresh time without a cursor
+- `{{cache.snapshotTimestamp}}` - When this table was last refreshed, not this refresh (`{{cache.currentSnapshotTimestamp}}` does not exist and renders empty)
 
-**Snapshot Lifecycle:**
+**Refresh Lifecycle:**
 ```
 Time 0: Cache initialized with full refresh
   → Run populate SQL
-  → Store all rows, create snapshot v1
+  → Store all rows
 
 Time 6h: Schedule triggers
   → Run populate SQL (incremental)
   → MERGE changed rows into cache
-  → Create snapshot v2 (only changes stored)
+  → Readers see the old rows until the commit, then the new ones
 
-Time-travel: Query any previous snapshot
-  → SELECT * FROM cache AS OF TIMESTAMP '...'
+DuckLake only: every refresh is a snapshot that can still be read
+  → SELECT * FROM {{cache.catalog}}.{{cache.schema}}.{{cache.table}} AT (VERSION => 12)
+  → on the native backend this answers 400 time_travel_requires_ducklake
 ```
 
 ### Configuration System
@@ -724,7 +735,7 @@ make integration-test-ci           # Full suite with server management
 - Use `integration-test-ci` target for automatic server startup/shutdown
 - See `test/integration/conftest.py` for fixtures
 
-## Database and Caching (DuckLake)
+## Database and Caching
 
 ### DuckDB Integration
 
@@ -738,7 +749,7 @@ make integration-test-ci           # Full suite with server management
 - Extension loading and configuration
 - Transaction support with ACID compliance
 
-### Caching Strategy (DuckLake)
+### Caching Strategy
 
 **Cache Configuration in Endpoint YAML:**
 ```yaml
@@ -751,7 +762,7 @@ cache:
 ```
 
 **Cache Refresh Lifecycle:**
-1. HeartbeatWorker checks `cache.schedule` (the scheduler is on by default; `ducklake.scheduler.enabled: false` opts out). There is no refresh at boot beyond warm-up: a cache is due one `schedule` after its last refresh
+1. HeartbeatWorker checks `cache.schedule` (the scheduler is on by default; `cache.scheduler.enabled: false` opts out). There is no refresh at boot beyond warm-up: a cache is due one `schedule` after its last refresh
 2. On refresh trigger: run the `template-file` **verbatim**, all statements in one transaction (a failure changes nothing)
 3. Full refresh: the template must write the table itself, e.g. `CREATE OR REPLACE TABLE {{cache.catalog}}.{{cache.schema}}.{{cache.table}} AS SELECT ...` (a bare `SELECT` statement is refused before anything runs, and a script that leaves no cache table fails and rolls back)
 4. Incremental: `INSERT INTO ...` (append) or a single-action `MERGE` (merge), behind a `{{^cache.previousSnapshotTimestamp}}` bootstrap that creates the table on the first run
@@ -759,8 +770,8 @@ cache:
 6. Full rebuild on demand: `flapii cache refresh <path> --full` / `?full=true` / `flapi cache refresh --full` drops the table and rebuilds it with the watermark erased
 
 **Materialized Results:**
-- Cache tables live in the DuckLake catalog (`ducklake.metadata-path`), not in `duckdb.db_path`
-- Data is written as Parquet files under `ducklake.data-path`
+- Native (default): tables in `duckdb.db_path`, else `./flapi_cache.db`
+- DuckLake: catalog in `cache.ducklake.metadata-path`, Parquet files under `cache.ducklake.data-path`
 - Fast serving from local storage (millisecond latency)
 
 ## Configuration Reference
@@ -787,7 +798,7 @@ connections:
 
 # DuckDB engine settings
 duckdb:
-  db_path: ./flapi_cache.db        # Local cache database
+  db_path: ./flapi_cache.db        # DuckDB database file; also holds native cache tables
   threads: 4                        # Query parallelism
   max_memory: 2GB                   # Memory limit
   extensions:                       # Optional: explicit extension config
@@ -1601,9 +1612,9 @@ curl -v "http://localhost:8080/endpoint?id=test"
 **Problem:** Cache data is stale, refresh not triggering
 
 **Causes:**
-- Scheduler opted out (`ducklake.scheduler.enabled: false`; startup warns)
+- Scheduler opted out (`cache.scheduler.enabled: false`; startup warns)
 - Template error in cache populate SQL (a bare `SELECT` is refused: the template must write the table)
-- DuckLake not initialized
+- Another flapi process has the database file open (startup and `flapi cache refresh` say so)
 - Cache table doesn't exist
 
 **Solution:**
@@ -1638,7 +1649,7 @@ flapii config log-level set debug
 **Causes:**
 - Large query result set without LIMIT
 - No LIMIT clause in template
-- Cache accumulating snapshots
+- Cache accumulating snapshots (DuckLake)
 - Memory limit not configured
 
 **Solution:**
@@ -1656,7 +1667,7 @@ request:
 ```
 
 ```bash
-# Expire old snapshots per retention and delete their files (path is required)
+# DuckLake: expire old snapshots per retention and delete their files (path is required)
 flapii cache gc /endpoint
 
 # Check retention policy

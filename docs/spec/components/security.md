@@ -179,8 +179,7 @@ Loads Basic-auth users (`{"auth":[{username, password, roles}]}`) from AWS Secre
 (`AuthMiddleware::initializeAwsSecretsManager` -> `AwsHelper::loadUsers`, `src/auth_middleware.cpp`).
 
 - **Where the users live & rotation.** Parsed into `AwsHelper`'s in-memory map, keyed by `secret-name`, behind `secrets_mutex_`. They
-  used to be a table `auth_<name>` in the main DuckDB, readable by every SQL template and listed by the
-  schema API (#254). A secret shared by several endpoints is fetched once. Secrets support periodic background
+  are not in DuckDB, where every SQL template could read them and the schema API would list them (#254). A secret shared by several endpoints is fetched once. Secrets support periodic background
   rotation via `from-aws-secretmanager.refresh` (e.g. `5m`), on-demand refresh via
   `POST /api/v1/_config/auth/secrets/refresh`, and runtime endpoint changes via
   `AuthMiddleware::onEndpointsChanged()` (`#257`): updated secrets invalidate cached PBKDF2 verifications,
@@ -532,7 +531,7 @@ containing them would surprise. A short exact-match exception set keeps LLM toke
 counters (`max_tokens`, `token_count`) readable, since this is an MCP tool
 surface.
 
-**DuckLake catalog paths.** A Postgres/MySQL `ducklake.metadata-path` is a DSN
+**DuckLake catalog paths.** A Postgres/MySQL `cache.ducklake.metadata-path` is a DSN
 with `password=...`, often a resolved `{{env.X}}`. `RedactConnectionSecrets`
 (`src/config_manager.cpp`) masks `password`/`passwd`/`pwd`/`*secret*`/`*token*`/
 `api_key`/`access_key` values and the password of a `scheme://user:pw@host` URL.
@@ -633,7 +632,7 @@ A remote config's templates run with **external access off** by default (`duckdb
 An operator can enforce a process-wide minimum floor via `--external-access-floor restricted` or
 `FLAPI_EXTERNAL_ACCESS_FLOOR=restricted` (`#262`, applied to both the server and `flapi cache refresh`),
 so `flapi.yaml` cannot downgrade the mode to `full`. Under `restricted`, any `http://` or `https://` URL
-carrying RFC 3986 userinfo (`user:pass@host`) in `--config`, `template.path`, `ducklake.data-path`,
+carrying RFC 3986 userinfo (`user:pass@host`) in `--config`, `template.path`, `cache.ducklake.data-path`,
 `allowed-directories`, or `allowed-paths` is refused at startup and `--validate-config` (`#266`), and
 `duckdb.allow-unsigned-extensions: true` (the default for custom/third-party extensions) emits a warning
 (set `false` to disallow unsigned extensions).

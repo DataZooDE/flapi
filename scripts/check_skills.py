@@ -58,7 +58,7 @@ tags are HTML comments a reader never copies, and every group brings its own con
 
 A group without its own config uses scripts/skill_snippets/fixture/flapi.yaml
 (connections `customers` -> ./data/customers.parquet, `northwind` -> the
-northwind sqlite attached as `nw`, DuckLake enabled). `./data` is linked to
+northwind sqlite attached as `nw`, caches on the default native backend). `./data` is linked to
 examples/data, so a group's own config can use the same relative paths. Every group must pass `flapi --validate-config` with no
 errors and no warnings; a group with `check` lines is then started with the
 config service on and each check is requested.

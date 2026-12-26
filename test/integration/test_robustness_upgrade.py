@@ -42,7 +42,7 @@ def root():
 
 
 def test_kill_9_during_refresh_then_restart(root):
-    write_tree(root, config(0), {"full.yaml": FULL_ENDPOINT, "full_cache.sql": FAST_POPULATE, "serve.sql": SERVE})
+    write_tree(root, config(flapi_binary(), 0), {"full.yaml": FULL_ENDPOINT, "full_cache.sql": FAST_POPULATE, "serve.sql": SERVE})
     write_source(root, [(1, "a", 1), (2, "b", 1)])
     first = Run(flapi_binary(), root)
     try:
@@ -51,7 +51,7 @@ def test_kill_9_during_refresh_then_restart(root):
         # swap in a populate that takes a long time, restart so it is picked up, and kill it mid-refresh
     finally:
         first.stop()
-    write_tree(root, config(0), {"full.yaml": FULL_ENDPOINT, "full_cache.sql": SLOW_POPULATE, "serve.sql": SERVE})
+    write_tree(root, config(flapi_binary(), 0), {"full.yaml": FULL_ENDPOINT, "full_cache.sql": SLOW_POPULATE, "serve.sql": SERVE})
     second = Run(flapi_binary(), root)
     try:
         def refresh_until_killed():
@@ -68,7 +68,7 @@ def test_kill_9_during_refresh_then_restart(root):
         second.proc.wait(timeout=10)
     finally:
         second.stop()
-    write_tree(root, config(0), {"full.yaml": FULL_ENDPOINT, "full_cache.sql": FAST_POPULATE, "serve.sql": SERVE})
+    write_tree(root, config(flapi_binary(), 0), {"full.yaml": FULL_ENDPOINT, "full_cache.sql": FAST_POPULATE, "serve.sql": SERVE})
     third = Run(flapi_binary(), root)
     try:
         before = third.get("/full")  # the last COMMITTED cache is intact
@@ -82,7 +82,7 @@ def test_kill_9_during_refresh_then_restart(root):
 
 
 def test_max_memory_fails_the_request_not_the_process(root):
-    cfg = config(0).replace("duckdb:\n  db_path: ./state.db", "duckdb:\n  db_path: ./state.db\n  max_memory: 64MB\n  threads: 2")
+    cfg = config(flapi_binary(), 0).replace("duckdb:\n  db_path: ./state.db", "duckdb:\n  db_path: ./state.db\n  max_memory: 64MB\n  threads: 2")
     write_tree(root, cfg, {
         "big.yaml": "url-path: /big\nmethod: GET\ntemplate-source: big.sql\nconnection: [src]\n",
         "big.sql": "SELECT count(*) AS c, max(s) AS m FROM (SELECT string_agg(i::VARCHAR, ',') AS s FROM range(30000000) t(i) GROUP BY i % 3)",

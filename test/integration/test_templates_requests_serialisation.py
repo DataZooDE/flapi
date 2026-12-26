@@ -50,12 +50,13 @@ connections:
     init: |
       ATTACH IF NOT EXISTS './locked.duckdb' AS locked;
       CREATE TABLE IF NOT EXISTS locked.items AS SELECT range AS id FROM range(100);
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: ./cache.ducklake
-  data-path: ./cache_data
+cache:
+  backend: ducklake
   warmup: never
+  ducklake:
+    alias: cache
+    metadata-path: ./cache.ducklake
+    data-path: ./cache_data
 rate_limit:
   enabled: false
 mcp:

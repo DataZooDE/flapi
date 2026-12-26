@@ -48,7 +48,7 @@ A map of `name -> {init, properties, serialize-access}`. Recipes are in
 
 | Key | Default | Notes |
 |---|---|---|
-| `duckdb.db_path` | in-memory | a file makes the DuckDB database (and a DuckLake cache inside it, if any) persistent |
+| `duckdb.db_path` | `./flapi_cache.db` when an endpoint has a native cache, else in-memory | the DuckDB database file. The default is in the directory flAPI is started from; `':memory:'` keeps nothing on disk. One flAPI process per file |
 | `duckdb.default-extensions` | `[httpfs, ducklake, fts, json, postgres, sqlite, parquet]` | installed and loaded at startup; built-in `json`/`parquet` are skipped; `[]` = none; must be a list |
 | `duckdb.allow-unsigned-extensions` | `true` | passed to DuckDB `allow_unsigned_extensions` before opening; warns under `restricted` when `true`; set `false` to require signed extensions |
 | `duckdb.<any DuckDB setting>` | – | passed through, e.g. `threads`, `max_memory`, `access_mode`, `extension_directory`, `default_order` |
@@ -65,34 +65,40 @@ Env: `FLAPI_EXTENSION_DIRECTORY` sets `extension_directory` when the config does
 `FLAPI_EXTENSIONS_OFFLINE=1` never downloads an extension, and a missing one becomes a
 startup error. See `flapi-deploy`.
 
-## ducklake (cache catalog)
+## cache (where endpoint caches live; optional)
+
+Not the endpoint `cache:` block: that one is in the endpoint's own file and switches its cache on.
+DuckLake settings go under `cache.ducklake`; at the top level they stop startup.
 
 | Key | Default | Notes |
 |---|---|---|
-| `ducklake.enabled` | `false` | when true, `metadata-path` and `data-path` are required |
-| `ducklake.alias` | `cache` | catalog name used in templates (`{{cache.catalog}}`) |
-| `ducklake.metadata-path` | – | a DuckDB file (`./cache.ducklake`) or e.g. `postgres:dbname=...` for a shared catalog |
-| `ducklake.data-path` | – | local dir or object-store URL for the Parquet data files |
-| `ducklake.override-data-path` | `false` | `OVERRIDE_DATA_PATH` on the DuckLake `ATTACH`: needed to open a catalog prebuilt at another absolute path (the catalog records its data path) |
-| `ducklake.read-only` | `false` | replica: attach read-only, no warm-up / scheduled refresh / retention / compaction; cache mutations return 409 |
-| `ducklake.warmup` | `always` | `always`, `if-empty`, `never`; endpoint `cache.warmup` and `--cache-warmup` override |
-| `ducklake.scheduler.enabled` | `true` | endpoint `cache.schedule`s fire; `false` opts out (startup warning) |
-| `ducklake.scheduler.scan-interval` | min(`heartbeat.worker-interval`, shortest `cache.schedule`), floor 1 s | how often due caches are checked; `<n>[s|m|h|d]`, invalid = load error. Startup logs `Cache scheduler on: N scheduled cache(s), checked every X s` |
-| `ducklake.retention.keep-last-snapshots` | – | snapshots kept per table; applies to every cache without its own `retention` (an endpoint block replaces it) |
-| `ducklake.retention.max-snapshot-age` | – | e.g. `30d`; same inheritance |
-| `ducklake.compaction.enabled` | `false` | with a `schedule`, runs merge / rewrite / cleanup once per catalog when due |
-| `ducklake.compaction.schedule` | – | `<n>[s|m|h|d]` or `@hourly`, `@daily`, `@midnight`, `@weekly`; anything else is a load error. Nothing runs unless `enabled: true` too |
-| `ducklake.data-inlining-row-limit` | – | DuckLake data inlining; a few thousand at most (large values make big merges 60-100x slower) |
+| `cache.backend` | `native` | `native`: cache tables in the database of `duckdb.db_path`, nothing else to set. `ducklake`: a DuckLake catalog, for a cache several instances share or for its history; needs `cache.ducklake.metadata-path` and `data-path`. A `cache.ducklake` block without `backend: ducklake` is a load error |
+| `cache.warmup` | `always` | `always`, `if-empty`, `never`; an endpoint's own `cache.warmup` and `--cache-warmup` override |
+| `cache.scheduler.enabled` | `true` | endpoint `cache.schedule`s fire; `false` opts out (startup warning) |
+| `cache.scheduler.scan-interval` | min(`heartbeat.worker-interval`, shortest `cache.schedule`), floor 1 s | how often due caches are checked; `<n>[s|m|h|d]`, invalid = load error. Startup logs `Cache scheduler on: N scheduled cache(s), checked every X s` |
+| `cache.ducklake.alias` | `cache` | catalog name used in templates (`{{cache.catalog}}`) |
+| `cache.ducklake.metadata-path` | – | a DuckDB file (`./cache.ducklake`) or e.g. `postgres:dbname=...` for a shared catalog |
+| `cache.ducklake.data-path` | – | local dir or object-store URL for the Parquet data files |
+| `cache.ducklake.override-data-path` | `false` | `OVERRIDE_DATA_PATH` on the DuckLake `ATTACH`: needed to open a catalog prebuilt at another absolute path (the catalog records its data path) |
+| `cache.ducklake.read-only` | `false` | replica: attach read-only, no warm-up / scheduled refresh / retention / compaction; cache mutations return 409 |
+| `cache.ducklake.retention.keep-last-snapshots` | – | snapshots kept per table; applies to every cache without its own `retention` (an endpoint block replaces it) |
+| `cache.ducklake.retention.max-snapshot-age` | – | e.g. `30d`; same inheritance |
+| `cache.ducklake.compaction.enabled` | `false` | with a `schedule`, runs merge / rewrite / cleanup once per catalog when due |
+| `cache.ducklake.compaction.schedule` | – | `<n>[s|m|h|d]` or `@hourly`, `@daily`, `@midnight`, `@weekly`; anything else is a load error. Nothing runs unless `enabled: true` too |
+| `cache.ducklake.data-inlining-row-limit` | – | DuckLake data inlining; a few thousand at most (large values make big merges 60-100x slower) |
+
+`warmup` and `scheduler` apply to both backends. With DuckLake:
 
 ```yaml
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: ./cache.ducklake
-  data-path: ./cache_data
+cache:
+  backend: ducklake
   warmup: if-empty
-  retention:
-    keep-last-snapshots: 10
+  ducklake:
+    alias: cache
+    metadata-path: ./cache.ducklake
+    data-path: ./cache_data
+    retention:
+      keep-last-snapshots: 10
 ```
 
 Cache design is covered in `flapi-cache-design` and refresh tuning in `flapi-cache-tuning`.

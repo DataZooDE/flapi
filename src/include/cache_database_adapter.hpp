@@ -1,7 +1,9 @@
 #pragma once
 
+#include <chrono>
 #include <string>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -18,6 +20,10 @@ struct PopulateTarget {
     std::string catalog;
     std::string schema;
     std::string table;
+    /// The statement that records the refresh, given the rows it wrote. Run last in the script's own
+    /// transaction, so the data and its record are committed together or not at all. (A template that
+    /// manages its own transaction has committed by then; its record follows right after.)
+    std::function<std::string(std::optional<int64_t>)> record = {};
 };
 
 /**
@@ -83,9 +89,12 @@ public:
     virtual std::optional<int64_t> executePopulateScript(const std::string& script,
                                                          const PopulateTarget& target,
                                                          bool rebuild) {
-        (void)target;
         (void)rebuild;
-        return executeDuckLakeQueryCountingRows(script, {});
+        const auto rows = executeDuckLakeQueryCountingRows(script, {});
+        if (target.record) {
+            executeDuckLakeQuery(target.record(rows), {});
+        }
+        return rows;
     }
 
     /**
@@ -105,6 +114,11 @@ public:
         (void)endpoint;
         return nullptr;
     }
+
+    /**
+     * Called before and after a refresh of a native cache: DatabaseManager::checkpointGrownFile().
+     */
+    virtual void checkpointGrownFile(std::chrono::milliseconds /*wait*/) {}
 };
 
 } // namespace flapi

@@ -3,10 +3,15 @@
 **Goal:** serve a slow or costly query from a local table that flAPI keeps
 fresh for you.
 
-flAPI's cache is a **DuckLake table**, not a per-request memo. A *populate*
-template writes the table; your endpoint's *serving* template reads it. There is
-no hit/miss branch on the request path: every request reads the table, and no
+flAPI's cache is a **table**, not a per-request memo. A *populate* template
+writes the table; your endpoint's *serving* template reads it. There is no
+hit/miss branch on the request path: every request reads the table, and no
 request ever triggers a refresh.
+
+The table lives in a DuckDB file that flAPI creates by itself, so there is
+nothing to set up. When several flAPI instances should share one cache, or you
+need its history, keep it in **DuckLake** instead:
+[Native or DuckLake?](#native-or-ducklake)
 
 **Before you start:** you know what a flAPI endpoint is, a YAML file plus a SQL
 template ([Getting started](./getting-started.md),
@@ -18,25 +23,48 @@ each in its own project directory.
 
 The five-minute cache in section 1 is fine on a laptop. Before you deploy one:
 
-- **Set retention.** Without it, every refresh's snapshot and its files are kept
-  forever ([section 5](#retention-and-gc)).
+- **Keep the cache file.** `flapi_cache.db` is created in the directory flAPI is
+  started from. In a container that directory is gone after a restart, and every
+  cache is rebuilt from the source: set `duckdb.db_path` to a file on a volume.
 - **Choose `warmup` with your warehouse bill in mind.** The default `always`
-  re-runs every populate query on every restart and cold start; `if-empty` on
-  persistent storage serves what is already there ([section 2](#at-startup)).
+  re-runs every populate query on every restart and cold start; `if-empty` with a
+  file that survives restarts serves what is already there ([section 2](#at-startup)).
 - **Pick a topology:** one instance; one cache per instance (N replicas cost N
-  times the warehouse queries and run N schedulers); or one writer with
-  read-only replicas ([section 7](#7-run-it-in-production), [Serverless](./serverless.md)).
-- **Put `ducklake.data-path` (and a file catalog) on a persistent disk**, or
-  every restart rebuilds from the source.
+  times the warehouse queries and run N schedulers); or, with DuckLake, one writer
+  and read-only replicas ([section 7](#7-run-it-in-production), [Serverless](./serverless.md)).
+- **With DuckLake, set retention.** Without it, every refresh's snapshot and its
+  files are kept forever ([section 5](#retention-and-gc)).
 - **Monitor staleness:** a cache whose refreshes fail still answers `200`
   ([section 7](#monitoring)).
+
+### Native or DuckLake?
+
+`cache.backend` in `flapi.yaml` decides where the cache tables live:
+
+| | `native` (default) | `ducklake` |
+|---|---|---|
+| Setup | none | `cache.backend: ducklake`, a `metadata-path` and a `data-path` |
+| The data is in | one DuckDB file: `duckdb.db_path`, else `./flapi_cache.db` | a catalog (DuckDB file, Postgres, SQLite, MySQL) and Parquet files, on disk or in a bucket |
+| Several flAPI on one cache | no, a DuckDB file belongs to one process | yes: one writer, any number of read-only replicas |
+| Earlier states (time travel, retention, gc) | no, only the current data | yes |
+| Refresh modes, schedules, refresh after writes, audit log | yes | yes |
+
+**Take native for one instance, and DuckLake when several instances share a cache,
+the cache belongs in a bucket, or you need its history.** The templates are the
+same for both, because they name the table with `{{cache.catalog}}`. A switch
+copies nothing: a new backend starts empty and the next start builds it.
+Switching back finds the tables of last time: refresh, or remove the old file first,
+if you set `warmup: if-empty`.
+
+Sections 1 to 4 use the native cache and apply to both. Section 5 is about what
+only DuckLake can do.
 
 ---
 
 ## 1. Cache a query in five minutes
 
-Three steps: enable DuckLake once, add a `cache:` block to the endpoint, and
-write the template that fills the table.
+Two steps: add a `cache:` block to the endpoint, and write the template that
+fills the table.
 
 Make a project directory `shop/` and fetch the sample data (or clone the
 [flAPI repository](https://github.com/DataZooDE/flapi) and use its `examples/data/`):
@@ -46,8 +74,7 @@ mkdir -p shop/sqls shop/data shop/src && cd shop
 curl -L -o data/customers.parquet https://github.com/DataZooDE/flapi/raw/main/examples/data/customers.parquet
 ```
 
-**Enable DuckLake** in `shop/flapi.yaml`. DuckLake is the catalog every cache
-table lives in:
+`shop/flapi.yaml` needs nothing for the cache:
 
 <!-- flapi: config group=quick -->
 ```yaml
@@ -60,20 +87,7 @@ connections:
   customers:
     properties:
       path: ./data/customers.parquet
-  targets:                          # used in section 5
-    properties:
-      path: ./src/targets.csv
-ducklake:
-  enabled: true
-  alias: cache                      # the catalog name: {{cache.catalog}}
-  metadata-path: ./cache.ducklake   # the catalog (a DuckDB file here)
-  data-path: ./cache_data           # a directory for the Parquet data files
 ```
-
-A cache table's full name has three parts: the catalog (`ducklake.alias`,
-here `cache`), a schema (`cache.schema`, default `cache`) and the table
-(`cache.table`). The table below is therefore `cache.cache.segments_cache`.
-Templates spell it `{{cache.catalog}}.{{cache.schema}}.{{cache.table}}`.
 
 **Define the endpoint with a `cache:` block.** `template-source` names the
 serving template; `template-file` names the populate template:
@@ -102,7 +116,9 @@ cache:
 <!-- flapi: check GET /health -> 200 contains "ready" -->
 
 **Write the populate template.** flAPI runs it as written, so it must write the
-table itself:
+table itself. The three `cache.*` variables are the table's full name: the
+database (here `flapi_cache`, after the file), the schema (`cache.schema`, default
+`cache`) and the table (`cache.table`):
 
 <!-- flapi: template group=quick file=segments_cache.sql -->
 ```sql
@@ -148,18 +164,43 @@ curl -s "localhost:8080/segments?segment=BUILDING"
 ```
 
 **See that it is served from the cache.** The serving template reads only
-`cache.cache.segments_cache`, so the data came from the cache table. The
-server confirms it three ways:
+the cache table, so the data came from there. The server confirms it three ways:
 
 ```bash
 curl -s localhost:8080/health
 # {"status":"ready","caches":{"ready":1,"total":1,"stale":0,"failed":0,"unbuilt":0},...}
 flapii cache audit /segments -o table      # one row per build
 # │ Time                       │ Mode │ Status  │ Duration Ms │ Rows │ Snapshot │ Message                      │
-# │ 2026-11-25T12:42:52.445000 │ full │ success │ 13          │ 5    │ 7        │ Cache refreshed successfully │
+# │ 2026-12-26T11:07:54.697000 │ full │ success │ 12          │ 5    │          │ Cache refreshed successfully │
 ```
 
 and the first terminal logged `Cache scheduler on: 1 scheduled cache(s), checked every 60 s`.
+
+**Where it is.** The first terminal also named the file:
+
+```text
+Endpoint caches are kept in /home/you/shop/flapi_cache.db (set `duckdb.db_path` to another file, or to ':memory:' to rebuild them on every start)
+```
+
+It holds the cache tables and the audit log, and the next start finds them there.
+What to know about it:
+
+- It belongs to the **directory flAPI is started from**. Two projects started from
+  the same directory would share it, and only one flAPI at a time can open it: give
+  each its own `duckdb.db_path`. To move an existing file, stop flAPI, move it, and
+  set the path.
+- `duckdb.db_path: ':memory:'` keeps the caches in memory: no file, and every start
+  builds them again.
+- It is flAPI's main database. What a connection's `init` creates there without
+  naming a database is kept too, so write `CREATE TABLE IF NOT EXISTS`. Without a
+  cached endpoint and without `db_path` that database is in memory, and no file is
+  created.
+- flAPI writes and serves only cache tables it built. If `cache.table` names one of
+  your own tables, the refresh fails, your table stays as it is, and the endpoint
+  answers `503 cache_build_failed`: choose another `table` or `schema`.
+- It holds a copy of the source's rows. New files follow the umask, which usually
+  lets every user of the machine read them: start flAPI with `umask 077` if they
+  should not.
 
 That is a working cache. The rest of this guide deepens it one step at a time.
 
@@ -168,7 +209,7 @@ That is a working cache. The rest of this guide deepens it one step at a time.
 
 - flAPI runs it **verbatim**, all statements in **one transaction**: if any
   statement fails, the refresh changes nothing and the endpoint keeps serving
-  the previous snapshot. Do not add your own `BEGIN`/`COMMIT`.
+  the previous data. Do not add your own `BEGIN`/`COMMIT`.
 - It must **write** the table: `CREATE OR REPLACE TABLE … AS SELECT …`,
   `INSERT INTO …` or `MERGE INTO …`. A statement that is only a `SELECT` is
   refused before anything runs, and after the script the cache table must
@@ -191,8 +232,8 @@ That is a working cache. The rest of this guide deepens it one step at a time.
 
 | Trigger | What happens |
 |---|---|
-| **Startup** | Caches are warmed: `ducklake.warmup` (or per cache `cache.warmup`) `always` (default) re-runs every populate template, `if-empty` builds only tables that do not exist yet, `never` builds none. |
-| **Schedule** | `cache.schedule` (`30s`, `5m`, `6h`, `1d`). The first scheduled refresh comes one `schedule` after the last real refresh, not at boot. |
+| **Startup** | Caches are warmed: `cache.warmup` in `flapi.yaml` (or in one endpoint's `cache:` block, which wins) `always` (default) re-runs every populate template, `if-empty` builds only tables that do not exist yet, `never` builds none. |
+| **Schedule** | `cache.schedule` (`30s`, `5m`, `6h`, `1d`). The first scheduled refresh comes one `schedule` after the last real refresh, not at boot; due caches are looked for every minute, or every shortest `schedule` when that is less, so it can be that much later. |
 | **On demand** | `flapii cache refresh <path>`, with `--full` to rebuild from scratch. |
 | **After a write** | `invalidate-on-write` / `refresh-on-write` on a write endpoint, see [section 4](#4-writes-that-keep-the-cache-fresh). |
 | **From a pipeline** | `flapi cache refresh -c flapi.yaml --all`, no server. |
@@ -210,7 +251,7 @@ cached endpoint answers `503` with `Retry-After: 5` instead of an empty result:
 If the **first** build fails, the endpoint keeps answering `503`, now with
 `"error": "cache_build_failed"`; the reason is in the server log. A refresh
 that fails **later** does not take the endpoint offline: it keeps serving the
-last snapshot, and the cache is `stale`. That includes a restart with
+previous data, and the cache is `stale`. That includes a restart with
 `warmup: always` whose rebuild fails while the previous table still exists.
 
 `/health` sums it up:
@@ -230,11 +271,11 @@ the same table share one warm-up.
 
 ### On a schedule
 
-The scheduler is **on by default** (`ducklake.scheduler.enabled: false` opts
+The scheduler is **on by default** (`cache.scheduler.enabled: false` opts
 out; startup then warns). It runs per cache table: a cache is due one
-`schedule` after its last real refresh (this run's warm-up, else the table's
-newest snapshot, else process start), and manual refreshes count. Due caches
-are looked for every `ducklake.scheduler.scan-interval`, which defaults to
+`schedule` after its last real refresh (this run's warm-up, else the last one
+of an earlier process, else process start), and manual refreshes count. Due caches
+are looked for every `cache.scheduler.scan-interval`, which defaults to
 min(`heartbeat.worker-interval` (60 s by default), the shortest
 `cache.schedule`). `cache.schedule` must be `<number>[s|m|h|d]`; anything else
 stops startup.
@@ -251,8 +292,10 @@ flapii cache refresh /segments --full    # drop the table and rebuild it from sc
 
 ```json
 {"endpoint": "/segments", "status": "refreshed", "mode": "full", "full": true,
- "rows_affected": 5, "duration_ms": 10, "snapshot_id": "9"}
+ "rows_affected": 5, "duration_ms": 10}
 ```
+
+With DuckLake the answer has a `snapshot_id` as well.
 
 The REST form takes the endpoint's **slug**: the path with every `/` written
 `-` and every literal `-` written `~1` (`/segments` is `-segments`,
@@ -270,7 +313,7 @@ curl -s -X POST -H "X-Config-Token: $FLAPI_CONFIG_SERVICE_TOKEN" \
 `--full` (`?full=true`) erases the incremental watermark **and** drops the cache
 table in the same transaction, so the template's first-run branch rebuilds it:
 an append cache is rebuilt, not appended to twice. Use it after a template or
-source change. Readers keep the previous snapshot until it commits.
+source change. Readers keep the previous data until it commits.
 
 A refresh of a table that is already refreshing is not started again: the
 REST call answers `409` with `Retry-After` and `{"status":"already_running"}`,
@@ -281,17 +324,22 @@ and `flapii cache refresh` exits non-zero.
 `flapi cache refresh -c flapi.yaml --all` (or `--endpoint /segments`, with
 `--full` to rebuild) refreshes once, without a server, and exits (`0` ok, `1`
 a refresh failed, `2` usage). It prints a summary per cache, without mode or
-snapshot id:
+snapshot id, and the file it wrote:
 
 ```json
-{"failed": 0, "refreshed": [{"endpoint": "/segments", "schema": "cache", "table": "segments_cache",
-  "status": "ok", "rows_affected": 5, "duration_ms": 18}]}
+{"database": "/home/you/shop/flapi_cache.db", "failed": 0, "refreshed": [{"endpoint": "/segments",
+  "schema": "cache", "table": "segments_cache", "status": "ok", "rows_affected": 5, "duration_ms": 18}]}
 ```
 
-Run it after the upstream build; replicas then attach the same catalog with
-`ducklake.read-only: true` ([serverless.md](./serverless.md)). With a
-DuckDB-file catalog it fails (exit `1`) while a server holds the file open:
-`a running flapi holds the DuckLake catalog lock; refresh through the server`.
+- Run it in the directory the server starts in, or set `duckdb.db_path` to an
+  absolute path: otherwise it fills a file of its own.
+- While a server has the file open it fails (exit `1`): `.../flapi_cache.db is
+  open in .../flapi (PID 4711). If that is a flapi server, refresh through it: flapii cache refresh /segments`.
+- With `db_path: ':memory:'` it refuses (exit `2`), because the result would be gone
+  when the command ends.
+- With DuckLake, run it after the upstream build and let read-only replicas serve the
+  same catalog ([serverless.md](./serverless.md)). A catalog in a DuckDB file is
+  locked by a running server in the same way; one in Postgres, SQLite or MySQL is not.
 
 ---
 
@@ -356,11 +404,6 @@ connections:
       INSTALL sqlite;
       LOAD sqlite;
       ATTACH IF NOT EXISTS './data/northwind.sqlite' AS nw (TYPE sqlite, READ_ONLY);
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: ./cache.ducklake
-  data-path: ./cache_data
 ```
 
 The order id is the cursor:
@@ -445,11 +488,6 @@ connections:
   crm:
     properties:
       path: ./src/customers.csv
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: ./cache.ducklake
-  data-path: ./cache_data
 ```
 
 The extract, `src/customers.csv`:
@@ -535,7 +573,8 @@ curl -s localhost:8080/customers          # Bob (gold), Dee
 - **`rows_affected` counts no-op updates** (every re-read row is "updated"). To
   count only real changes, guard the action:
   `WHEN MATCHED AND (t.name IS DISTINCT FROM s.name OR …) THEN UPDATE SET …`.
-- **One `MERGE`, one `UPDATE`/`DELETE` action.** DuckLake rejects a `MERGE` with
+- **One `MERGE`, one `UPDATE`/`DELETE` action**, if the template may ever run on
+  DuckLake (a native cache has no such limit). DuckLake rejects a `MERGE` with
   both (`MERGE INTO with DuckLake only supports a single UPDATE/DELETE action
   currently`). See the delete patterns below.
 
@@ -626,9 +665,9 @@ see the delete: use a full refresh for that table, a scheduled
 | Variable | Contains |
 |---|---|
 | `{{cache.catalog}}` `{{cache.schema}}` `{{cache.table}}` | Where to write (the serving template gets these three too) |
-| `{{cache.previousSnapshotTimestamp}}` | The incremental watermark, see above. Without a `cursor:` (full mode) it is the commit time of the table's last refresh |
-| `{{cache.previousSnapshotId}}` | The id of that snapshot. Absent for a table no snapshot has touched yet, and after `--full` |
-| `{{cache.snapshotTimestamp}}` `{{cache.snapshotId}}` | Commit time (UTC) and id of the newest snapshot that wrote this table **before** this refresh. Never this refresh's own snapshot. **Not a watermark** |
+| `{{cache.previousSnapshotTimestamp}}` | The incremental watermark, see above. Without a `cursor:` (full mode) it is the time (UTC) of the table's last successful refresh: when it **started** on a native cache, when it committed with DuckLake |
+| `{{cache.snapshotTimestamp}}` | That time, also with a `cursor:` and after `--full`. Never this refresh's own. **Not a watermark** |
+| `{{cache.previousSnapshotId}}` `{{cache.snapshotId}}` | DuckLake only: the id of the newest snapshot that wrote this table before this refresh. The first one is absent after `--full`. Always absent on a native cache |
 | `{{cache.cursorColumn}}` `{{cache.cursorType}}` | Your declared cursor |
 | `{{cache.primaryKeys}}` | Your declared key, comma-separated |
 | `{{cache.schedule}}` | Your declared schedule |
@@ -661,9 +700,10 @@ cd ..
 mkdir -p items/sqls && cd items
 ```
 
-Its source is a table the connection creates in flAPI's own DuckDB. With no
-`duckdb.db_path` that DuckDB is **in memory**: the items are lost on restart,
-and the next warm-up rebuilds the cache from the empty table. `items/flapi.yaml`:
+Its source is a table the connection creates in flAPI's own database, next to
+the cache in `flapi_cache.db`, so the items survive a restart. (With
+`duckdb.db_path: ':memory:'`, or with DuckLake caches and no `db_path`, that
+database is in memory and they do not.) `items/flapi.yaml`:
 
 <!-- flapi: config group=write-through -->
 ```yaml
@@ -676,11 +716,6 @@ connections:
   app:
     init: |
       CREATE TABLE IF NOT EXISTS items (id INTEGER, name VARCHAR);
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: ./cache.ducklake
-  data-path: ./cache_data
 ```
 
 The reading endpoint:
@@ -797,27 +832,59 @@ curl -s -X DELETE localhost:8080/items/1  # {"rows_affected":1}; the refresh fol
 
 ---
 
-## 5. Snapshots, time travel and retention
+## 5. With DuckLake: snapshots, time travel and retention
+<a id="5-snapshots-time-travel-and-retention"></a>
 
-Every refresh that writes rows commits a **DuckLake snapshot**; the audit row
-records its `snapshot_id` (null for a 0-row refresh, which writes none). Readers
-always see a whole snapshot, never a half-finished refresh.
+Everything in this section needs `cache.backend: ducklake`. On a native cache
+`AT (...)` answers `400 time_travel_requires_ducklake`, `flapii cache gc` reports
+`not_applicable`, and startup warns about a `retention:` block.
+
+Switch `shop/` over: stop the server and add a `cache:` block to `flapi.yaml`.
+The `targets` connection is for the example below:
+
+<!-- flapi: config group=history -->
+```yaml
+# flapi.yaml
+project-name: shop
+project-description: Customer balances, served from a cache
+template:
+  path: ./sqls
+connections:
+  customers:
+    properties:
+      path: ./data/customers.parquet
+  targets:
+    properties:
+      path: ./src/targets.csv
+cache:
+  backend: ducklake
+  ducklake:
+    alias: cache                      # the catalog name: {{cache.catalog}}
+    metadata-path: ./cache.ducklake   # the catalog (a DuckDB file here)
+    data-path: ./cache_data           # a directory for the Parquet data files
+```
+
+The next start builds `/segments` in the new catalog. Its templates stay as they
+are. DuckLake does not use `flapi_cache.db`; delete it when you like.
+
+Every refresh that writes rows now commits a **snapshot**; the audit row
+records its `snapshot_id` (null for a 0-row refresh, which writes none).
 
 ### Time travel
 
 A serving template can read an older snapshot with `AT (VERSION => n)` or
-`AT (TIMESTAMP => ...)`, right after the table name. Back in `shop/`, add an
+`AT (TIMESTAMP => ...)`, right after the table name. Add an
 endpoint over a small CSV of sales targets that you will edit. The extract,
 `src/targets.csv`:
 
-<!-- flapi: file group=quick file=src/targets.csv -->
+<!-- flapi: file group=history file=src/targets.csv -->
 ```text
 segment,target
 AUTOMOBILE,300
 BUILDING,350
 ```
 
-<!-- flapi: endpoint group=quick file=targets.yaml -->
+<!-- flapi: endpoint group=history file=targets.yaml -->
 ```yaml
 # sqls/targets.yaml
 url-path: /targets
@@ -850,14 +917,14 @@ cache:
 <!-- flapi: check GET /targets?at=2999-01-01%2000:00:00 -> 400 contains "snapshot_in_future" -->
 <!-- flapi: check GET /targets?at=yesterday -> 400 -->
 
-<!-- flapi: template group=quick file=targets_cache.sql -->
+<!-- flapi: template group=history file=targets_cache.sql -->
 ```sql
 -- sqls/targets_cache.sql
 CREATE OR REPLACE TABLE {{cache.catalog}}.{{cache.schema}}.{{cache.table}} AS
 SELECT segment, target FROM read_csv('{{{ conn.path }}}');
 ```
 
-<!-- flapi: template group=quick file=targets.sql -->
+<!-- flapi: template group=history file=targets.sql -->
 ```sql
 -- sqls/targets.sql
 SELECT * FROM {{cache.catalog}}.{{cache.schema}}.{{cache.table}}
@@ -866,8 +933,8 @@ SELECT * FROM {{cache.catalog}}.{{cache.schema}}.{{cache.table}}
 ORDER BY segment
 ```
 
-The running shop server does not know the new files. Restart it (warm-up builds
-the new cache), or load them into the running server and build the cache, which
+Start the server again (warm-up builds the new caches). If it was already
+running, load the new files into the running server and build the cache, which
 a reload does not do:
 
 ```bash
@@ -898,7 +965,7 @@ curl -s "localhost:8080/targets?at=2999-01-01%2000:00:00"        # 400 snapshot_
 - The audit log also keeps ids of snapshots retention has expired. List the
   live ones with an uncached endpoint over `ducklake_snapshots('<alias>')`:
 
-<!-- flapi: endpoint group=quick file=snapshots.yaml -->
+<!-- flapi: endpoint group=history file=snapshots.yaml -->
 ```yaml
 # sqls/snapshots.yaml
 url-path: /snapshots
@@ -907,7 +974,7 @@ connection: [customers]
 ```
 <!-- flapi: check GET /snapshots -> 200 contains "snapshot_id" -->
 
-<!-- flapi: template group=quick file=snapshots.sql -->
+<!-- flapi: template group=history file=snapshots.sql -->
 ```sql
 -- sqls/snapshots.sql
 SELECT snapshot_id, snapshot_time, changes
@@ -929,10 +996,12 @@ Without a policy, snapshots and their files accumulate. Set one per cache
 (`cache.retention`, as above) or once for every cache without its own block:
 
 ```yaml
-ducklake:
-  retention:
-    keep-last-snapshots: 10
-    max-snapshot-age: 14d
+cache:
+  backend: ducklake
+  ducklake:
+    retention:
+      keep-last-snapshots: 10
+      max-snapshot-age: 14d
 ```
 
 An endpoint's `retention:` block replaces the global one as a whole. Retention
@@ -947,7 +1016,7 @@ flapii cache gc /targets     # {status, expired_snapshots, files_deleted, bytes_
 
 `"status": "no_policy"` means the cache has no retention. When another table's
 snapshots still pin the files, the answer says which (details:
-[CONFIG_REFERENCE §2.5](../CONFIG_REFERENCE.md#25-ducklake-configuration)).
+[CONFIG_REFERENCE §2.5](../CONFIG_REFERENCE.md#25-cache-configuration)).
 
 ---
 
@@ -977,16 +1046,16 @@ What usually makes a refresh shorter, biggest win first:
 3. **Select only the columns you serve.**
 4. **Fit the schedule to the duration.** Overlapping refreshes of the same table
    are skipped, not queued.
-5. **Keep small deltas cheap.** `ducklake.data-inlining-row-limit` (a few
-   thousand rows) keeps small inserts in the catalog, and `ducklake.compaction`
+5. **DuckLake: keep small deltas cheap.** `cache.ducklake.data-inlining-row-limit` (a few
+   thousand rows) keeps small inserts in the catalog, and `cache.ducklake.compaction`
    (`enabled: true` plus a `schedule` such as `@daily`) merges small files;
    `flapii cache compact` runs it now.
-6. **Watch merge-mode creep.** Every update or delete writes a delete file that
+6. **DuckLake: watch merge-mode creep.** Every update or delete writes a delete file that
    readers apply, so merge refreshes slow down over time. Compact (set
-   `ducklake.compaction.delete-threshold`, see
-   [CONFIG_REFERENCE §2.5](../CONFIG_REFERENCE.md#25-ducklake-configuration)) or
+   `cache.ducklake.compaction.delete-threshold`, see
+   [CONFIG_REFERENCE §2.5](../CONFIG_REFERENCE.md#25-cache-configuration)) or
    rebuild now and then with `--full`.
-7. **Bound snapshot growth** with retention ([section 5](#retention-and-gc)).
+7. **DuckLake: bound snapshot growth** with retention ([section 5](#retention-and-gc)).
 
 The `flapi-cache-tuning` skill in the [Claude Code plugin](./claude-code.md)
 walks through this loop with before/after numbers.
@@ -999,22 +1068,30 @@ walks through this loop with before/after numbers.
 
 | Topology | Warehouse load | Notes |
 |---|---|---|
-| **One instance** | one populate per schedule | simplest; a restart is a gap |
-| **One cache per instance** (N replicas, each its own catalog) | N times the populates; N schedulers | no coordination, N times the bill |
-| **One writer, read-only replicas** (`ducklake.read-only: true`) | one populate per schedule | needs a shared catalog (Postgres/SQLite/MySQL, or a DuckDB file built offline): [Serverless](./serverless.md) |
+| **One instance** | one populate per schedule | native; a restart is a gap |
+| **One cache per instance** (N replicas, each its own file) | N times the populates; N schedulers | native; no coordination, N times the bill |
+| **One writer, read-only replicas** (DuckLake, `cache.ducklake.read-only: true`) | one populate per schedule | needs a shared catalog (Postgres/SQLite/MySQL, or a DuckDB file built offline): [Serverless](./serverless.md) |
 
 A rough sizing:
 
 - **Warehouse queries per day** ≈ (instances that refresh) × 24 h / `schedule`
   per cache, plus restarts × caches when `warmup` is `always`.
-- **Disk** ≈ table size × retained snapshots for a full refresh (an
+- **Disk**, native: all cache tables, plus a second copy of the largest one (a
+  full refresh writes the new copy before the old one goes), plus up to 16 MB of
+  replaced rows: flAPI frees those once they add up to that. A request that is
+  still reading keeps the copy it began with until it ends, so slow requests add
+  copies. The file rarely shrinks, but the next refresh reuses the space.
+- **Disk**, DuckLake: table size × retained snapshots for a full refresh (an
   incremental refresh adds only its delta).
 - **Memory and CPU are shared with serving.** Refreshes and requests run in the
-  same DuckDB, bounded by one `duckdb.max_memory` and `threads`.
+  same DuckDB, bounded by one `duckdb.max_memory` and `threads`. As an example,
+  flAPI on Linux takes about 170 MB after the start and, after ten full refreshes
+  of one million rows (three integers and a short text), about 370 MB with
+  `:memory:` and 430 MB with a file.
 
 ### Monitoring
 
-A cache whose refreshes fail keeps serving its last snapshot and `/health`
+A cache whose refreshes fail keeps serving its previous data and `/health`
 still answers **`200`** (`"status":"degraded"` with a `stale` list), so a load
 balancer will not notice. Alert on:
 
@@ -1024,21 +1101,24 @@ balancer will not notice. Alert on:
   config-service token);
 - audit rows with `status: error` (`flapii cache audit <path>`), and the
   `failures` count in the metrics;
+- on a read-only DuckLake replica only `data_age_seconds`: it does not refresh, so
+  its `/health` stays `ready` when the writer's source is down;
 - for append caches, a scheduled reconcile query that counts source rows the
   cache is missing ([late rows](../../plugins/flapi/skills/flapi-cache-design/references/delete-patterns.md#detecting-lost-rows)).
 
 ### Failure semantics
 
 - **A refresh is one transaction.** If it fails, or the process dies mid-way,
-  the catalog stays at the previous snapshot and that is what is served after
-  the restart (subject to `warmup`). Parquet files an interrupted refresh had
+  the cache keeps its previous data and that is what is served after
+  the restart (subject to `warmup`). With DuckLake, Parquet files an interrupted refresh had
   already written are not in the catalog; whether retention's cleanup ever
   removes them is not verified, so check `data-path` after a crash.
-- **A DuckDB-file catalog has one writer.** Only one process can open it:
-  a second server or a one-shot `flapi cache refresh` fails while one holds it.
-  Use a Postgres/SQLite/MySQL catalog to share it live.
-- **Refresh and serving.** Requests during a refresh read the previous snapshot
-  and are not blocked. Refreshes in one catalog run one at a time. A populate
+- **A DuckDB file belongs to one process**, the native cache file as well as a
+  DuckLake catalog in a file: a second server or a one-shot `flapi cache refresh`
+  fails while one holds it. Use DuckLake with a Postgres/SQLite/MySQL catalog to
+  share a cache live.
+- **Refresh and serving.** Requests during a refresh read the previous data
+  and are not blocked. Refreshes run one at a time. A populate
   competes with requests for the shared memory and threads; over a SQLite
   source it also waits for writes to that source, and they for it.
 
@@ -1053,14 +1133,16 @@ flapii cache get /segments        # current configuration and state
 flapii cache list                 # all caches
 flapii cache refresh /segments    # refresh now
 flapii cache refresh /segments --full   # drop and rebuild from scratch
-flapii cache audit /segments -o table   # refresh history: mode, status, duration, rows, snapshot
-flapii cache gc /segments         # apply retention (path is required)
+flapii cache audit /segments -o table   # refresh history: mode, status, duration, rows
+flapii cache gc /segments         # DuckLake: apply retention (path is required)
 flapii cache drop-table old.segments_cache   # drop a table no endpoint uses any more
 ```
 
-After changing `cache.schema` or `cache.table`, the old table stays in the
-catalog: drop it with `flapii cache drop-table <old-schema>.<table>` (`409
-cache_table_in_use` while an endpoint still names it).
+After changing `cache.schema` or `cache.table`, the old table stays:
+drop it with `flapii cache drop-table <old-schema>.<table>` (`409
+cache_table_in_use` while an endpoint still names it). The database of a native
+cache can hold tables of your own, so there it drops only tables that, by the
+audit log, a refresh built (`409 not_a_cache_table` otherwise).
 
 ---
 
@@ -1069,9 +1151,9 @@ cache_table_in_use` while an endpoint still names it).
 - **A `refresh:` or `mode:` key.** Neither exists; the mode is inferred from
   `cursor` and `primary-key` ([section 3](#3-choose-a-refresh-strategy)).
 - **`rollback-window` and `delete-handling` are deprecated and have no effect**
-  (startup warns). Time travel over retained snapshots replaces the
+  (startup warns). DuckLake time travel over retained snapshots replaces the
   first; handle deletes in the template ([Deletes in merge mode](#deletes-in-merge-mode)).
-- **`cache.currentSnapshotTimestamp` does not exist** and renders empty. The last refresh's commit time is `{{cache.snapshotTimestamp}}`; the
+- **`cache.currentSnapshotTimestamp` does not exist** and renders empty. The last refresh's time is `{{cache.snapshotTimestamp}}`; the
   incremental watermark is `{{cache.previousSnapshotTimestamp}}`.
 - **A populate template that is only a `SELECT`.** It is refused (the cache
   answers `503 cache_build_failed`); write the table with
@@ -1083,6 +1165,8 @@ cache_table_in_use` while an endpoint still names it).
   so `?limit=2&offset=2` returns `data: []`.
 - **An incremental template without the `{{^cache.previousSnapshotTimestamp}}`
   branch.** `INSERT` and `MERGE` fail on the first run, before the table exists.
+- **The cache file in a container's own filesystem.** It is gone with the container.
+  Mount a volume and set `duckdb.db_path` to a file on it.
 - **Double braces around a quoted watermark.** `{{cache.previousSnapshotTimestamp}}`
   HTML-escapes; use `'{{{cache.previousSnapshotTimestamp}}}'` inside quotes.
 
@@ -1096,5 +1180,5 @@ cache_table_in_use` while an endpoint still names it).
 ## How it works
 
 - [spec/components/caching.md](../spec/components/caching.md): CacheManager, HeartbeatWorker, snapshots and time travel
-- [spec/DESIGN_DECISIONS.md § 5](../spec/DESIGN_DECISIONS.md): why DuckLake
-- [CONFIG_REFERENCE §2.5](../CONFIG_REFERENCE.md#25-ducklake-configuration): DuckLake, warm-up, scheduler, retention and compaction keys
+- [spec/DESIGN_DECISIONS.md § 5](../spec/DESIGN_DECISIONS.md): why tables, and why two backends
+- [CONFIG_REFERENCE §2.5](../CONFIG_REFERENCE.md#25-cache-configuration): backend, warm-up, scheduler, retention and compaction keys

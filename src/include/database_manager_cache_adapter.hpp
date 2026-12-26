@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cache_database_adapter.hpp"
+#include <chrono>
 #include <memory>
 
 namespace flapi {
@@ -38,6 +39,8 @@ public:
                                                  bool rebuild) override;
 
     std::shared_ptr<void> lockSourceAccess(const EndpointConfig& endpoint) override;
+
+    void checkpointGrownFile(std::chrono::milliseconds wait) override;
 
 private:
     std::shared_ptr<DatabaseManager> db_manager_;

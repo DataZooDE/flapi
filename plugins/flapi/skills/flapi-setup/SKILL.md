@@ -3,7 +3,7 @@ name: flapi-setup
 description: >
   Installing flAPI (pip flapi-io, release archives, Docker image), scaffolding a
   project with `flapii project init`, the anatomy of flapi.yaml (template path,
-  environment whitelist, connections with init SQL and properties, duckdb, ducklake,
+  environment whitelist, connections with init SQL and properties, duckdb, cache,
   mcp, logging, CORS, HTTPS), connection recipes for Parquet/CSV, SQLite, Postgres,
   MySQL, BigQuery, Snowflake and S3/GCS/Azure, server flags, --validate-config and
   the first run. Use when someone starts a new flAPI project, wires up a data source,
@@ -269,13 +269,13 @@ The `duckdb:` block (YAML; its keys are DuckDB settings passed through, so it is
 
 ```text
 duckdb:
-  db_path: ./flapi.db                 # omit = in-memory
+  db_path: ./flapi.db                 # default: ./flapi_cache.db once an endpoint has a cache, else in-memory
   threads: 4                          # any other key is passed to DuckDB as a setting
   max_memory: 2GB
   default-extensions: [httpfs, parquet, json]   # default: httpfs ducklake fts json postgres sqlite parquet
 ```
 
-Every key, with its default and its gotcha (including `ducklake`, `heartbeat`,
+Every key, with its default and its gotcha (including `cache`, `heartbeat`,
 `enforce-https`, `rate_limit`, `auth`, `audit`, `tracing` and `telemetry`), is in
 [references/flapi-yaml.md](references/flapi-yaml.md).
 

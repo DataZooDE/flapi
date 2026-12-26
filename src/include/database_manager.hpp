@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <crow.h>
 #include <duckdb.h>
 #include <string>
@@ -20,6 +21,7 @@ class DuckDB;
 #include "query_executor.hpp"
 #include "count_cache.hpp"
 #include <atomic>
+#include <cstdint>
 #include <optional>
 
 namespace flapi {
@@ -108,6 +110,12 @@ public:
     /// guard when no connection serialises. For a cache populate (#216): take
     /// it AFTER the catalog write lock, never before.
     std::shared_ptr<void> holdSerialisedAccess(const EndpointConfig& endpoint);
+
+    /// CHECKPOINT flAPI's database file when what it holds has grown by 16 MiB since the last time, so that the
+    /// tables a refresh replaced are freed (#323). DuckDB does this by itself only when the write-ahead
+    /// log reaches that size, and a rebuilt table goes straight to the file and hardly touches the log.
+    /// DuckDB refuses while a request runs that began before the last commit; `wait` is how long to keep trying.
+    void checkpointGrownFile(std::chrono::milliseconds wait);
     bool invalidateCache(const EndpointConfig& endpoint);
     
     // How a paginated result learns total_count. Exact: from the page when it is short, else a
@@ -292,6 +300,8 @@ private:
 
     // The instance is the host's (initializeDBManagerFromHostDatabase).
     bool host_owned_ = false;
+    // The bytes in use in the file after flAPI's last CHECKPOINT while running (checkpointGrownFile).
+    std::atomic<std::uintmax_t> checkpointed_size_{0};
     // Databases flAPI attached to the host's instance (connection inits, DuckLake);
     // closeDatabaseLocked DETACHes them, also after a failed startup.
     std::vector<std::string> host_attached_;
@@ -309,6 +319,8 @@ private:
     std::string effective_time_zone_ = "UTC";
     std::optional<std::string> session_time_zone_fallback_;
     void applyTimeZone();
+    /// What DuckDB calls the database flAPI opened (or the host's): `memory`, or its file's stem.
+    std::optional<std::string> mainDatabaseName();
 
     // True only once initializeDBManagerFromConfig() has run to completion.
     // shutdown() detaches and checkpoints only when it is set: a startup that

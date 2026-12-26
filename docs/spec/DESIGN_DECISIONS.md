@@ -159,15 +159,34 @@ WHERE 1=1
 
 ---
 
-## 5. DuckLake for Caching
+## 5. Cache tables: native by default, DuckLake on request
 
-**Decision:** Use DuckLake (table versioning) for result caching.
+**Decision:** A cache is a table that a populate template writes and a serving
+template reads. By default it is an ordinary table in flAPI's own DuckDB database
+(`cache.backend: native`). `cache.backend: ducklake` puts the same tables into a
+DuckLake catalog.
 
 **Rationale:**
-- Time-travel queries enable cache rollback
-- Snapshot-based storage is space-efficient
-- Incremental refresh minimizes data transfer
-- Built on DuckDB for consistency
+- A table, not a per-request memo: every query shape (filters, pages, aggregates,
+  MCP tools) reads one refreshed copy, and the source sees one query per schedule
+- Native, because one instance needs nothing more. Before `#323` a `cache:` block
+  without a DuckLake catalog answered `503`, and `--validate-config` passed
+- DuckLake where its cost buys something: several instances on one cache (a DuckDB
+  file belongs to one process), data in a bucket, time travel and history
+- One engine for both. The templates name the table through `{{cache.catalog}}`,
+  so a project switches backends without touching them. The code asks for the
+  backend only where snapshots matter
+
+**Why a file, and why there:** the main database without `db_path` was always in
+memory, so every restart would have paid for every populate query again.
+`flapi_cache.db` appears in the directory flAPI is started from, and only when an
+endpoint has a native cache; `db_path: ':memory:'` opts out. The file, not a second
+attached database, because a template and its connections already work in the main one.
+
+**Why an audit log on native too:** without snapshots it is the only record of when a
+table was refreshed (the watermark, the schedule after a restart) and of which tables
+are flAPI's (`drop-table` must not take a user's). So pruning never removes a table's
+last successful refresh.
 
 **Cache modes:**
 | Mode | Description | Use Case |
@@ -189,14 +208,15 @@ cache:
 ```
 
 **Tradeoffs:**
-- (+) Built-in time-travel for debugging
-- (+) Efficient snapshot storage
+- (+) A cache needs one block in one endpoint file
 - (+) Flexible refresh strategies
-- (-) Requires DuckLake extension
-- (-) Schema management complexity
+- (-) Native: one process, no history. A database file that `init` SQL writes to
+  keeps those tables, so `CREATE TABLE` needs `IF NOT EXISTS`
+- (-) DuckLake: an extension, a catalog and a data path to look after, and snapshots
+  that need retention
 - (-) Learning curve for cache templates
 
-**Source files:** `src/cache_manager.cpp`, `src/heartbeat_worker.cpp`
+**Source files:** `src/cache_manager.cpp`, `src/heartbeat_worker.cpp`, `src/server_startup.cpp` (`ChooseNativeCacheDatabase`)
 
 ---
 
@@ -644,12 +664,12 @@ per-instance cache from BigQuery at boot, for data rebuilt once a day.
 
 **Decision:** Keep the cache as it is, but make every boot-time cost optional:
 
-- `ducklake.warmup: always | if-empty | never` (plus `--cache-warmup`,
-  `FLAPI_CACHE_WARMUP`, and per-endpoint `cache.warmup`). The default stays
+- `cache.warmup: always | if-empty | never` (plus `--cache-warmup`,
+  `FLAPI_CACHE_WARMUP`, and the same key in an endpoint file). The default stays
   `always`. A skipped cache whose table is missing is *unbuilt*: its endpoint
   answers `503 cache_not_built`, and `/health` answers `200 degraded`. A
   probe or smoke test can pass while a monitor still sees the problem.
-- `ducklake.read-only: true` for replicas of a catalog another process
+- `cache.ducklake.read-only: true` for replicas of a catalog another process
   writes. It implies `never`, no scheduled maintenance, and `409` on cache
   mutations.
 - `flapi cache refresh` turns the writer into a job (a Cloud Run Job or an
@@ -687,8 +707,8 @@ reads versioned Parquet in place ([guides/serverless.md](../guides/serverless.md
 ## 12. Configured Means Enforced: Inheriting Auth, Scheduling by Default
 
 **Context:** Several keys were documented, parsed and then read by nothing: a top-level `auth:` block
-protected no endpoint, `auth.roles` was never checked, `ducklake.scheduler` defaulted to off so a
-`cache.schedule` silently never ran, `scheduler.scan-interval` and `ducklake.retention` were ignored.
+protected no endpoint, `auth.roles` was never checked, `cache.scheduler` defaulted to off so a
+`cache.schedule` silently never ran, `scheduler.scan-interval` and `cache.ducklake.retention` were ignored.
 A config that *reads* as protected and scheduled must *be* protected and scheduled.
 
 **Decision:**
@@ -698,11 +718,11 @@ A config that *reads* as protected and scheduled must *be* protected and schedul
   endpoints inherit and how many opt out.
 - `auth.roles` is checked after authentication; failing it is `403`, never `401`, because retrying
   with the same credentials cannot help.
-- The cache scheduler is on by default; `ducklake.scheduler.enabled: false` turns it off with a
+- The cache scheduler is on by default; `cache.scheduler.enabled: false` turns it off with a
   warning. `scan-interval` defaults to the shortest schedule so a `10s` schedule is not silently a
   minute. There is no refresh at boot beyond warm-up: the first scheduled refresh is one schedule
   after the last real one.
-- `ducklake.retention` is the default for caches without their own, again replaced, not merged.
+- `cache.ducklake.retention` is the default for caches without their own, again replaced, not merged.
 - Keys that still do nothing (`field-type`, `server-name`, connection `log-queries`, …) warn at load.
 
 **Tradeoffs:**
@@ -711,7 +731,7 @@ A config that *reads* as protected and scheduled must *be* protected and schedul
   and schedules that never ran start running. Both are listed as upgrade notes in the changelog.
 - (-) Replace-not-merge means an endpoint that wants one extra role restates the whole block.
 
-**Source files:** `src/config_manager.cpp` (`applyGlobalAuthDefault`, `parseDuckLakeConfig`),
+**Source files:** `src/config_manager.cpp` (`applyGlobalAuthDefault`, `parseCacheConfig`),
 `src/auth_middleware.cpp` (`hasRequiredRole`), `src/heartbeat_worker.cpp` (`CacheScanInterval`,
 `logSchedulerSetup`), `src/cache_manager.cpp` (`effectiveRetention`)
 

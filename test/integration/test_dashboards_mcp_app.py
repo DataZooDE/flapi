@@ -13,7 +13,7 @@ import jwt
 import pytest
 import requests
 
-from otel_helpers import flapi_binary, free_port
+from otel_helpers import flapi_binary, free_port, popen_logged
 
 JWT_SECRET = "dash-app-jwt-secret-must-be-at-least-32-bytes"
 
@@ -161,12 +161,9 @@ def _write_app_project(
 
 
 def _start_server(cmd: list[str], cwd: str, base_url: str) -> subprocess.Popen:
-    proc = subprocess.Popen(
+    proc = popen_logged(
         cmd,
         cwd=cwd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
     )
     deadline = time.time() + 15.0
     while time.time() < deadline:

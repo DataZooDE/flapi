@@ -437,6 +437,11 @@ jobs:
   integration-tests:
     needs: [linux-build, flapii-build]
     runs-on: ubuntu-24.04
+    # Half of the test files each; together they are the whole suite (--shard in conftest.py).
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     # The job limit must cover the 35-minute test step plus setup.
     timeout-minutes: 45
     steps:
@@ -511,8 +516,8 @@ jobs:
 
     - name: Run integration tests
       working-directory: test/integration
-      # The suite runs serially and takes ~20 minutes on a runner (1400+ tests, many start a server);
-      # 20 left no headroom, so a handful of added tests turned into a timeout, not a failure.
+      # A shard runs serially: ~2000 tests in all, many start a server, some need Docker (Postgres,
+      # Keycloak). Add a shard when one gets near the limit: a timeout hides which test was slow.
       timeout-minutes: 35
       env:
         # Be explicit: several tests prefer build/debug/flapi when it exists, and
@@ -527,7 +532,7 @@ jobs:
         # to be here, integration failures were invisible twice over.
         set -o pipefail
         source .venv/bin/activate
-        pytest --tb=short -v --timeout=180 \
+        pytest --tb=short -v --timeout=180 --shard=${{ matrix.shard }}/2 \
           --junitxml=../../integration_test_results.xml \
           2>&1 | tee ../../integration_test_output.log
 
@@ -541,7 +546,7 @@ jobs:
       uses: actions/upload-artifact@v4
       if: always()
       with:
-        name: integration-test-results
+        name: integration-test-results-${{ matrix.shard }}
         path: |
           integration_test_results.xml
           integration_test_output.log
@@ -552,7 +557,7 @@ jobs:
       if: always()
       with:
         files: integration_test_results.xml
-        check_name: Integration Tests
+        check_name: Integration Tests (${{ matrix.shard }})
         comment_mode: off
 
   # The flapii CLI against the REAL flapi binary (config service + token enabled,
