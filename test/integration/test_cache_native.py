@@ -8,6 +8,7 @@ file, the watermark without snapshots, and what it refuses.
 import json
 import os
 import pathlib
+import re
 import shutil
 import stat
 import subprocess
@@ -15,6 +16,7 @@ import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
+import requests
 
 from flapi_process import FlapiProcess
 from otel_helpers import flapi_binary
@@ -328,15 +330,20 @@ def test_a_schedule_runs(project):
 
 
 def test_a_schedule_counts_from_the_last_refresh_of_an_earlier_process(project):
-    p = project(main="cache:\n  warmup: if-empty\n  scheduler: {scan-interval: 1s}\n").endpoint(cache="  schedule: 8s\n")
+    p = project(main="cache:\n  warmup: if-empty\n  scheduler: {scan-interval: 1s}\n").endpoint(cache="  schedule: 12s\n")
     with p.start() as server:
         server.wait_for()
+        refreshed = time.time()
         server.stop()
     with p.start() as server:
         server.wait_for()
-        time.sleep(3)
+        time.sleep(2)
         assert len(audit(server)) == 1, "not due yet: the last process refreshed it seconds ago"
-        assert wait_until(lambda: len(audit(server)) == 2, 15), "due, counted from that refresh"
+        server.stop()
+    time.sleep(max(0, refreshed + 13 - time.time()))
+    with p.start() as server:
+        server.wait_for()
+        assert wait_until(lambda: len(audit(server)) == 2, 6), "due at once, not a schedule after this start"
 
 
 def test_the_scheduler_can_be_turned_off(project):
@@ -386,7 +393,7 @@ def test_the_audit_log_is_there_from_the_first_refresh_on(project):
                 try:
                     refresh(server)
                     break
-                except Exception:   # not listening yet
+                except requests.ConnectionError:   # not listening yet
                     assert time.time() < deadline, server.log()
                     time.sleep(0.002)
             assert audit(server), "the refresh is in the audit log"
@@ -408,8 +415,9 @@ def test_the_audit_routes_answer_before_anything_happened(project):
 # ── what needs DuckLake ───────────────────────────────────────────────────────────────────────────
 
 def test_what_only_ducklake_can_do_says_so(project):
-    p = project().endpoint(cache="  retention: {keep-last-snapshots: 2}\n", serve=SERVE)
-    p.endpoint("past", serve="SELECT * FROM {{cache.catalog}}.{{cache.schema}}.{{cache.table}} AT (VERSION => 1)")
+    p = project(main="mcp:\n  enabled: true\n").endpoint(cache="  retention: {keep-last-snapshots: 2}\n", serve=SERVE)
+    p.endpoint("past", serve="SELECT * FROM {{cache.catalog}}.{{cache.schema}}.{{cache.table}} AT (VERSION => 1)",
+               extra="mcp-tool: {name: past, description: An earlier state}\n")
     r = p.run("-c", "flapi.yaml", "--validate-config")
     output = r.stdout + r.stderr
     assert r.returncode == 0, output
@@ -422,6 +430,8 @@ def test_what_only_ducklake_can_do_says_so(project):
         assert "retention" in log and "cache.backend: ducklake" in log, "said at startup too"
         body = server.get("/past", expect=400).json()
         assert body["error"] == "time_travel_requires_ducklake"
+        answer = json.dumps(server.mcp("tools/call", {"name": "past", "arguments": {}}))
+        assert "keeps no history" in answer and "cache.backend: ducklake" in answer, answer
         gc = server.config("POST", "/endpoints/-orders/cache/gc").json()
         assert gc["status"] == "not_applicable" and gc["expired_snapshots"] == 0
         assert "cache.backend: ducklake" in gc["message"]
@@ -462,6 +472,31 @@ def test_drop_table_only_drops_what_flapi_built(project):
         assert ids(server, "/admin") == [43]
 
 
+@pytest.mark.parametrize("cache", ["", "  template-file: null\n"], ids=["template", "serving-template"])
+def test_a_table_of_the_users_own_is_not_overwritten(project, cache):
+    """The cache is given the name of a table that was there before it."""
+    p = project(main="duckdb:\n  db_path: ./main.db\n",
+                init="CREATE TABLE IF NOT EXISTS customers AS SELECT 42 AS id")
+    p.endpoint("customers", cache="  schema: main\n", serve=SOURCE if cache else SERVE)
+    p.endpoint("mine", cached=False, serve="SELECT * FROM customers")
+    if cache:
+        config = p.root / "sqls/customers.yaml"
+        config.write_text(config.read_text().replace("  template-file: customers_cache.sql\n", ""))
+    with p.start() as server:
+        server.wait_for("/health/live")
+        assert wait_until(lambda: "flAPI did not build it" in server.log()), server.log()[-3000:]
+        for query in ("", "?full=true"):
+            error = json.dumps(refresh(server, "customers", expect=500, query=query))
+            assert "main.customers" in error and "flAPI did not build it" in error, error
+        assert ids(server, "/mine") == [42]
+        server.stop()
+    r = p.run("cache", "refresh", "--endpoint", "/customers", "--full")
+    assert r.returncode == 1 and "flAPI did not build it" in r.stdout, r.stdout + r.stderr
+    with p.start() as server:
+        server.wait_for("/health/live")
+        assert ids(server, "/mine") == [42]
+
+
 # ── the command line ──────────────────────────────────────────────────────────────────────────────
 
 def test_the_one_shot_refresh(project):
@@ -480,7 +515,23 @@ def test_the_one_shot_refresh(project):
         assert r.returncode == 1, r.stdout + r.stderr
         error = json.loads(r.stdout)["error"]
         assert "flapii cache refresh" in error and str(p.root / "flapi_cache.db") in error
+        assert f"PID {server.proc.pid}" in error, error
         assert "DuckLake" not in error
+
+
+def test_the_one_shot_names_the_file_that_is_locked(project, tmp_path):
+    """A database a connection attaches can be the one another process has open."""
+    source = tmp_path / "source.db"
+    holder = project("holder", main=f"duckdb:\n  db_path: {source}\n").endpoint("plain", cached=False, serve=SOURCE)
+    p = project(init=f"ATTACH '{source}' AS source").endpoint()
+    with holder.start() as server:
+        server.wait_for()
+        r = p.run("cache", "refresh", "--all")
+        assert r.returncode == 1, r.stdout + r.stderr
+        said = r.stdout + r.stderr
+        assert str(source) in said and f"PID {server.proc.pid}" in said, said
+        assert "flapii cache refresh" not in said, said
+    assert p.run("cache", "refresh", "--all").returncode == 0
 
 
 def test_the_one_shot_refuses_a_database_in_memory(project):
@@ -500,6 +551,9 @@ def test_pack_leaves_the_cache_out(project, db_path):
         server.kill()   # so that the .wal is there as well
     file = p.root / (db_path or "flapi_cache.db")
     assert file.is_file() and pathlib.Path(str(file) + ".wal").is_file()
+    spilled = pathlib.Path(str(file) + ".tmp")   # what DuckDB leaves of a query that did not fit in memory
+    spilled.mkdir(exist_ok=True)
+    (spilled / "duckdb_temp_storage-0.tmp").write_text("rows")
     out = p.root.parent / "packed"
     r = p.run("pack", "--in", str(p.root), "--out", str(out), cwd=p.root.parent)
     assert r.returncode == 0, r.stdout + r.stderr
@@ -538,13 +592,16 @@ def test_a_cache_added_to_a_running_server(project):
         p.endpoint()
         server.config("POST", "/endpoints/reload-file", json={"file": "sqls/orders.yaml"}, expect=201)
         server.get("/orders", expect=503)
-        refresh(server)
+        warning = refresh(server)["warning"]
+        assert "in memory" in warning and str(p.root / "flapi_cache.db") in warning
+        assert "in memory" in audit(server)[0]["message"]
         assert ids(server) == [1, 2, 3]
         server.stop()
     with p.start() as server:
         server.wait_for()
         assert ids(server) == [1, 2, 3]
         assert (p.root / "flapi_cache.db").is_file()
+        assert "warning" not in refresh(server)
 
 
 def test_the_log_of_a_time_zone_other_than_utc(project):
@@ -558,4 +615,5 @@ def test_the_log_of_a_time_zone_other_than_utc(project):
         assert refresh(server)["rows_affected"] == 1
         assert ids(server) == [1, 2, 3, 9]
         shown = server.config("POST", "/endpoints/-orders/template/expand?target=cache", json={"parameters": {}}).json()
-        assert utc().strftime("%Y-%m-%d %H:") in shown["expanded"]
+        watermark = datetime.fromisoformat(re.search(r"TIMESTAMP '([^']+)'", shown["expanded"])[1])
+        assert utc(-5) < watermark <= utc(), shown["expanded"]

@@ -36,6 +36,9 @@ CachedEndpointLookup FindCachedEndpointForPath(const ConfigManager& config_manag
 // DuckLake catalog or of the `native_database`, and the message the one-shot prints instead of it.
 bool IsCatalogLockError(const std::string& message);
 std::string CatalogLockMessage(const std::string& endpoint_path, const std::string& native_database = "");
+// What to print for `error`; empty when it is no lock error.
+std::string LockedCacheMessage(const std::string& error, const std::string& endpoint_path,
+                               const std::string& native_database);
 
 // `flapi cache refresh`: refresh the selected caches once, print a JSON summary, return the
 // process exit code - 0 all refreshed, 1 at least one refresh failed (or the catalog is locked

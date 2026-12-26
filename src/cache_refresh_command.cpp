@@ -46,6 +46,11 @@ std::string CatalogLockMessage(const std::string& endpoint_path, const std::stri
            "DuckLake catalog, which a writer and replicas can share)";
 }
 
+std::string LockedCacheMessage(const std::string& error, const std::string& endpoint_path,
+                               const std::string& native_database) {
+    return IsCatalogLockError(error) ? CatalogLockMessage(endpoint_path, native_database) : "";
+}
+
 CachedEndpointLookup FindCachedEndpointForPath(const ConfigManager& config_manager, const std::string& path,
                                                const std::string& method) {
     CachedEndpointLookup out;

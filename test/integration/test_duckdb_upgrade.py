@@ -8,7 +8,8 @@ fixture; the previous release binary builds the state at test time (a real run, 
      cache, and a persistent table in `db_path`; each cache is refreshed, then the server stops;
   2. the CURRENT binary (the one every other integration test uses) starts on the same directory and
      must serve the same data, refresh both caches again (a new source row shows up), garbage-collect,
-     and time-travel to the snapshot the old binary wrote.
+     time-travel to the snapshots the old binary wrote, show its refresh history, and carry on an
+     incremental refresh from its watermark.
 
 Skipped when no old binary exists. CI downloads the last released flapi-linux-amd64 for it.
 """
@@ -39,6 +40,32 @@ url-path: /kept
 method: GET
 template-source: kept.sql
 connection: [src]
+"""
+
+# No retention, so every snapshot the old binary wrote is still there to travel to.
+HISTORY_ENDPOINT = """\
+url-path: /history
+method: GET
+template-source: history.sql
+connection: [src]
+request:
+  - field-name: version
+    field-in: query
+    validators:
+      - type: int
+        min: 0
+cache:
+  enabled: true
+  table: history_cache
+  primary-key: [id]
+  cursor:
+    column: version
+    type: integer
+  template-file: merge_cache.sql
+"""
+HISTORY_SERVE = """\
+SELECT * FROM {{{cache.catalog}}}.{{{cache.schema}}}.{{{cache.table}}}
+{{#params.version}} AT (VERSION => {{{params.version}}}) {{/params.version}} ORDER BY id
 """
 
 
@@ -163,3 +190,53 @@ def test_state_written_by_the_previous_binary_keeps_working(root, inline_rows):
         new.stop()
     log = new.output()
     assert "ERROR" not in log and "SIGABRT" not in log, log[-3000:]
+
+
+def history(run):
+    """The successful refreshes of /history, oldest first."""
+    r = requests.get(f"{run.base}/api/v1/_config/endpoints/-history/cache/audit", headers=AUTH, timeout=30)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    rows = body if isinstance(body, list) else body["data"]
+    return sorted((e for e in rows if e["status"] == "success"), key=lambda e: int(e["snapshot_id"]))
+
+
+@pytest.mark.skipif(not OLD.exists(), reason=f"no previous binary at {OLD} (set FLAPI_OLD_BINARY)")
+@pytest.mark.parametrize("inline_rows", [0, 10], ids=["files", "inlined"])
+def test_history_written_by_the_previous_binary_carries_on(root, inline_rows):
+    write_tree(root, config(OLD, inline_rows), {
+        "history.yaml": HISTORY_ENDPOINT, "merge_cache.sql": MERGE_POPULATE, "history.sql": HISTORY_SERVE})
+
+    old = Run(OLD, root)
+    try:
+        write_source(root, [(1, "a", 1), (2, "b", 1)])
+        old.post("history", "refresh")
+        write_source(root, [(1, "a", 1), (2, "b2", 5)])
+        old.post("history", "refresh")
+        before = history(old)
+        snapshots = [int(e["snapshot_id"]) for e in before]
+        assert len(set(snapshots)) == 2, before
+        then = [old.get("/history", version=v) for v in snapshots]
+        assert [[r["name"] for r in rows] for rows in then] == [["a", "b"], ["a", "b2"]]
+    finally:
+        old.stop()
+
+    pathlib.Path(root, "flapi.yaml").write_text(config(flapi_binary(), inline_rows))
+    new = Run(flapi_binary(), root)
+    try:
+        # the same refresh history, and every earlier state under the id it had
+        assert history(new) == before
+        assert [new.get("/history", version=v) for v in snapshots] == then
+
+        # the watermark is still 5: row 1 changed without a newer version, so only row 3 is read
+        write_source(root, [(1, "ignored", 4), (2, "b2", 5), (3, "c", 6)])
+        new.post("history", "refresh")
+        assert [r["name"] for r in new.get("/history")] == ["a", "b2", "c"]
+
+        # the new snapshot follows the old ones, which stay readable
+        after = history(new)
+        assert after[:2] == before and len(after) == 3, after
+        assert int(after[2]["snapshot_id"]) > max(snapshots)
+        assert [new.get("/history", version=v) for v in snapshots] == then
+    finally:
+        new.stop()

@@ -1,4 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <chrono>
 #include <filesystem>
@@ -8,6 +10,7 @@
 #include <vector>
 
 #include "cache_manager.hpp"
+#include "cache_refresh_command.hpp"
 #include "config_manager.hpp"
 #include "database_manager.hpp"
 #include "heartbeat_worker.hpp"
@@ -181,6 +184,22 @@ TEST_CASE("Pruning the audit log keeps the watermark", "[cache_native][audit]") 
     REQUIRE(o.one("SELECT event_id AS v FROM memory.audit.sync_events WHERE status = 'success'") == id);
 }
 
+TEST_CASE("Pruning the audit log does not give a dropped name back", "[cache_native][audit][ownership]") {
+    TempTestConfig temp(nativeConfig(), "native_prune_drop");
+    writeCached(temp, "orders");
+    Opened o(temp);
+    o.refresh("/orders");
+    REQUIRE(o.cache->dropObsoleteCacheTable(o.config, "cache", "orders").status == "dropped");
+    // The name is configured again, and its source is down.
+    std::map<std::string, std::string> none;
+    o.db->executeQuery("INSERT INTO memory.audit.sync_events SELECT uuid()::VARCHAR, '/orders', 'orders', 'cache', "
+                       "'full', 'error', '', NULL, NULL, now()::TIMESTAMP + to_seconds(i), "
+                       "now()::TIMESTAMP + to_seconds(i), 0, true FROM range(1, 1101) r(i)", none, false);
+    o.cache->pruneAuditLog(o.config);
+    o.db->executeQuery("CREATE TABLE memory.cache.orders AS SELECT 'mine' AS id", none, false);
+    REQUIRE(o.cache->dropObsoleteCacheTable(o.config, "cache", "orders").status == "not_a_cache_table");
+}
+
 TEST_CASE("The first event creates the audit table", "[cache_native][audit]") {
     TempTestConfig temp(nativeConfig(), "native_audit_first");
     writeCached(temp, "orders");
@@ -222,6 +241,33 @@ TEST_CASE("The database file does not gain a copy with every rebuild", "[cache_n
     REQUIRE(o.one("SELECT CAST(count(*) AS VARCHAR) AS v FROM grow.cache.orders") == "250000");
 }
 
+TEST_CASE("A checkpoint refused while somebody writes is made later", "[cache_native][file_size]") {
+    TempTestConfig temp(nativeConfig("duckdb:\n  db_path: ./busy.db\n"), "native_busy");
+    writeCached(temp, "orders");
+    temp.writeSqlTemplate("orders_cache.sql",
+                          "CREATE OR REPLACE TABLE {{cache.catalog}}.{{cache.schema}}.{{cache.table}} AS "
+                          "SELECT i AS id, hash(i) AS h FROM range(250000) t(i)");
+    const StartedFrom dir(temp.dirPath());
+    Opened o(temp);
+    o.refresh("/orders");
+    duckdb_connection writer = o.db->getConnection();
+    REQUIRE(duckdb_query(writer, "CREATE TABLE mine (id INTEGER); BEGIN; INSERT INTO mine VALUES (1)", nullptr) ==
+            DuckDBSuccess);
+    for (int i = 0; i < 20; ++i) {
+        o.refresh("/orders");
+    }
+    const auto held = std::filesystem::file_size("busy.db");
+    REQUIRE(duckdb_query(writer, "COMMIT", nullptr) == DuckDBSuccess);
+    for (int i = 0; i < 20; ++i) {
+        o.refresh("/orders");
+    }
+    INFO("held " << held << ", then " << std::filesystem::file_size("busy.db"));
+    REQUIRE(held > 32 * 1024 * 1024);   // the writer did keep it from being made
+    REQUIRE(std::filesystem::file_size("busy.db") < held + 8 * 1024 * 1024);
+    REQUIRE(o.one("SELECT CAST(count(*) AS VARCHAR) AS v FROM busy.main.mine") == "1");
+    duckdb_disconnect(&writer);
+}
+
 TEST_CASE("Only tables flAPI built are dropped from its database", "[cache_native][drop_table]") {
     TempTestConfig temp(nativeConfig(), "native_drop");
     writeCached(temp, "orders");
@@ -241,6 +287,113 @@ TEST_CASE("Only tables flAPI built are dropped from its database", "[cache_nativ
     // A dropped table is not a refresh.
     REQUIRE(o.cache->getRefreshStats().size() == 1);
     REQUIRE(o.cache->getRefreshStats()[0].last_sync_type == "full");
+}
+
+TEST_CASE("A refresh leaves a table flAPI did not build alone", "[cache_native][ownership]") {
+    const std::string target = "{{cache.catalog}}.{{cache.schema}}.{{cache.table}}";
+    struct Case {
+        std::string name, populate;
+        bool full;
+    };
+    const std::vector<Case> cases{
+        {"replaced", kCreate, false},
+        {"rebuilt", kCreate, true},
+        {"inserted into", "INSERT INTO " + target + " SELECT 'flapi'", false},
+        {"taken for its own", "CREATE TABLE IF NOT EXISTS " + target + " AS SELECT 'flapi' AS id", false},
+        {"replaced by the serving template", "", false},
+    };
+    for (const auto& c : cases) {
+        DYNAMIC_SECTION(c.name) {
+            TempTestConfig temp(nativeConfig(), "native_foreign");
+            writeCached(temp, "orders");
+            temp.writeSqlTemplate("orders_cache.sql", c.populate);
+            Opened o(temp);
+            std::map<std::string, std::string> none;
+            // DuckDB's names ignore case, so this is the cache's table to it.
+            o.db->executeQuery("CREATE SCHEMA IF NOT EXISTS memory.cache", none, false);
+            o.db->executeQuery("CREATE TABLE memory.cache.Orders AS SELECT 'mine' AS id", none, false);
+            auto endpoint = o.endpoint("/orders");
+            if (c.populate.empty()) {
+                temp.writeSqlTemplate("orders.sql", "SELECT 'flapi' AS id");
+                endpoint.cache.template_file.reset();
+            }
+            std::map<std::string, std::string> params;
+            CacheManager::RefreshOptions options;
+            options.full = c.full;
+            REQUIRE_THROWS_WITH(o.cache->refreshCache(o.config, endpoint, params, options),
+                                Catch::Matchers::ContainsSubstring("flAPI did not build it"));
+            REQUIRE(o.one("SELECT id AS v FROM memory.cache.orders") == "mine");
+            // Nor is it flAPI's now.
+            REQUIRE(o.cache->dropObsoleteCacheTable(o.config, "cache", "Orders").status == "not_a_cache_table");
+        }
+    }
+}
+
+TEST_CASE("A native cache and its record change together", "[cache_native][ownership]") {
+    TempTestConfig temp(nativeConfig(), "native_atomic");
+    writeCached(temp, "orders");
+    writeCached(temp, "first");
+    Opened o(temp);
+    o.refresh("/orders");
+    std::map<std::string, std::string> none;
+    const auto rename = [&](const std::string& from, const std::string& to) {
+        o.db->executeQuery("ALTER TABLE memory.audit.sync_events RENAME COLUMN " + from + " TO " + to, none, false);
+    };
+    const auto refresh = [&](const std::string& path) {
+        std::map<std::string, std::string> params;
+        return o.cache->refreshCache(o.config, o.endpoint(path), params);
+    };
+    temp.writeSqlTemplate("orders_cache.sql",
+                          "CREATE OR REPLACE TABLE {{cache.catalog}}.{{cache.schema}}.{{cache.table}} AS SELECT 2 AS id");
+
+    SECTION("nothing is written when it cannot be recorded") {
+        rename("rows_affected", "gone");
+        REQUIRE_THROWS(refresh("/orders"));
+        REQUIRE(o.one("SELECT CAST(id AS VARCHAR) AS v FROM memory.cache.orders") == "1");
+        REQUIRE_THROWS(refresh("/first"));
+        REQUIRE(o.one("SELECT CAST(count(*) AS VARCHAR) AS v FROM duckdb_tables() WHERE table_name = 'first'") == "0");
+        REQUIRE_THROWS(o.cache->dropObsoleteCacheTable(o.config, "cache", "orders"));
+        REQUIRE(o.one("SELECT CAST(id AS VARCHAR) AS v FROM memory.cache.orders") == "1");
+        rename("gone", "rows_affected");
+        REQUIRE(refresh("/orders"));
+        REQUIRE(o.one("SELECT CAST(id AS VARCHAR) AS v FROM memory.cache.orders") == "2");
+    }
+    SECTION("a watermark that cannot be read is not a missing one") {
+        rename("sync_started_at", "gone");
+        std::map<std::string, std::string> params;
+        REQUIRE_THROWS(o.cache->renderRefreshTemplate(o.config, o.endpoint("/orders"), params, false));
+    }
+    SECTION("the scheduler and the metrics go on without the time of the last refresh") {
+        REQUIRE(o.cache->newestSnapshotTime(o.config, o.endpoint("/orders")).has_value());
+        rename("sync_completed_at", "gone");
+        REQUIRE_FALSE(o.cache->newestSnapshotTime(o.config, o.endpoint("/orders")).has_value());
+    }
+    SECTION("a template with its own transaction is recorded, too") {
+        temp.writeSqlTemplate("orders_cache.sql",
+                              "BEGIN; CREATE OR REPLACE TABLE {{cache.catalog}}.{{cache.schema}}.{{cache.table}} AS "
+                              "SELECT 3 AS id; COMMIT;");
+        REQUIRE(refresh("/orders"));
+        REQUIRE(o.one("SELECT CAST(count(*) AS VARCHAR) AS v FROM memory.audit.sync_events") == "2");
+    }
+}
+
+TEST_CASE("The lock message names the file that is locked", "[cache_native][lock]") {
+    const std::string cache = "/srv/shop/flapi_cache.db";
+    const auto locked = [](const std::string& file) {
+        return "IO Error: Could not set lock on file \"" + file + "\": Conflicting lock is held in /usr/bin/duckdb "
+               "(PID 4711) by user shop. See also https://duckdb.org/docs/current/connect/concurrency";
+    };
+    REQUIRE(LockedCacheMessage(locked(cache), "/orders", cache) ==
+            cache + " is open in /usr/bin/duckdb (PID 4711). If that is a flapi server, refresh through it: "
+                    "flapii cache refresh /orders");
+    REQUIRE(LockedCacheMessage("Could not set lock on file \"" + cache + "\"", "", cache) ==
+            cache + " is open in another process. If that is a flapi server, refresh through it: "
+                    "flapii cache refresh <path>");
+    // Another file, attached by a connection's init: DuckDB's own words name it.
+    REQUIRE(LockedCacheMessage(locked("/data/source.db"), "/orders", cache).empty());
+    REQUIRE(LockedCacheMessage("Catalog Error: no such table", "/orders", cache).empty());
+    // DuckLake
+    REQUIRE(LockedCacheMessage(locked("/srv/shop/cache.ducklake"), "/x", "") == CatalogLockMessage("/x"));
 }
 
 TEST_CASE("Native caches are refreshed on schedule", "[cache_native][scheduler]") {

@@ -298,8 +298,9 @@ def test_a_restart_with_if_empty(shop, backend):
         assert rest(server, "merge") == s.source_rows()
 
 
+@pytest.mark.parametrize("end", ["killed", "stopped"])
 @pytest.mark.parametrize("backend", BACKENDS)
-def test_killed_in_the_middle_of_a_refresh(shop, backend):
+def test_ended_in_the_middle_of_a_refresh(shop, backend, end):
     s = shop(backend, cache={"warmup": "if-empty"}).endpoint(
         "orders", populate=f"CREATE TABLE IF NOT EXISTS {TABLE} AS SELECT * FROM pg.public.orders LIMIT 0;\n"
         f"DELETE FROM {TABLE};\nINSERT INTO {TABLE} SELECT * FROM pg.public.slow_orders;")
@@ -314,14 +315,17 @@ def test_killed_in_the_middle_of_a_refresh(shop, backend):
             try:
                 server.config("POST", "/endpoints/-orders/cache/refresh", expect=None, timeout=90)
             except requests.RequestException:
-                pass   # killed
+                pass   # no answer any more
 
         thread = threading.Thread(target=refresh)
         thread.start()
         active = "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' AND query LIKE 'COPY%slow_orders%'"
         wait_until(lambda: s.source(active) == "1", server=server)
         assert rest(server, "orders") == built, "readers do not see the half-done refresh"
-        server.kill()
+        if end == "killed":
+            server.kill()
+        else:
+            assert server.stop() == 0, server.log()[-3000:]
         thread.join()
     s.source("UPDATE delay SET seconds = 0")
     with s.start() as server:
