@@ -39,6 +39,8 @@ public:
 
     std::shared_ptr<void> lockSourceAccess(const EndpointConfig& endpoint) override;
 
+    void checkpointGrownFile() override;
+
 private:
     std::shared_ptr<DatabaseManager> db_manager_;
 };

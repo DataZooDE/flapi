@@ -775,6 +775,25 @@ std::string ConfigManager::getDuckDBPath() const {
     return duckdb_config.db_path.empty() ? ":memory:" : duckdb_config.db_path;
 }
 
+std::string ConfigManager::getCacheCatalog() const {
+    if (usesDuckLake()) {
+        return cache_config.ducklake.alias;
+    }
+    if (!main_database_name_.empty()) {
+        return main_database_name_;
+    }
+    // Not open yet (or never, for --validate-config).
+    const std::string path = getDuckDBPath();
+    return path == ":memory:" ? "memory" : std::filesystem::path(path).stem().string();
+}
+
+bool ConfigManager::hasNativeCaches() const {
+    const auto endpoints = getEndpoints();
+    return !usesDuckLake() && std::any_of(endpoints->begin(), endpoints->end(), [](const EndpointConfig& endpoint) {
+        return endpoint.cache.enabled && !endpoint.cache.table.empty();
+    });
+}
+
 bool ConfigManager::isRemoteConfig() const {
     return PathSchemeUtils::IsRemotePath(config_file.string());
 }
@@ -1867,6 +1886,9 @@ void ConfigManager::loadEndpointConfig(const std::string& config_file) {
             for (const auto& warning : collectHtmlEscapingWarnings(endpoint, endpoint.templateSource)) {
                 CROW_LOG_WARNING << warning;
             }
+        }
+        for (const auto& warning : collectDuckLakeOnlyWarnings(endpoint)) {
+            CROW_LOG_WARNING << warning;
         }
 
         // Log configuration summary
@@ -5046,6 +5068,29 @@ std::vector<std::string> ConfigManager::collectHtmlEscapingWarnings(const Endpoi
     return problems;
 }
 
+std::vector<std::string> ConfigManager::collectDuckLakeOnlyWarnings(const EndpointConfig& config) const {
+    std::vector<std::string> problems;
+    if (usesDuckLake() || !config.cache.enabled || config.cache.table.empty()) {
+        return problems;
+    }
+    const std::string endpoint = "Endpoint " + config.getIdentifier() + ": ";
+    if (config.cache.retention.keep_last_snapshots || config.cache.retention.max_snapshot_age) {
+        problems.push_back(endpoint + "`cache.retention` has no effect, a native cache keeps no snapshots; it needs "
+                                      "`cache.backend: ducklake`");
+    }
+    std::filesystem::path source(config.templateSource);
+    auto text = source.empty() ? std::nullopt : ReadTemplateText(source.string());
+    if (!text && source.is_relative() && !PathSchemeUtils::IsRemotePath(config.templateSource)) {
+        text = ReadTemplateText((std::filesystem::path(template_config.path) / source).string());
+    }
+    static const std::regex time_travel(R"(cache\.table\s*\}\}+"?\s*(\{\{[#^][^}]*\}\}\s*)*AT\s*\()", std::regex::icase);
+    if (text && std::regex_search(*text, time_travel)) {
+        problems.push_back(endpoint + "the template reads an earlier state of the cache with `AT (...)`, which answers "
+                                      "400 on a native cache; it needs `cache.backend: ducklake`");
+    }
+    return problems;
+}
+
 // Validation
 ConfigManager::ValidationResult ConfigManager::validateEndpointConfig(const EndpointConfig& config) const {
     ValidationResult result;
@@ -5291,7 +5336,10 @@ ConfigManager::ValidationResult ConfigManager::validateEndpointConfig(const Endp
             result.errors.push_back(*syntax);
         }
     }
-    
+    for (auto& problem : collectDuckLakeOnlyWarnings(config)) {
+        result.warnings.push_back(std::move(problem));
+    }
+
     return result;
 }
 

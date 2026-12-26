@@ -7,9 +7,9 @@ namespace flapi {
 
 namespace {
 
-std::string cacheTableKey(const DuckLakeConfig& ducklake, const EndpointConfig& endpoint) {
+std::string cacheTableKey(const ConfigManager& config_manager, const EndpointConfig& endpoint) {
     const std::string schema = endpoint.cache.schema.empty() ? "main" : endpoint.cache.schema;
-    return ducklake.alias + "." + schema + "." + endpoint.cache.table;
+    return config_manager.getCacheCatalog() + "." + schema + "." + endpoint.cache.table;
 }
 
 bool isScheduledCache(const EndpointConfig& endpoint) {
@@ -98,7 +98,7 @@ void HeartbeatWorker::logSchedulerSetup(std::chrono::seconds scan_interval) {
             ++scheduled;
         }
     }
-    if (scheduled == 0 || !cache.usesDuckLake()) {
+    if (scheduled == 0) {
         return;
     }
     if (ducklake.read_only) {
@@ -209,7 +209,7 @@ void HeartbeatWorker::performHeartbeat(const EndpointConfig& endpoint)
 
 std::chrono::system_clock::time_point HeartbeatWorker::seedLastRefresh(const EndpointConfig& endpoint) {
     // The first time a cache is seen, its "last refresh" is the last REAL one: the
-    // warm-up this process just ran, else the newest snapshot of the table (a
+    // warm-up this process just ran, else the newest one on record (a
     // previous process's refresh), else this process's start.
     //
     // It used to be "never", so every scheduled cache refreshed on the first scan
@@ -220,15 +220,14 @@ std::chrono::system_clock::time_point HeartbeatWorker::seedLastRefresh(const End
         if (const auto warmed = cache_manager->lastRefreshCompletedAt(config_manager, endpoint)) {
             return *warmed;
         }
-        if (const auto snapshot = cache_manager->newestSnapshotTime(config_manager, endpoint)) {
-            return *snapshot;
+        if (const auto earlier = cache_manager->newestSnapshotTime(config_manager, endpoint)) {
+            return *earlier;
         }
     }
     return started_at;
 }
 
 void HeartbeatWorker::performDuckLakeScheduledTasks() {
-    const auto& ducklakeConfig = config_manager->getDuckLakeConfig();
     if (!ShouldRunCacheMaintenance(config_manager->getGlobalCacheConfig())) {
         return;
     }
@@ -246,7 +245,7 @@ void HeartbeatWorker::performDuckLakeScheduledTasks() {
         if (!isScheduledCache(endpoint)) {
             continue;
         }
-        const std::string key = cacheTableKey(ducklakeConfig, endpoint);
+        const std::string key = cacheTableKey(*config_manager, endpoint);
         if (!scanned.insert(key).second) {
             continue;   // another endpoint on the same table already decided this scan
         }
@@ -295,8 +294,9 @@ void HeartbeatWorker::performDuckLakeScheduledTasks() {
     // Compaction, on its OWN schedule. `compaction.schedule` used to be checked only
     // for presence (every 24 h whatever it said) and ran once per cached endpoint.
     try {
-        if (ducklakeConfig.compaction.enabled && ducklakeConfig.compaction.schedule) {
-            const auto interval = TimeInterval::parseSchedule(*ducklakeConfig.compaction.schedule);
+        const auto& compaction = config_manager->getDuckLakeConfig().compaction;
+        if (compaction.enabled && compaction.schedule) {
+            const auto interval = TimeInterval::parseSchedule(*compaction.schedule);
             if (interval) {
                 if (!last_compaction_time) {
                     last_compaction_time = cache_manager->lastCompactionTime(config_manager).value_or(started_at);
@@ -305,7 +305,7 @@ void HeartbeatWorker::performDuckLakeScheduledTasks() {
                 if (RefreshDue(last_compaction_time, *interval, now)) {
                     // Said when it happens: the startup line gives the due time,
                     // and nothing marked the moment it was reached.
-                    CROW_LOG_INFO << "DuckLake compaction is due (schedule " << *ducklakeConfig.compaction.schedule
+                    CROW_LOG_INFO << "DuckLake compaction is due (schedule " << *compaction.schedule
                                   << "); running it now";
                     cache_manager->performCompaction(config_manager);
                     last_compaction_time = now;
@@ -318,7 +318,7 @@ void HeartbeatWorker::performDuckLakeScheduledTasks() {
 }
 
 bool HeartbeatWorker::ShouldRunCacheMaintenance(const GlobalCacheConfig& cache) {
-    return cache.usesDuckLake() && cache.scheduler.enabled && !cache.ducklake.read_only;
+    return cache.scheduler.enabled && !cache.ducklake.read_only;
 }
 
 } // namespace flapi

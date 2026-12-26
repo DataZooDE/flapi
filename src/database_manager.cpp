@@ -10,7 +10,9 @@
 
 #include "dashboard_loader.hpp"
 #include "duckdb.hpp"
+#include "duckdb/catalog/catalog.hpp"
 #include "duckdb/main/capi/capi_internal.hpp"
+#include "duckdb/storage/database_size.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/statement/create_statement.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
@@ -105,6 +107,39 @@ void DatabaseManager::shutdown() {
     // Only a manager that finished initialising has anything to detach or
     // flush. A failed startup wrote nothing (#145), and closing is enough.
     closeDatabaseLocked(/*graceful=*/initialized);
+}
+
+// What the main database's file holds, replaced tables included until a
+// checkpoint frees them; 0 for `:memory:`. Asked of its catalog and not with
+// `PRAGMA database_size`, which asks every attached source for its size too.
+static std::uintmax_t usedFileBytes(duckdb_database db) {
+    duckdb::Connection connection(*reinterpret_cast<duckdb::DatabaseWrapper*>(db)->database);
+    std::uintmax_t used = 0;
+    connection.context->RunFunctionInTransaction([&]() {
+        const auto size = duckdb::Catalog::GetCatalog(*connection.context, INVALID_CATALOG).GetDatabaseSize(*connection.context);
+        used = static_cast<std::uintmax_t>(size.used_blocks) * size.block_size;
+    });
+    return used;
+}
+
+void DatabaseManager::checkpointGrownFile() {
+    constexpr std::uintmax_t kGrowth = 16 * 1024 * 1024;
+    if (host_owned_ || !db) {
+        return;  // the host decides when its instance is checkpointed
+    }
+    try {
+        const auto used = usedFileBytes(db);
+        // Less than after our last checkpoint: DuckDB made one of its own since.
+        checkpointed_size_ = std::min<std::uintmax_t>(checkpointed_size_, used);
+        if (used < checkpointed_size_ + kGrowth) {
+            return;
+        }
+        executeInitStatement("CHECKPOINT;");
+        checkpointed_size_ = usedFileBytes(db);
+    } catch (const std::exception& ex) {
+        // Refused while another transaction writes; the next refresh tries again.
+        CROW_LOG_DEBUG << "Checkpoint of the cache database postponed: " << ex.what();
+    }
 }
 
 void DatabaseManager::closeDatabaseLocked(bool graceful) {
@@ -305,6 +340,29 @@ std::string DatabaseManager::DuckLakeAttachErrorMessage(const DuckLakeConfig& du
     return "Failed to attach DuckLake catalog: " + detail;
 }
 
+namespace {
+
+// Why the main database did not open, and what to set. The path is absolute: with a relative or
+// chosen one the question is usually "which file?".
+std::string OpenDatabaseErrorMessage(const ConfigManager& config_manager, const std::string& db_path,
+                                     const std::string& raw) {
+    std::error_code ec;
+    const auto absolute = std::filesystem::absolute(db_path, ec);
+    std::string message = "Failed to open database " + (ec ? db_path : absolute.string()) + ": " + raw + ". ";
+    if (IsCatalogLockError(raw)) {
+        message += "A DuckDB file serves one process at a time: stop the other one, or give this one a file of its "
+                   "own with `duckdb.db_path`";
+        if (config_manager.hasNativeCaches()) {
+            message += ". To share one cache between several flapi, use `cache.backend: ducklake`";
+        }
+        return message;
+    }
+    return message + "Set `duckdb.db_path` to a file flapi can write, or to ':memory:'" +
+           (config_manager.hasNativeCaches() ? " (caches are then rebuilt on every start)" : "");
+}
+
+} // namespace
+
 void DatabaseManager::initializeDBManagerFromConfig(std::shared_ptr<ConfigManager> config_manager) {
     {
         std::lock_guard<std::mutex> lock(db_mutex);
@@ -322,7 +380,7 @@ void DatabaseManager::initializeDBManagerFromConfig(std::shared_ptr<ConfigManage
                     error_message = "Unknown error";
                 }
                 duckdb_destroy_config(&config);
-                throw std::runtime_error("Failed to open database: " + error_message);
+                throw std::runtime_error(OpenDatabaseErrorMessage(*config_manager, db_path, error_message));
             }
 
             // Cleanup the configuration object
@@ -507,6 +565,11 @@ void DatabaseManager::initializeOpenDatabaseLocked(std::shared_ptr<ConfigManager
         }
     }
 
+    // Native caches live in the main database. DuckDB names it after its file.
+    if (const auto name = mainDatabaseName()) {
+        config_manager->setMainDatabaseName(*name);
+    }
+
     sql_processor = std::make_shared<SQLTemplateProcessor>(config_manager);
 
     cache_manager = std::make_unique<CacheManager>(shared_from_this());
@@ -544,6 +607,22 @@ QueryExecutor DatabaseManager::createQueryExecutor()
     // setting, so DuckLake's own connection keeps the ascending default it
     // depends on.
     return QueryExecutor(db, session_default_order_, session_time_zone_fallback_);
+}
+
+std::optional<std::string> DatabaseManager::mainDatabaseName() {
+    duckdb_connection conn = nullptr;
+    if (duckdb_connect(db, &conn) != DuckDBSuccess) {
+        return std::nullopt;
+    }
+    std::optional<std::string> name;
+    duckdb_result result;
+    if (duckdb_query(conn, "SELECT current_database()", &result) == DuckDBSuccess) {
+        DuckDBString value(duckdb_value_varchar(&result, 0, 0));
+        name = value.to_string();
+    }
+    duckdb_destroy_result(&result);
+    duckdb_disconnect(&conn);
+    return name;
 }
 
 void DatabaseManager::applyTimeZone() {
@@ -1359,7 +1438,15 @@ void DatabaseManager::initializeConnections(std::shared_ptr<ConfigManager> confi
                 ValidateSqliteAttachmentsExist(init);
                 executeInitStatement(init);
             } catch (const std::exception& e) {
-                throw std::runtime_error("connection '" + connection_name + "' init: " + e.what());
+                std::string message = "connection '" + connection_name + "' init: " + e.what();
+                if (config_manager->getDuckDBPath() != ":memory:" && !host_owned_ &&
+                    message.find("already exists") != std::string::npos) {
+                    // Every start used to be the first one: the database was in memory.
+                    message += " (the database " + config_manager->getDuckDBPath() + " keeps what an earlier start "
+                               "created: write CREATE ... IF NOT EXISTS or CREATE OR REPLACE, or set "
+                               "`duckdb.db_path: ':memory:'`)";
+                }
+                throw std::runtime_error(message);
             }
         }
     }

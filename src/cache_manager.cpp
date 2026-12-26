@@ -26,6 +26,11 @@
 
 namespace flapi {
 
+namespace {
+// Rows of audit.sync_events that say the cache table was written.
+constexpr const char* kSuccessfulRefresh = "(status = 'success' AND sync_type IN ('full', 'append', 'merge'))";
+} // namespace
+
 bool CacheManager::CacheKey::operator<(const CacheKey& other) const {
     return std::tie(catalog, schema, table) < std::tie(other.catalog, other.schema, other.table);
 }
@@ -47,8 +52,8 @@ void CacheManager::warmUpCaches(std::shared_ptr<ConfigManager> config_manager) {
         initializeReadiness(config_manager);
     }
     
-    // Initialize audit tables first - not on a read-only catalog, which cannot take the DDL.
-    if (!config_manager->getDuckLakeConfig().read_only) {
+    // The audit table first. A native backend with nothing to cache leaves the user's database alone.
+    if (config_manager->usesDuckLake() || config_manager->hasNativeCaches()) {
         initializeAuditTables(config_manager);
     }
     
@@ -82,7 +87,7 @@ void CacheManager::warmUpCaches(std::shared_ptr<ConfigManager> config_manager) {
             markCacheStarting(config_manager, endpoint);
             if (mode == CacheWarmupMode::Always) {
                 // A restart while the source is down must not take the endpoint
-                // offline when DuckLake still holds the table a previous run built:
+                // offline when the catalog still holds the table a previous run built:
                 // a failed rebuild then leaves it served as `stale`, exactly as a
                 // failed scheduled refresh does. It used to become `failed` (503).
                 const CacheKey key = cacheKeyForEndpoint(config_manager, endpoint);
@@ -196,10 +201,9 @@ bool CacheManager::refreshCache(std::shared_ptr<ConfigManager> config_manager, c
 }
 
 CacheManager::CacheKey CacheManager::cacheKeyForEndpoint(std::shared_ptr<ConfigManager> config_manager, const EndpointConfig& endpoint) {
-    const auto& ducklakeConfig = config_manager->getDuckLakeConfig();
     const auto& cacheConfig = endpoint.cache;
     return CacheKey{
-        ducklakeConfig.alias,
+        config_manager->getCacheCatalog(),
         cacheConfig.schema.empty() ? "main" : cacheConfig.schema,
         cacheConfig.table
     };
@@ -580,12 +584,18 @@ std::string CacheManager::renderRefreshTemplate(std::shared_ptr<ConfigManager> c
                                                 std::map<std::string, std::string>& params,
                                                 bool full) {
     const auto& cacheConfig = endpoint.cache;
-    const auto& ducklakeConfig = config_manager->getDuckLakeConfig();
-    const std::string catalog = ducklakeConfig.alias;
-    const std::string schema = cacheConfig.schema.empty() ? "main" : cacheConfig.schema;
-    const std::string table = cacheConfig.table;
+    const CacheKey key = cacheKeyForEndpoint(config_manager, endpoint);
+    const auto& [catalog, schema, table] = key;
 
-    SnapshotInfo snapshot = fetchSnapshotInfo(catalog, schema, table);
+    SnapshotInfo snapshot;
+    if (config_manager->usesDuckLake()) {
+        snapshot = fetchSnapshotInfo(catalog, schema, table);
+    } else {
+        // No snapshots, so no ids. The START of the last refresh that worked, not its end: a source
+        // row written while it ran may not have been read. Reading one twice is the lesser harm.
+        snapshot.current_snapshot_committed_at =
+            lastNativeRefresh(key, "strftime(max(sync_started_at), '%Y-%m-%d %H:%M:%S.%g')");
+    }
 
     params.clear();
     params["cacheCatalog"] = catalog;
@@ -717,10 +727,9 @@ void CacheManager::refreshDuckLakeCache(std::shared_ptr<ConfigManager> config_ma
             "Refusing to refresh cache for write endpoint '" + endpoint_name +
             "' without cache.template-file");
     }
-    const auto& ducklakeConfig = config_manager->getDuckLakeConfig();
-    const std::string catalog = ducklakeConfig.alias;
-    const std::string schema = cacheConfig.schema.empty() ? "main" : cacheConfig.schema;
-    const std::string table = cacheConfig.table;
+    const bool snapshots = config_manager->usesDuckLake();
+    const CacheKey key = cacheKeyForEndpoint(config_manager, endpoint);
+    const auto& [catalog, schema, table] = key;
 
     // Ensure cache schema exists before processing cache template
     ensureCacheSchemaExists(catalog, schema);
@@ -754,7 +763,7 @@ void CacheManager::refreshDuckLakeCache(std::shared_ptr<ConfigManager> config_ma
     // The table's newest snapshot BEFORE the populate: if it is still the newest
     // afterwards, this refresh committed nothing and has no snapshot of its own.
     const std::optional<std::string> snapshot_before =
-        fetchSnapshotInfo(catalog, schema, table).current_snapshot_id;
+        snapshots ? fetchSnapshotInfo(catalog, schema, table).current_snapshot_id : std::nullopt;
     details.started_at = std::chrono::system_clock::now();
     try {
         if (shutdown_requested_.load()) {
@@ -779,7 +788,7 @@ void CacheManager::refreshDuckLakeCache(std::shared_ptr<ConfigManager> config_ma
         // whatever the (name-only, so possibly another schema's) table lookup
         // matched first - every audit row and refresh answer carried the first
         // CTAS id. Unknown or unchanged is reported as null, never guessed.
-        const SnapshotInfo after = fetchSnapshotInfo(catalog, schema, table);
+        const SnapshotInfo after = snapshots ? fetchSnapshotInfo(catalog, schema, table) : SnapshotInfo{};
         if (after.current_snapshot_id && after.current_snapshot_id != snapshot_before &&
             after.current_snapshot_id->rfind("snapshot_", 0) != 0) {
             details.snapshot_id = *after.current_snapshot_id;
@@ -794,7 +803,7 @@ void CacheManager::refreshDuckLakeCache(std::shared_ptr<ConfigManager> config_ma
         // it EXPIRES after, so the newest audit snapshot (the one expiry keeps)
         // sees only this refresh's files and pins nothing older.
         const auto retention = effectiveRetention(config_manager, cacheConfig);
-        if (retention.keep_last_snapshots || retention.max_snapshot_age) {
+        if (snapshots && (retention.keep_last_snapshots || retention.max_snapshot_age)) {
             applyRetention(catalog, schema, table, retention, [&](const std::string& warning) {
                 if (!warning.empty()) {
                     message += "; retention: " + warning;
@@ -804,11 +813,14 @@ void CacheManager::refreshDuckLakeCache(std::shared_ptr<ConfigManager> config_ma
         } else {
             recordSyncEvent(config_manager, endpoint, sync_type, "success", message, details);
         }
+        if (!snapshots) {
+            db_adapter_->checkpointGrownFile();
+        }
     } catch (const std::exception& ex) {
         details.completed_at = std::chrono::system_clock::now();
         // Scrubbed before it is RECORDED. A failed refresh's DuckDB error
         // quotes the rendered cache template, and this writes it into
-        // cache.audit.sync_events - i.e. into DuckLake Parquet files, often
+        // audit.sync_events - with DuckLake i.e. into Parquet files, often
         // on object storage, where it is durable, backed up, time-travelled,
         // and readable through GET .../cache/audit and flapi_get_cache_audit.
         //
@@ -1546,13 +1558,19 @@ void CacheManager::addQueryCacheParamsIfNecessary(std::shared_ptr<ConfigManager>
     // ASSIGN, never emplace: emplace left a request-supplied `?cacheTable=...` in place, so a
     // caller could point a cached endpoint's template at any table (#192). These are
     // server-owned.
-    params["cacheCatalog"] = config_manager->getDuckLakeConfig().alias;
+    params["cacheCatalog"] = config_manager->getCacheCatalog();
     params["cacheSchema"] = schema;
     params["cacheTable"] = cacheConfig.table;
 }
 
 CacheManager::GarbageCollectionResult CacheManager::performGarbageCollection(std::shared_ptr<ConfigManager> config_manager, const EndpointConfig& endpoint, const std::vector<std::string> previousTableNames) {
     GarbageCollectionResult result;
+    if (!config_manager->usesDuckLake()) {
+        result.status = "not_applicable";
+        result.message = "native caches keep no snapshots, so there is nothing to collect "
+                         "(`cache.backend: ducklake` keeps a history)";
+        return result;
+    }
     const auto& cacheConfig = endpoint.cache;
     const auto retention = effectiveRetention(config_manager, cacheConfig);
     if (!retention.keep_last_snapshots && !retention.max_snapshot_age) {
@@ -1754,11 +1772,37 @@ void CacheManager::scanPinnedFiles(std::shared_ptr<ConfigManager> config_manager
 CacheManager::GarbageCollectionResult CacheManager::dropObsoleteCacheTable(
         std::shared_ptr<ConfigManager> config_manager, const std::string& schema, const std::string& table) {
     GarbageCollectionResult result;
-    const std::string catalog = config_manager->getDuckLakeConfig().alias;
+    const bool ducklake = config_manager->usesDuckLake();
+    const std::string catalog = config_manager->getCacheCatalog();
     auto catalog_lock = lockCatalogWrites();
     if (!cacheTableExists(catalog, schema, table)) {
         result.status = "not_found";
-        result.message = "no table " + schema + "." + table + " in DuckLake catalog '" + catalog + "'";
+        result.message = "no table " + schema + "." + table + " in " +
+                         (ducklake ? "DuckLake catalog" : "database") + " '" + catalog + "'";
+        return result;
+    }
+    const auto drop = [&] {
+        db_adapter_->executeDuckLakeQuery("DROP TABLE " + quoteIdentifier(catalog) + "." + quoteIdentifier(schema) +
+                                              "." + quoteIdentifier(table), {});
+        CROW_LOG_INFO << "Dropped obsolete cache table " << schema << "." << table;
+        result.status = "dropped";
+    };
+    SyncEventDetails dropped;
+    if (!ducklake) {
+        // The main database can hold tables of the user's own; the audit log knows which ones flAPI built.
+        if (!isNativeCacheTable(CacheKey{catalog, schema, table})) {
+            result.status = "not_a_cache_table";
+            result.message = "flAPI did not build " + schema + "." + table + ", so it does not drop it";
+            return result;
+        }
+        drop();
+        dropped.started_at = dropped.completed_at = std::chrono::system_clock::now();
+        // Filed under the table: from here on, a table of this name is somebody else's.
+        EndpointConfig maintenance;
+        maintenance.cache.schema = schema;
+        maintenance.cache.table = table;
+        result.message = "Dropped " + schema + "." + table;
+        recordSyncEvent(config_manager, maintenance, "drop_table", "success", result.message, dropped);
         return result;
     }
     // A table left behind by a changed `schema:` (or `table:`) is nobody's to
@@ -1779,10 +1823,7 @@ CacheManager::GarbageCollectionResult CacheManager::dropObsoleteCacheTable(
     } catch (const std::exception& ex) {
         CROW_LOG_DEBUG << "No first snapshot for " << schema << "." << table << ": " << ex.what();
     }
-    db_adapter_->executeDuckLakeQuery("DROP TABLE " + quoteIdentifier(catalog) + "." + quoteIdentifier(schema) +
-                                          "." + quoteIdentifier(table), {});
-    CROW_LOG_INFO << "Dropped obsolete cache table " << schema << "." << table;
-    result.status = "dropped";
+    drop();
 
     // Recorded BEFORE the expiry, filed under no endpoint like compaction: its
     // snapshot is then the newest, so the DROP's own snapshot (which could see
@@ -1913,12 +1954,23 @@ CacheManager::GarbageCollectionResult CacheManager::dropObsoleteCacheTable(
 }
 
 void CacheManager::initializeAuditTables(std::shared_ptr<ConfigManager> config_manager) {
-    const auto& ducklakeConfig = config_manager->getDuckLakeConfig();
-    if (!config_manager->usesDuckLake()) {
-        return;
+    if (ensureAuditTables(config_manager)) {
+        // Bound whatever a previous run accumulated: the FIRST event this process
+        // records prunes. Not here - it would delay warm-up on every start.
+        audit_events_since_prune_.store(kAuditPruneEvery - 1);
+    }
+}
+
+bool CacheManager::ensureAuditTables(std::shared_ptr<ConfigManager> config_manager) {
+    if (config_manager->getDuckLakeConfig().read_only) {
+        return false;   // the writer's; the catalog cannot take the DDL here
+    }
+    std::lock_guard<std::mutex> lock(audit_tables_mutex_);
+    if (audit_tables_ready_) {
+        return true;
     }
 
-    const std::string catalog = ducklakeConfig.alias;
+    const std::string catalog = config_manager->getCacheCatalog();
     const std::string auditSchema = "audit";
     
     // Create audit schema if it doesn't exist
@@ -1955,13 +2007,12 @@ void CacheManager::initializeAuditTables(std::shared_ptr<ConfigManager> config_m
         } catch (const std::exception& ex) {
             CROW_LOG_WARNING << "Could not add the `full` column to the cache audit table: " << ex.what();
         }
-        CROW_LOG_INFO << "Initialized DuckLake audit tables in " << catalog << "." << auditSchema;
-        // Bound whatever a previous run accumulated: the FIRST event this process
-        // records prunes. Not here - it would delay warm-up on every start.
-        audit_events_since_prune_.store(kAuditPruneEvery - 1);
+        CROW_LOG_INFO << "Cache audit log ready: " << catalog << "." << auditSchema << ".sync_events";
+        audit_tables_ready_ = true;
     } catch (const std::exception& ex) {
         CROW_LOG_ERROR << "Failed to initialize audit tables: " << ex.what();
     }
+    return audit_tables_ready_;
 }
 
 void CacheManager::ensureCacheSchemaExists(const std::string& catalog, const std::string& schema) {
@@ -2041,9 +2092,9 @@ std::string CacheManager::buildSyncEventInsert(const std::string& catalog, const
 
 void CacheManager::updateRefreshStats(const CacheKey& key, const std::string& endpoint_path, const std::string& sync_type,
                                       const std::string& status, const SyncEventDetails& details) {
-    // GC and compaction are not refreshes; counting them would dilute refresh
-    // durations (and compaction has no cache table to file them under).
-    if (sync_type == "garbage_collection" || sync_type == "compaction") {
+    // GC, compaction and a dropped table are not refreshes; counting them would dilute
+    // refresh durations (and compaction has no cache table to file them under).
+    if (sync_type == "garbage_collection" || sync_type == "compaction" || sync_type == "drop_table") {
         return;
     }
     std::lock_guard<std::mutex> lock(refresh_stats_mutex_);
@@ -2106,14 +2157,15 @@ void CacheManager::recordSyncEvent(std::shared_ptr<ConfigManager> config_manager
     // audit table existing, or on the INSERT below succeeding.
     updateRefreshStats(cacheKeyForEndpoint(config_manager, endpoint), endpoint.urlPath, sync_type, status, details);
 
-    const auto& ducklakeConfig = config_manager->getDuckLakeConfig();
-    if (!config_manager->usesDuckLake()) {
+    // Here too, not only by the warm-up thread: a refresh asked for in the first moments of the
+    // server used to find no table and lose its row.
+    if (!ensureAuditTables(config_manager)) {
         return;
     }
 
     try {
         const std::string eventId = newEventId();
-        const std::string insertQuery = buildSyncEventInsert(ducklakeConfig.alias, eventId, endpoint,
+        const std::string insertQuery = buildSyncEventInsert(config_manager->getCacheCatalog(), eventId, endpoint,
                                                              sync_type, status, message, details);
         std::map<std::string, std::string> params;
         db_adapter_->executeDuckLakeQuery(insertQuery, params);
@@ -2122,7 +2174,7 @@ void CacheManager::recordSyncEvent(std::shared_ptr<ConfigManager> config_manager
         return;
     }
 
-    // Every INSERT above is a DuckLake snapshot. With a 10 s schedule that is 8640
+    // With DuckLake every INSERT above is a snapshot. With a 10 s schedule that is 8640
     // a day, forever, and every refresh's snapshot lookups scan them all - a 0-row
     // refresh measured 27 ms on a fresh catalog and 56 ms a few thousand events
     // later. Amortised: one prune per kAuditPruneEvery events.
@@ -2133,26 +2185,29 @@ void CacheManager::recordSyncEvent(std::shared_ptr<ConfigManager> config_manager
 }
 
 void CacheManager::pruneAuditLog(std::shared_ptr<ConfigManager> config_manager) {
-    const auto& ducklake = config_manager->getDuckLakeConfig();
-    if (!config_manager->usesDuckLake() || ducklake.read_only) {
+    if (config_manager->getDuckLakeConfig().read_only) {
         return;
     }
-    const std::string catalog = ducklake.alias;
+    const std::string catalog = config_manager->getCacheCatalog();
     const std::string table = quoteIdentifier(catalog) + ".audit.sync_events";
     try {
         // Rows: the newest kAuditRowsKept per cache table (garbage collection and
-        // compaction events included, under their own table/blank keys).
+        // compaction events included, under their own table/blank keys), and the last
+        // refresh that worked however many failures ago: a native cache's watermark.
         db_adapter_->executeDuckLakeQuery(
             "DELETE FROM " + table + " WHERE event_id IN (SELECT event_id FROM ("
-            "SELECT event_id, row_number() OVER (PARTITION BY cache_schema, cache_table "
-            "ORDER BY sync_completed_at DESC NULLS LAST, event_id DESC) AS rn FROM " + table +
-            ") WHERE rn > " + std::to_string(kAuditRowsKept) + ")", {});
+            "SELECT event_id, worked, row_number() OVER (PARTITION BY cache_schema, cache_table "
+            "ORDER BY sync_completed_at DESC NULLS LAST, event_id DESC) AS rn, "
+            "row_number() OVER (PARTITION BY cache_schema, cache_table, worked "
+            "ORDER BY sync_completed_at DESC NULLS LAST, event_id DESC) AS nth FROM "
+            "(SELECT *, " + std::string(kSuccessfulRefresh) + " AS worked FROM " + table + ")"
+            ") WHERE rn > " + std::to_string(kAuditRowsKept) + " AND NOT (worked AND nth = 1))", {});
     } catch (const std::exception& ex) {
         CROW_LOG_WARNING << "Failed to prune the cache audit log: " << ex.what();
         return;
     }
 
-    if (expireAuditSnapshots(catalog)) {
+    if (config_manager->usesDuckLake() && expireAuditSnapshots(catalog)) {
         cleanupOldFiles(catalog);
     }
 }
@@ -2265,12 +2320,12 @@ std::optional<std::chrono::system_clock::time_point> CacheManager::lastRefreshCo
 
 std::optional<std::chrono::system_clock::time_point> CacheManager::newestSnapshotTime(
         std::shared_ptr<ConfigManager> config_manager, const EndpointConfig& endpoint) {
-    return newestSnapshotTimeForKey(cacheKeyForEndpoint(config_manager, endpoint));
+    return newestSnapshotTimeForKey(config_manager, cacheKeyForEndpoint(config_manager, endpoint));
 }
 
 std::optional<std::chrono::system_clock::time_point> CacheManager::dataTimestamp(
-        const std::string& catalog, const std::string& schema, const std::string& table) {
-    const CacheKey key{catalog, schema, table};
+        std::shared_ptr<ConfigManager> config_manager, const std::string& schema, const std::string& table) {
+    const CacheKey key{config_manager->getCacheCatalog(), schema, table};
     {
         std::lock_guard<std::mutex> lock(refresh_stats_mutex_);
         const auto it = refresh_stats_.find(key);
@@ -2284,13 +2339,59 @@ std::optional<std::chrono::system_clock::time_point> CacheManager::dataTimestamp
     }
     // Outside the lock: a catalog query. Once per table per process, so the
     // metrics endpoint stays cheap.
-    const auto found = newestSnapshotTimeForKey(key);
+    const auto found = newestSnapshotTimeForKey(config_manager, key);
     std::lock_guard<std::mutex> lock(refresh_stats_mutex_);
     snapshot_time_memo_[key] = found;
     return found;
 }
 
-std::optional<std::chrono::system_clock::time_point> CacheManager::newestSnapshotTimeForKey(const CacheKey& key) {
+std::optional<std::string> CacheManager::lastNativeRefresh(const CacheKey& key, const std::string& expression) {
+    // A table that is gone has no last refresh, whatever the log says: the next one is a first build.
+    if (!cacheTableExists(key.catalog, key.schema, key.table)) {
+        return std::nullopt;
+    }
+    try {
+        auto result = db_adapter_->executeDuckLakeQueryWithResult(
+            "SELECT CAST(" + expression + " AS VARCHAR) AS value FROM " + quoteIdentifier(key.catalog) +
+            ".audit.sync_events WHERE cache_schema = '" + escapeSqlLiteral(key.schema) + "' AND cache_table = '" +
+            escapeSqlLiteral(key.table) + "' AND " + kSuccessfulRefresh);
+        auto rows = crow::json::load(result.data.dump());
+        if (rows && rows.t() == crow::json::type::List && rows.size() > 0 && rows[0].has("value") &&
+            rows[0]["value"].t() == crow::json::type::String) {
+            return std::string(rows[0]["value"].s());
+        }
+    } catch (const std::exception& ex) {
+        CROW_LOG_DEBUG << "No earlier refresh of " << key.schema << "." << key.table << ": " << ex.what();
+    }
+    return std::nullopt;
+}
+
+bool CacheManager::isNativeCacheTable(const CacheKey& key) {
+    // Built by a refresh, and not dropped since.
+    try {
+        auto result = db_adapter_->executeDuckLakeQueryWithResult(
+            "SELECT sync_type FROM " + quoteIdentifier(key.catalog) + ".audit.sync_events WHERE cache_schema = '" +
+            escapeSqlLiteral(key.schema) + "' AND cache_table = '" + escapeSqlLiteral(key.table) + "' AND (" +
+            kSuccessfulRefresh + " OR sync_type = 'drop_table') "
+            "ORDER BY sync_completed_at DESC, sync_type = 'drop_table' DESC LIMIT 1");
+        auto rows = crow::json::load(result.data.dump());
+        return rows && rows.t() == crow::json::type::List && rows.size() > 0 && rows[0].has("sync_type") &&
+               rows[0]["sync_type"].s() != "drop_table";
+    } catch (const std::exception& ex) {
+        CROW_LOG_DEBUG << "No refresh of " << key.schema << "." << key.table << " on record: " << ex.what();
+        return false;
+    }
+}
+
+std::optional<std::chrono::system_clock::time_point> CacheManager::newestSnapshotTimeForKey(
+        std::shared_ptr<ConfigManager> config_manager, const CacheKey& key) {
+    if (!config_manager->usesDuckLake()) {
+        const auto ms = lastNativeRefresh(key, "epoch_ms(max(sync_completed_at))");
+        if (!ms) {
+            return std::nullopt;
+        }
+        return std::chrono::system_clock::time_point(std::chrono::milliseconds(std::stoll(*ms)));
+    }
     try {
         const std::string query =
             "SELECT CAST(epoch_ms(snapshot_time) AS BIGINT) AS ms FROM ducklake_snapshots('" +

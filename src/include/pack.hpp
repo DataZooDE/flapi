@@ -72,10 +72,11 @@ struct PackOptions {
     std::vector<std::string> exclude_globs;
 };
 
-// Never bundled: a DuckLake catalog is runtime state (the bundle is read-only and
-// nothing ever opens these from it), and it is often the largest thing in the tree.
+// Never bundled: a DuckLake catalog and the database of native caches are runtime state (the
+// bundle is read-only and nothing ever opens these from it), and often the largest thing in the tree.
 inline const std::vector<std::string>& DefaultPackExcludes() {
-    static const std::vector<std::string> defaults{"*.ducklake", "*.ducklake.wal", "*.ducklake.files"};
+    static const std::vector<std::string> defaults{"*.ducklake", "*.ducklake.wal", "*.ducklake.files",
+                                                   "flapi_cache.db", "flapi_cache.db.*"};
     return defaults;
 }
 
@@ -86,7 +87,7 @@ struct PackResult {
     std::filesystem::path output;
     std::size_t entry_count = 0;
     std::uint64_t archive_size = 0;
-    // Files left out by an exclude (default, DuckLake or --exclude).
+    // Files left out by an exclude (default, cache or --exclude).
     std::vector<std::string> excluded;
 };
 

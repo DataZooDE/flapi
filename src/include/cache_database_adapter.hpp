@@ -105,6 +105,11 @@ public:
         (void)endpoint;
         return nullptr;
     }
+
+    /**
+     * Called after a refresh of a native cache: DatabaseManager::checkpointGrownFile().
+     */
+    virtual void checkpointGrownFile() {}
 };
 
 } // namespace flapi

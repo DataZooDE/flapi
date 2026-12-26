@@ -316,13 +316,17 @@ export function registerCacheCommands(program: Command, ctx: CliContext) {
   cache
     .command('gc <path>')
     .option('--method <method>', 'HTTP method, when several endpoints share the path (GET + POST /orders)')
-    .description('Run garbage collection on cache snapshots (DuckLake)')
+    .description('Expire old snapshots of a cache and delete their files (cache.backend: ducklake)')
     .action(async (path: string, options: { method?: string }) => {
       const spinner = Console.spinner(`Running cache GC for ${path}...`);
       try {
         const endpointUrl = buildEndpointUrl(path, 'cache/gc', options.method);
         const response = await ctx.client.post(endpointUrl, {});
-        spinner?.succeed(chalk.green(`✓ Cache GC for ${path} completed`));
+        if (response.data?.status === 'not_applicable') {
+          spinner?.warn(chalk.yellow(`Nothing to collect for ${path}: a native cache keeps no snapshots`));
+        } else {
+          spinner?.succeed(chalk.green(`✓ Cache GC for ${path} completed`));
+        }
 
         if (ctx.config.output !== 'json') {
           Console.info(chalk.cyan(`\n🧹 Cache GC: ${path}`));
@@ -340,7 +344,7 @@ export function registerCacheCommands(program: Command, ctx: CliContext) {
     .command('drop-table <table>')
     .description(
       'Drop an obsolete cache table ([schema.]table) that no endpoint uses any more, ' +
-        'e.g. after changing cache.schema; its snapshots are expired and its files deleted',
+        'e.g. after changing cache.schema; with DuckLake its snapshots are expired and its files deleted',
     )
     .action(async (table: string) => {
       const dot = table.indexOf('.');
@@ -362,7 +366,7 @@ export function registerCacheCommands(program: Command, ctx: CliContext) {
     .option('--method <method>', 'HTTP method, when several endpoints on the path have a cache')
     .description(
       'Run DuckLake compaction now (merge small files, rewrite delete-heavy ones, delete the replaced files): ' +
-        'the whole catalog, or only the cache table of [path]',
+        'the whole catalog, or only the cache table of [path]. Needs cache.backend: ducklake',
     )
     .action(async (path: string | undefined, options: { method?: string }) => {
       const target = path ? `for ${path}` : 'for the catalog';

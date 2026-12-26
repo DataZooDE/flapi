@@ -64,15 +64,15 @@ crow::json::wvalue buildCacheMetricsJson(const std::shared_ptr<ConfigManager>& c
     // come only from refresh stats, so before the first refresh in a process
     // `--endpoint /x` matched nothing and the unfiltered rows had no `endpoint`.
     std::map<std::string, std::vector<std::string>> config_endpoints;
+    const std::string prefix = config_manager ? config_manager->getCacheCatalog() + "." : std::string();
     if (config_manager) {
-        const std::string alias = config_manager->getDuckLakeConfig().alias;
         const auto endpoint_table = config_manager->getEndpoints();
         for (const auto& endpoint : *endpoint_table) {
             if (!endpoint.cache.enabled || endpoint.cache.table.empty()) {
                 continue;
             }
             const std::string schema = endpoint.cache.schema.empty() ? "main" : endpoint.cache.schema;
-            config_endpoints[alias + "." + schema + "." + endpoint.cache.table].push_back(
+            config_endpoints[prefix + schema + "." + endpoint.cache.table].push_back(
                 endpoint.urlPath.empty() ? endpoint.getName() : endpoint.urlPath);
         }
     }
@@ -127,15 +127,13 @@ crow::json::wvalue buildCacheMetricsJson(const std::shared_ptr<ConfigManager>& c
             row["duration_ms"]["avg"] = timed > 0 ? st.total_duration_ms / timed : 0;
             row["duration_ms"]["max"] = st.max_duration_ms;
         }
-        // The last successful refresh, else the newest snapshot in the catalog:
-        // after a restart whose refresh failed, an old snapshot IS served.
-        {
-            const auto first = name.find('.');
-            const auto second = name.find('.', first + 1);
-            if (first != std::string::npos && second != std::string::npos) {
-                if (const auto at = cache_manager->dataTimestamp(name.substr(0, first),
-                                                                 name.substr(first + 1, second - first - 1),
-                                                                 name.substr(second + 1))) {
+        // The last successful refresh, of an earlier process too:
+        // after a restart whose refresh failed, its data IS served.
+        if (config_manager && name.rfind(prefix, 0) == 0) {   // not split at the first dot: a file name can hold one
+            const auto dot = name.find('.', prefix.size());
+            if (dot != std::string::npos) {
+                if (const auto at = cache_manager->dataTimestamp(
+                        config_manager, name.substr(prefix.size(), dot - prefix.size()), name.substr(dot + 1))) {
                     row["data_age_seconds"] = static_cast<int64_t>(std::max<int64_t>(
                         0, std::chrono::duration_cast<std::chrono::seconds>(now - *at).count()));
                 }
@@ -156,12 +154,12 @@ void addCacheTargetParams(const std::shared_ptr<ConfigManager>& config_manager,
     }
 }
 
-/// The DuckLake table a cached endpoint's cache writes, or nullopt.
+/// The table a cached endpoint's cache writes, or nullopt.
 std::optional<PopulateTarget> cacheTableOf(const ConfigManager& config_manager, const EndpointConfig& endpoint) {
-    if (!endpoint.cache.enabled || endpoint.cache.table.empty() || !config_manager.usesDuckLake()) {
+    if (!endpoint.cache.enabled || endpoint.cache.table.empty()) {
         return std::nullopt;
     }
-    return PopulateTarget{config_manager.getDuckLakeConfig().alias,
+    return PopulateTarget{config_manager.getCacheCatalog(),
                           endpoint.cache.schema.empty() ? "main" : endpoint.cache.schema, endpoint.cache.table};
 }
 
@@ -1486,8 +1484,16 @@ namespace {
 // The audit query, falling back for a catalog whose audit table predates the
 // `full` column - a read-only replica reading a catalog its (older) writer has
 // not migrated yet. Only the writer adds the column (initializeAuditTables).
-QueryResult runAuditQuery(DatabaseManager& db_manager, const std::string& query) {
+//
+// [] while the table does not exist: nothing has been recorded yet.
+QueryResult runAuditQuery(DatabaseManager& db_manager, const std::string& catalog, const std::string& query) {
     std::map<std::string, std::string> params;
+    if (auto cache_manager = db_manager.getCacheManager();
+        cache_manager && !cache_manager->cacheTableExists(catalog, "audit", "sync_events")) {
+        QueryResult nothing;
+        nothing.data = crow::json::wvalue::list();
+        return nothing;
+    }
     try {
         return db_manager.executeDuckLakeQuery(query, params);
     } catch (const std::exception& e) {
@@ -1514,20 +1520,15 @@ crow::response AuditLogHandler::getCacheAuditLog(const std::string& path) {
             return crow::response(400, "Cache not enabled for this endpoint");
         }
 
-        const auto& ducklake_config = config_manager_->getDuckLakeConfig();
-        if (!config_manager_->usesDuckLake()) {
-            return crow::response(400, kDuckLakeNotEnabled);
-        }
+        const std::string catalog = config_manager_->getCacheCatalog();
 
-        const std::string catalog = ducklake_config.alias;
-        
         // Filter on the endpoint's own url-path, which is what each sync event
         // records. The caller's path only RESOLVES to the endpoint: for
         // /customers/:id it may arrive as /customers/%3Aid or /customers/123,
         // and filtering on that matched no rows - an empty audit for every
         // endpoint with a path parameter.
         std::string audit_query = buildAuditQuery(catalog, endpoint->urlPath);
-        return crow::response(200, runAuditQuery(*db_manager_, audit_query).data);
+        return crow::response(200, runAuditQuery(*db_manager_, catalog, audit_query).data);
     } catch (const std::exception& e) {
         return crow::response(500, std::string("Internal server error: ") + e.what());
     }
@@ -1535,15 +1536,9 @@ crow::response AuditLogHandler::getCacheAuditLog(const std::string& path) {
 
 crow::response AuditLogHandler::getAllCacheAuditLogs(const std::string& table, const std::string& sync_type) {
     try {
-        const auto& ducklake_config = config_manager_->getDuckLakeConfig();
-        if (!config_manager_->usesDuckLake()) {
-            return crow::response(400, kDuckLakeNotEnabled);
-        }
-
-        const std::string catalog = ducklake_config.alias;
-        
+        const std::string catalog = config_manager_->getCacheCatalog();
         std::string audit_query = buildAuditQuery(catalog, "", table, sync_type);
-        return crow::response(200, runAuditQuery(*db_manager_, audit_query).data);
+        return crow::response(200, runAuditQuery(*db_manager_, catalog, audit_query).data);
     } catch (const std::exception& e) {
         return crow::response(500, std::string("Internal server error: ") + e.what());
     }
@@ -3227,8 +3222,8 @@ crow::response TemplateHandler::expandTemplate(const crow::request& req, const s
                 return crow::response(400, "Cache not enabled for this endpoint");
             }
             auto cache_manager = db_manager_ ? db_manager_->getCacheManager() : nullptr;
-            if (!cache_manager || !config_manager_->usesDuckLake()) {
-                return crow::response(400, kDuckLakeNotEnabled);
+            if (!cache_manager) {
+                return crow::response(500, "Cache manager is not initialized");
             }
             std::map<std::string, std::string> cache_params;
             std::string rendered;
@@ -4106,7 +4101,7 @@ crow::response CacheConfigHandler::refreshCache(const crow::request& req, const 
             // The stats this refresh just recorded (CacheManager::recordSyncEvent).
             const std::string schema = endpoint->cache.schema.empty() ? "main" : endpoint->cache.schema;
             for (const auto& stats : cache_manager->getRefreshStats()) {
-                if (stats.catalog != config_manager_->getDuckLakeConfig().alias || stats.schema != schema ||
+                if (stats.catalog != config_manager_->getCacheCatalog() || stats.schema != schema ||
                     stats.table != endpoint->cache.table) {
                     continue;
                 }
@@ -4152,9 +4147,6 @@ crow::response CacheConfigHandler::dropCacheTable(const crow::request& req) {
     if (config_manager_->getDuckLakeConfig().read_only) {
         return readOnlyCacheResponse("drop the table from the writer instance");
     }
-    if (!config_manager_->usesDuckLake()) {
-        return error(400, "ducklake_disabled", kDuckLakeNotEnabled);
-    }
     auto json = crow::json::load(req.body);
     if (!json || json.t() != crow::json::type::Object || !json.has("table") ||
         json["table"].t() != crow::json::type::String || json["table"].s().size() == 0) {
@@ -4194,6 +4186,9 @@ crow::response CacheConfigHandler::dropCacheTable(const crow::request& req) {
         const auto result = cache_manager->dropObsoleteCacheTable(config_manager_, schema, table);
         if (result.status == "not_found") {
             return error(404, "table_not_found", result.message);
+        }
+        if (result.status == "not_a_cache_table") {
+            return error(409, "not_a_cache_table", result.message);
         }
         crow::json::wvalue body;
         body["status"] = result.status;

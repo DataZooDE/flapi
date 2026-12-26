@@ -32,15 +32,15 @@ struct CachedEndpointLookup {
 CachedEndpointLookup FindCachedEndpointForPath(const ConfigManager& config_manager, const std::string& path,
                                                const std::string& method);
 
-// The DuckDB error a second process gets when a running server holds the DuckLake
-// catalog's file lock, and the message the one-shot prints instead of it.
+// The DuckDB error a second process gets when a running server holds the file lock of the
+// DuckLake catalog or of the `native_database`, and the message the one-shot prints instead of it.
 bool IsCatalogLockError(const std::string& message);
-std::string CatalogLockMessage(const std::string& endpoint_path);
+std::string CatalogLockMessage(const std::string& endpoint_path, const std::string& native_database = "");
 
 // `flapi cache refresh`: refresh the selected caches once, print a JSON summary, return the
 // process exit code - 0 all refreshed, 1 at least one refresh failed (or the catalog is locked
 // by a running server), 2 usage error
-// (nothing selected, unknown endpoint, read-only catalog). Opens no HTTP port, runs no warm-up.
+// (nothing selected, unknown endpoint, read-only catalog, native caches in memory). Opens no HTTP port, runs no warm-up.
 // Initialises `db_manager` from the configuration unless it already is; the caller resets it.
 int RunCacheRefreshCommand(std::shared_ptr<ConfigManager> config_manager,
                            std::shared_ptr<DatabaseManager> db_manager,

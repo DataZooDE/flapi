@@ -910,8 +910,8 @@ int main(int argc, char* argv[])
                 opts.extensions_dir = std::filesystem::path(extensions_dir);
             }
             opts.exclude_globs = pack_cmd.get<std::vector<std::string>>("--exclude");
-            // The configured DuckLake catalog: runtime state that a bundle never
-            // opens, and often the largest thing in the tree.
+            // Where the configured caches live, a DuckLake catalog or a DuckDB file: runtime
+            // state that a bundle never opens, and often the largest thing in the tree.
             for (const char* name : {"flapi.yaml", "flapi.yml"}) {
                 const auto candidate = std::filesystem::path(in_dir) / name;
                 if (!std::filesystem::exists(candidate)) {
@@ -922,8 +922,12 @@ int main(int argc, char* argv[])
                     const auto cm = initializeConfig(candidate.string());
                     const auto& ducklake = cm->getDuckLakeConfig();
                     const auto root = std::filesystem::weakly_canonical(std::filesystem::path(in_dir));
-                    for (const auto& configured : {ducklake.metadata_path, ducklake.metadata_path + ".wal",
-                                                   ducklake.data_path}) {
+                    std::vector<std::string> cache_files{ducklake.metadata_path, ducklake.metadata_path + ".wal",
+                                                         ducklake.data_path};
+                    if (cm->hasNativeCaches()) {
+                        cache_files = {cm->getDuckDBConfig().db_path, cm->getDuckDBConfig().db_path + ".wal"};
+                    }
+                    for (const auto& configured : cache_files) {
                         const auto colon = configured.find(':');
                         if (configured.empty() || (colon != std::string::npos && colon != 1)) {
                             continue;   // a DSN or URL, not a file in the tree
@@ -953,8 +957,8 @@ int main(int argc, char* argv[])
                     return 1;
                 } catch (const std::exception& e) {
                     // Only reached with --skip-validation; validation (above) refuses it otherwise.
-                    std::cerr << "flapi pack: warning: the configuration does not load, so a DuckLake catalog or "
-                                 "data directory below " << in_dir << " is only left out if --exclude names it: "
+                    std::cerr << "flapi pack: warning: the configuration does not load, so the files of its caches "
+                                 "below " << in_dir << " are only left out if --exclude names them: "
                               << e.what() << "\n";
                 }
                 break;
@@ -962,7 +966,7 @@ int main(int argc, char* argv[])
             const auto result = Pack(in_dir, out_path, opts);
             if (!result.excluded.empty()) {
                 std::cout << "Excluded " << result.excluded.size()
-                          << " file(s) (DuckLake catalog / --exclude), e.g. " << result.excluded.front() << "\n";
+                          << " file(s) (caches / --exclude), e.g. " << result.excluded.front() << "\n";
             }
             if (!installed_extensions.empty()) {
                 std::filesystem::remove_all(installed_extensions);
@@ -1412,6 +1416,7 @@ int main(int argc, char* argv[])
     // locked cache file is not one of them.
     auto db_manager = std::make_shared<DatabaseManager>();
     try {
+        ChooseNativeCacheDatabase(*config_manager);
         initializeDatabase(config_manager, *db_manager);
     } catch (const std::exception& e) {
         CROW_LOG_ERROR << "Database initialization error: " << e.what();
