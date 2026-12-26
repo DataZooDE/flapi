@@ -210,6 +210,10 @@ def test_history_written_by_the_previous_binary_carries_on(root, inline_rows):
     old = Run(OLD, root)
     try:
         write_source(root, [(1, "a", 1), (2, "b", 1)])
+        # That release loses the record of a refresh which comes before its audit table is there.
+        deadline = time.time() + 60
+        while "Initialized DuckLake audit tables" not in old.output() and time.time() < deadline:
+            time.sleep(0.1)
         old.post("history", "refresh")
         write_source(root, [(1, "a", 1), (2, "b2", 5)])
         old.post("history", "refresh")

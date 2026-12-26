@@ -533,11 +533,13 @@ def test_the_documented_postgres_connection(shop):
 
 @pytest.mark.parametrize("readers", [0, 4])
 def test_the_native_file_stops_growing(shop, readers):
-    """50 rebuilds of a million rows: the file holds the old and the new copy, not every copy, also while it is read."""
+    """50 rebuilds of a million rows: the file holds the old and the new copy, not every copy. Also when there is no
+    moment without a request: each takes about as long as a rebuild, so one is always older than the last commit."""
+    slow = f"SELECT sum(hash(a.h, s.i) % 7) FROM {TABLE} a, range(15) s(i)"
     s = shop("native").endpoint(
         "big", populate=f"CREATE OR REPLACE TABLE {TABLE} AS SELECT i AS id, hash(i) AS h, i % 1000 AS bucket, "
         "'text ' || (i % 5000) AS note FROM range(1000000) t(i)",
-        serve=f"SELECT count(*) AS n, count(DISTINCT note) AS notes FROM {TABLE}")
+        serve=f"SELECT count(*) AS n, count(DISTINCT note) AS notes, ({slow}) > 0 AS slow FROM {TABLE}")
 
     def size():
         return sum(f.stat().st_size for f in s.root.glob("flapi_cache.db*"))
@@ -562,11 +564,12 @@ def test_the_native_file_stops_growing(shop, readers):
             for reader in running:
                 reader.result()
         answers.append(rest(server, "big"))
-        assert all(answer == [{"n": 1000000, "notes": 5000}] for answer in answers)
+        assert all(answer == [{"n": 1000000, "notes": 5000, "slow": True}] for answer in answers)
         assert len(answers) > 10 * readers
         assert server.stop() == 0
-    assert max(sizes[25:]) <= 1.1 * max(sizes[:25]), sizes
-    assert max(sizes) <= 5 * sizes[0], sizes
+    # The oldest request can hold one more copy, whenever it comes.
+    assert max(sizes[25:]) <= 1.1 * (max(sizes[:25]) + bool(readers) * sizes[0]), sizes
+    assert max(sizes) <= 6 * sizes[0], sizes
 
 
 # ── what only a shared catalog can do ─────────────────────────────────────────────────────────────
