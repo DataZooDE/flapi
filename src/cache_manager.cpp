@@ -800,6 +800,10 @@ void CacheManager::refreshDuckLakeCache(std::shared_ptr<ConfigManager> config_ma
         PopulateTarget target{catalog, schema, table};
         if (!snapshots) {
             requireOwnTable(config_manager, key);
+            // What the previous refresh replaced, if a request older than its commit kept the
+            // checkpoint after it from freeing that. Under steady load there always is one, so wait
+            // for it, but not for a request that takes long: that costs one more copy on disk.
+            db_adapter_->checkpointGrownFile(std::chrono::seconds(2));
             // The record is the table's watermark and the proof that it is flAPI's.
             target.record = [&](std::optional<int64_t> rows) {
                 details.rows_affected = rows;
@@ -823,7 +827,7 @@ void CacheManager::refreshDuckLakeCache(std::shared_ptr<ConfigManager> config_ma
         if (!snapshots) {
             updateRefreshStats(key, endpoint.urlPath, sync_type, "success", details);
             auditEventAdded(config_manager);
-            db_adapter_->checkpointGrownFile();
+            db_adapter_->checkpointGrownFile(std::chrono::milliseconds(0));
             return;
         }
         details.completed_at = std::chrono::system_clock::now();

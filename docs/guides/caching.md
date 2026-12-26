@@ -1075,12 +1075,16 @@ A rough sizing:
   per cache, plus restarts × caches when `warmup` is `always`.
 - **Disk**, native: all cache tables, plus a second copy of the largest one (a
   full refresh writes the new copy before the old one goes), plus up to 16 MB of
-  replaced rows: flAPI frees those once they add up to that. The file rarely
-  shrinks, but the next refresh reuses the space.
+  replaced rows: flAPI frees those once they add up to that. A request that is
+  still reading keeps the copy it began with until it ends, so slow requests add
+  copies. The file rarely shrinks, but the next refresh reuses the space.
 - **Disk**, DuckLake: table size × retained snapshots for a full refresh (an
   incremental refresh adds only its delta).
 - **Memory and CPU are shared with serving.** Refreshes and requests run in the
-  same DuckDB, bounded by one `duckdb.max_memory` and `threads`.
+  same DuckDB, bounded by one `duckdb.max_memory` and `threads`. As an example,
+  flAPI on Linux takes about 170 MB after the start and, after ten full refreshes
+  of one million rows (three integers and a short text), about 370 MB with
+  `:memory:` and 430 MB with a file.
 
 ### Monitoring
 

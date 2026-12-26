@@ -122,11 +122,12 @@ static std::uintmax_t usedFileBytes(duckdb_database db) {
     return used;
 }
 
-void DatabaseManager::checkpointGrownFile() {
+void DatabaseManager::checkpointGrownFile(std::chrono::milliseconds wait) {
     constexpr std::uintmax_t kGrowth = 16 * 1024 * 1024;
     if (host_owned_ || !db) {
         return;  // the host decides when its instance is checkpointed
     }
+    const auto deadline = std::chrono::steady_clock::now() + wait;
     try {
         const auto used = usedFileBytes(db);
         // Less than after our last checkpoint: DuckDB made one of its own since.
@@ -134,11 +135,23 @@ void DatabaseManager::checkpointGrownFile() {
         if (used < checkpointed_size_ + kGrowth) {
             return;
         }
-        executeInitStatement("CHECKPOINT;");
+        while (true) {
+            try {
+                executeInitStatement("CHECKPOINT;");
+                break;
+            } catch (const std::exception&) {
+                // Refused while another transaction writes, and while a request runs that began before
+                // the last commit: DuckDB keeps that transaction, and its lock, for it.
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    throw;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
         checkpointed_size_ = usedFileBytes(db);
     } catch (const std::exception& ex) {
-        // Refused while another transaction writes; the next refresh tries again.
-        CROW_LOG_INFO << "The cache database keeps growing until it can be checkpointed: " << ex.what();
+        // Every refresh tries twice, before it writes and after.
+        CROW_LOG_DEBUG << "The cache database could not be checkpointed yet: " << ex.what();
     }
 }
 

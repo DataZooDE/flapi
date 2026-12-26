@@ -309,7 +309,8 @@ def test_ended_in_the_middle_of_a_refresh(shop, backend, end):
         built = s.source_rows()
         assert rest(server, "orders") == built
         s.change_source()
-        s.source("UPDATE delay SET seconds = 60")
+        # A server that is asked to stop does so when the source has answered.
+        s.source(f"UPDATE delay SET seconds = {60 if end == 'killed' else 25}")
 
         def refresh():
             try:
@@ -325,7 +326,7 @@ def test_ended_in_the_middle_of_a_refresh(shop, backend, end):
         if end == "killed":
             server.kill()
         else:
-            assert server.stop() == 0, server.log()[-3000:]
+            assert server.stop(timeout=60) == 0, server.log()[-3000:]
         thread.join()
     s.source("UPDATE delay SET seconds = 0")
     with s.start() as server:

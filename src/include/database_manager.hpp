@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <crow.h>
 #include <duckdb.h>
 #include <string>
@@ -113,7 +114,8 @@ public:
     /// CHECKPOINT flAPI's database file when what it holds has grown by 16 MiB since the last time, so that the
     /// tables a refresh replaced are freed (#323). DuckDB does this by itself only when the write-ahead
     /// log reaches that size, and a rebuilt table goes straight to the file and hardly touches the log.
-    void checkpointGrownFile();
+    /// DuckDB refuses while a request runs that began before the last commit; `wait` is how long to keep trying.
+    void checkpointGrownFile(std::chrono::milliseconds wait);
     bool invalidateCache(const EndpointConfig& endpoint);
     
     // How a paginated result learns total_count. Exact: from the page when it is short, else a

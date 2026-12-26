@@ -636,7 +636,11 @@ catalog with no DuckLake metadata yet), and `DuckLake catalog attached read-only
 logged only once the ATTACH succeeded. A missing
 local metadata directory or `data-path` is created first
 (`PrepareDuckLakeDirectories`). A replica refuses to start without them. On SIGTERM a server interrupts running populate scripts and
-refuses new refreshes.
+refuses new refreshes. A source query that is running in the Postgres extension ends first (#332).
+The main database's file is checkpointed around every native refresh (`DatabaseManager::checkpointGrownFile`)
+when it has grown by 16 MiB, because DuckDB counts only its write-ahead log and a rebuilt table bypasses it. DuckDB
+refuses while a request runs that began before the last commit, so flAPI tries after the refresh and, for up to
+two seconds, before the next one.
 Replicas set `cache.ducklake.read-only: true`. The catalog is then attached
 `READ_ONLY`, `HeartbeatWorker::ShouldRunCacheMaintenance` returns false (no
 scheduled refresh, retention or compaction). `CacheConfigHandler` answers

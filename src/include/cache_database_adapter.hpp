@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <string>
 #include <cstdint>
 #include <functional>
@@ -115,9 +116,9 @@ public:
     }
 
     /**
-     * Called after a refresh of a native cache: DatabaseManager::checkpointGrownFile().
+     * Called before and after a refresh of a native cache: DatabaseManager::checkpointGrownFile().
      */
-    virtual void checkpointGrownFile() {}
+    virtual void checkpointGrownFile(std::chrono::milliseconds /*wait*/) {}
 };
 
 } // namespace flapi
