@@ -11,7 +11,8 @@ The project, written fresh into a temp directory for every server:
                      UUID strings, NULLs) and a parquet of large text documents
     - ``sales``      CSV (orders, with quoted commas and newlines in free text)
     - ``warehouse``  a DuckDB database file, built by the connection's ``init`` (products)
-    - DuckLake cache ``/sales-daily`` (full refresh from the CSV), refreshed through the config service
+    - cache ``/sales-daily`` (full refresh from the CSV), refreshed through the config service; in
+      DuckLake unless FLAPI_REAL_CACHE_BACKEND or ``Server(backend=...)`` says otherwise
 * endpoints: typed validators, path parameters, bound (``{{ params.x }}``) and unbound
   (``'{{{ params.x }}}'``) parameters, ``{{#params.x}}`` sections, ORDER BY and no ORDER BY,
   aggregates, joins across connections, every nested type flAPI serialises, an unpaged endpoint,
@@ -36,6 +37,7 @@ from datetime import date, datetime, timedelta, timezone
 import pytest
 import requests
 
+from cache_dialect import cache_block
 from otel_helpers import free_port
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -46,6 +48,7 @@ N_ORDERS = 24_000
 N_PRODUCTS = 310
 N_DOCS = 160
 TOKEN = "realistic-token-241"
+DUCKLAKE = {"alias": "cache", "metadata-path": "./cache.ducklake", "data-path": "./cache_data"}
 CS_AUTH = {"Authorization": f"Bearer {TOKEN}"}
 ADMIN = ("admin", "s3cret-Admin")
 ANALYST = ("analyst", "an4lyst")
@@ -155,13 +158,7 @@ connections:
         FROM range(1, {n_products} + 1);
     properties:
       db: ./warehouse.duckdb
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: ./cache.ducklake
-  data-path: ./cache_data
-  warmup: never
-rate_limit:
+{cache_block}rate_limit:
   enabled: false
 mcp:
   enabled: true
@@ -535,12 +532,13 @@ SELECT id, name, email, birth_date, avatar FROM read_parquet('{{{ conn.customers
 }
 
 
-def write_project(root, data_src):
-    """A fresh project tree in `root`; data files are copied from `data_src` (generated once)."""
+def write_project(root, data_src, binary, backend="ducklake"):
+    """A fresh project tree in `root` for `binary`; data files are copied from `data_src` (generated once)."""
     os.makedirs(os.path.join(root, "sqls"), exist_ok=True)
     shutil.copytree(data_src, os.path.join(root, "data"), dirs_exist_ok=True)
     with open(os.path.join(root, "flapi.yaml"), "w") as f:
-        f.write(FLAPI_YAML.format(n_products=N_PRODUCTS))
+        f.write(FLAPI_YAML.format(n_products=N_PRODUCTS, cache_block=cache_block(
+            binary, backend, warmup="never", ducklake=DUCKLAKE if backend == "ducklake" else None)))
     for name, text in ENDPOINTS.items():
         with open(os.path.join(root, "sqls", name), "w") as f:
             f.write(text)
@@ -579,11 +577,12 @@ class Server:
     """One flapi process on a fresh copy of the project."""
 
     def __init__(self, binary, data_src, *, shim=None, nodelay=False, sink_port=None, shim_log=None,
-                 telemetry=False, log_level=None, extra_env=None):
+                 telemetry=False, log_level=None, extra_env=None, backend=None):
         log_level = log_level or os.environ.get("FLAPI_REAL_LOG_LEVEL", "warning")
         self.binary = pathlib.Path(binary)
         self.root = tempfile.mkdtemp(prefix=f"flapi_real_{self.binary.parent.name}_")
-        write_project(self.root, data_src)
+        self.backend = backend or os.environ.get("FLAPI_REAL_CACHE_BACKEND", "ducklake")
+        write_project(self.root, data_src, self.binary, self.backend)
         self.port = free_port()
         self.base = f"http://127.0.0.1:{self.port}"
         self.log_path = os.path.join(self.root, "server.log")

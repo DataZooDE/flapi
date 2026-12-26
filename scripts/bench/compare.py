@@ -3,7 +3,7 @@
 import json
 import sys
 
-GATES = {"p95": 1.10, "rps": 0.90, "startup": 1.10, "idle_rss": 1.15, "peak_rss": 1.20}
+GATES = {"p95": 1.10, "rps": 0.90, "startup": 1.10, "idle_rss": 1.15, "peak_rss": 1.20, "refresh": 1.10}
 
 
 def main():
@@ -19,8 +19,10 @@ def main():
         if worse:
             bad.append(name)
 
-    check("startup_s", old["startup_s"], new["startup_s"], GATES["startup"])
-    check("idle_rss_kb", old["idle_rss_kb"], new["idle_rss_kb"], GATES["idle_rss"])
+    check("startup_s", old.get("startup_s"), new.get("startup_s"), GATES["startup"])
+    check("idle_rss_kb", old.get("idle_rss_kb"), new.get("idle_rss_kb"), GATES["idle_rss"])
+    for k, o in old.get("refresh_ms", {}).items():
+        check(f"refresh {k} ms", o, new["refresh_ms"].get(k), GATES["refresh"])
     for k, o in old["scenarios"].items():
         n = new["scenarios"].get(k)
         if not n:
