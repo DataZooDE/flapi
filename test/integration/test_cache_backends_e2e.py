@@ -310,7 +310,7 @@ def test_ended_in_the_middle_of_a_refresh(shop, backend, end):
         assert rest(server, "orders") == built
         s.change_source()
         # A server that is asked to stop does so when the source has answered.
-        s.source(f"UPDATE delay SET seconds = {60 if end == 'killed' else 25}")
+        s.source(f"UPDATE delay SET seconds = {60 if end == 'killed' else 10}")
 
         def refresh():
             try:
@@ -320,7 +320,9 @@ def test_ended_in_the_middle_of_a_refresh(shop, backend, end):
 
         thread = threading.Thread(target=refresh)
         thread.start()
-        active = "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' AND query LIKE 'COPY%slow_orders%'"
+        # Only here: the query of a server killed in another test goes on in its database.
+        active = ("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND state = 'active' "
+                  "AND query LIKE 'COPY%slow_orders%'")
         wait_until(lambda: s.source(active) == "1", server=server)
         assert rest(server, "orders") == built, "readers do not see the half-done refresh"
         if end == "killed":
