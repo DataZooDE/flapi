@@ -12,7 +12,7 @@ import jwt
 import pytest
 import requests
 
-from otel_helpers import flapi_binary, free_port
+from otel_helpers import flapi_binary, free_port, popen_logged
 
 pytestmark = pytest.mark.standalone_server
 
@@ -347,11 +347,9 @@ CREATE OR REPLACE MACRO anofox_render_dashboard_svg(script_sql, tab_id, view_jso
                 f"    jwt-secret: {JWT_SECRET}\n"
                 "    jwt-issuer: flapi\n"
             )
-        proc = subprocess.Popen(
+        proc = popen_logged(
             [flapi_binary(), "-c", cfg_path, "-p", str(port)],
             cwd=tmpdir,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
             env={**os.environ, "DATAZOO_DISABLE_TELEMETRY": "1"},
             preexec_fn=os.setsid,
         )

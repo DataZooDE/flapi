@@ -38,6 +38,19 @@ def flapi_binary() -> str:
     pytest.skip("flapi binary not found")
 
 
+def popen_logged(cmd: List[str], **kwargs: Any) -> subprocess.Popen:
+    """Start a server with its output in a temporary file; read it from `proc.stdout`.
+
+    With `stdout=subprocess.PIPE` and no reader, the server stops at a log line
+    once the pipe is full. Linux makes that pipe as small as 4 KB when the user
+    has many pipes open, as in a parallel test run.
+    """
+    with tempfile.NamedTemporaryFile("wb", suffix=".log") as log:
+        proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, **kwargs)
+        proc.stdout = open(log.name, encoding="utf-8", errors="replace")
+    return proc
+
+
 def free_port() -> int:
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
