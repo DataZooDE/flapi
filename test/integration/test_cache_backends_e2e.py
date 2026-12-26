@@ -505,6 +505,28 @@ def test_the_caching_guide_quick_start_word_for_word(tmp_path):
     assert not list(cwd.glob("*.ducklake"))
 
 
+def test_the_documented_postgres_connection(shop):
+    """Step 5 of docs/guides/data-sources.md: a secret from the environment and a read-only ATTACH."""
+    s = shop("native")
+    step = (GUIDE.parent / "data-sources.md").read_text().split("\n## 5. ", 1)[1].split("\n## 6. ", 1)[0]
+    documented = yaml.safe_load(re.search(r"^```yaml\n(.*?)^```", step, re.S | re.M).group(1))
+    init = documented["connections"]["shop"]["init"]
+    for theirs, ours in (("PORT 5432", f"PORT {s.pg.ports['source']}"), ("DATABASE 'shop'", f"DATABASE '{s.database}'")):
+        assert theirs in init
+        init = init.replace(theirs, ours)
+    config = yaml.safe_load((s.root / "flapi.yaml").read_text())
+    config["template"], config["connections"]["shop"]["init"] = documented["template"], init
+    (s.root / "flapi.yaml").write_text(yaml.safe_dump(config))
+    s.endpoint("orders")
+    s.endpoint("write", populate="INSERT INTO pg.public.orders (id) VALUES (999);", tool=False)
+    with s.start(env={"PG_HOST": "127.0.0.1", "PG_USER": "postgres", "PG_PASSWORD": "flapi"}) as server:
+        server.wait_for("/orders")
+        assert rest(server, "orders") == s.source_rows()
+        # READ_ONLY: no template can write through the attachment.
+        wait_until(lambda: server.get("/write", 503).json()["error"] == "cache_build_failed", server=server)
+    assert "read-only" in server.log()
+
+
 @pytest.mark.parametrize("readers", [0, 4])
 def test_the_native_file_stops_growing(shop, readers):
     """50 rebuilds of a million rows: the file holds the old and the new copy, not every copy, also while it is read."""
