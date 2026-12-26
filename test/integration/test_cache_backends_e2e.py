@@ -229,7 +229,8 @@ def test_every_refresh_mode_through_every_trigger(shop, backend):
 
         if backend == "ducklake-postgres":   # the one backend another process can refresh meanwhile
             s.change_source()
-            r = s.one_shot("--all")
+            # Not the scheduled ones: when the server commits the same table at that moment, DuckLake refuses one of the two.
+            r = s.one_shot(*[arg for mode in MODES for arg in ("--endpoint", f"/{mode}")])
             assert r.returncode == 0, r.stdout + r.stderr
             rows = check(server, rows)
         else:

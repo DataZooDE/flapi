@@ -705,6 +705,11 @@ by the process that has it open), the command prints
 `{"error":"a running flapi holds the DuckLake catalog lock; refresh through the server: flapii cache refresh <path> (if the holders are read-only replicas, stop the replicas, or use a Postgres/SQLite/MySQL DuckLake catalog, which a writer and replicas can share)"}`
 and exits `1`.
 
+A catalog in Postgres, SQLite or MySQL can be shared with a running server. If both refresh the **same
+cache table** at the same moment, DuckLake accepts one and refuses the other: here that item is
+`"status": "failed"` with `Transaction conflict` in its `error`, and the command exits `1`. The cache keeps
+complete data; run the command again. To avoid it, leave out `cache.schedule` on caches that a job refreshes.
+
 In a packed binary the command reads the **bundled** config: `--config` defaults to the bundled
 `flapi.yaml`, and `embed://` paths in the populate SQL read the bundle. Outside a packed binary,
 `embed://<path>` resolves to `<config directory>/<path>`, so a config written for `flapi pack` also

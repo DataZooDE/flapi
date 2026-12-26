@@ -48,6 +48,9 @@ user-invocable: false
   (`flapi_cache.db` / `duckdb.db_path`, or a DuckLake catalog in a DuckDB file). It exits 1 with
   a JSON `error` that names the file; refresh through that server with `flapii cache refresh
   <path>`.
+- **One-shot beside a server on a Postgres/SQLite/MySQL DuckLake catalog:** when both refresh the
+  same table at the same moment, one fails with `Transaction conflict` (one-shot: exit 1). The cache
+  keeps complete data; run it again, or leave `cache.schedule` off caches that a job refreshes.
 - **Native caches live in the directory flapi is started from** (`./flapi_cache.db`) unless
   `duckdb.db_path` is set; startup logs `Endpoint caches are kept in <file>`. A server started
   elsewhere, or a container without a volume, begins with an empty cache.
