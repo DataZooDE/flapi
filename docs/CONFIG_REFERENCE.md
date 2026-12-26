@@ -637,8 +637,8 @@ Snapshot-based caching with time travel, retention and a catalog that several in
 
 #### Migrating from the `ducklake:` block
 
-The top-level `ducklake:` block was removed. A configuration that still has it does not start: the
-error lists each key it found with its new name. No data changes, only `flapi.yaml`:
+The top-level `ducklake:` block was removed. A configuration that still has it does not start. For a
+block with `enabled: true` the error lists each key it found with its new name. No data changes, only `flapi.yaml`:
 
 | Before | Now |
 |--------|-----|

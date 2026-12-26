@@ -2328,7 +2328,7 @@ CacheManager::CompactionResult CacheManager::performCompaction(std::shared_ptr<C
     const auto& ducklake = config_manager->getDuckLakeConfig();
     if (!config_manager->usesDuckLake() || ducklake.read_only) {
         out.status = "skipped";
-        out.message = !config_manager->usesDuckLake() ? "DuckLake is not enabled" : "the catalog is attached read-only";
+        out.message = !config_manager->usesDuckLake() ? kDuckLakeNotEnabled : "the catalog is attached read-only";
         return out;
     }
     const std::string catalog = escapeSqlLiteral(ducklake.alias);

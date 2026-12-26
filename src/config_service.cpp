@@ -1516,7 +1516,7 @@ crow::response AuditLogHandler::getCacheAuditLog(const std::string& path) {
 
         const auto& ducklake_config = config_manager_->getDuckLakeConfig();
         if (!config_manager_->usesDuckLake()) {
-            return crow::response(400, "DuckLake not enabled");
+            return crow::response(400, kDuckLakeNotEnabled);
         }
 
         const std::string catalog = ducklake_config.alias;
@@ -1537,7 +1537,7 @@ crow::response AuditLogHandler::getAllCacheAuditLogs(const std::string& table, c
     try {
         const auto& ducklake_config = config_manager_->getDuckLakeConfig();
         if (!config_manager_->usesDuckLake()) {
-            return crow::response(400, "DuckLake not enabled");
+            return crow::response(400, kDuckLakeNotEnabled);
         }
 
         const std::string catalog = ducklake_config.alias;
@@ -3228,7 +3228,7 @@ crow::response TemplateHandler::expandTemplate(const crow::request& req, const s
             }
             auto cache_manager = db_manager_ ? db_manager_->getCacheManager() : nullptr;
             if (!cache_manager || !config_manager_->usesDuckLake()) {
-                return crow::response(400, "DuckLake not enabled");
+                return crow::response(400, kDuckLakeNotEnabled);
             }
             std::map<std::string, std::string> cache_params;
             std::string rendered;
@@ -4153,7 +4153,7 @@ crow::response CacheConfigHandler::dropCacheTable(const crow::request& req) {
         return readOnlyCacheResponse("drop the table from the writer instance");
     }
     if (!config_manager_->usesDuckLake()) {
-        return error(400, "ducklake_disabled", "DuckLake is not enabled (cache.backend: ducklake)");
+        return error(400, "ducklake_disabled", kDuckLakeNotEnabled);
     }
     auto json = crow::json::load(req.body);
     if (!json || json.t() != crow::json::type::Object || !json.has("table") ||
@@ -4235,7 +4235,7 @@ crow::response CacheConfigHandler::compactCache(const crow::request& req) {
         return readOnlyCacheResponse("compaction rewrites files; run it on the writer");
     }
     if (!config_manager_->usesDuckLake()) {
-        return error(400, "ducklake_disabled", "DuckLake is not enabled (cache.backend: ducklake)");
+        return error(400, "ducklake_disabled", kDuckLakeNotEnabled);
     }
     std::string schema;
     std::string table;

@@ -97,6 +97,9 @@ CacheWarmupMode ConfigManager::getEffectiveCacheWarmupMode(const EndpointConfig&
 namespace {
 
 CacheWarmupMode parseWarmupNode(const YAML::Node& node, const std::string& yaml_path) {
+    if (!node.IsScalar()) {
+        throw ConfigurationError("Expected always, if-empty or never", yaml_path);
+    }
     const auto value = node.as<std::string>();
     const auto mode = ParseCacheWarmupMode(value);
     if (!mode) {
@@ -294,9 +297,9 @@ void ConfigManager::loadConfig() {
         std::ostringstream error_msg;
         error_msg << "Error loading configuration file: " << PathSchemeUtils::RedactUrl(config_file.string())
                   << ", Error: " << e.what();
+        // Never print the configuration here: any scalar in it can hold a password (a DuckLake
+        // metadata-path is often a DSN), and this reaches stdout at every log level.
         CROW_LOG_ERROR << error_msg.str();
-        CROW_LOG_DEBUG << "Current configuration structure:";
-        printConfig();
         throw std::runtime_error(error_msg.str());
     }
 }
@@ -903,23 +906,38 @@ void ConfigManager::validateDuckDBHardeningPolicy() const {
 // Cache configuration methods
 namespace {
 
+// Whether `parent.key` has settings to read. A key without a value counts as absent; a scalar or a
+// list is refused by name rather than read as "nothing set".
+bool hasBlock(const YAML::Node& parent, const std::string& key, const std::string& path) {
+    const auto node = parent[key];
+    if (!node || node.IsNull()) {
+        return false;
+    }
+    if (!node.IsMap()) {
+        throw ConfigurationError("`" + path + "` must be a block of settings", path);
+    }
+    return true;
+}
+
 // Warns about keys of a `cache:` block that nothing reads. Endpoint files have a block of the
 // same name, so an endpoint's key in the main configuration is the likeliest mistake.
 void warnOnUnknownCacheKeys(const YAML::Node& node, const std::string& path, const std::set<std::string>& known) {
     static const std::set<std::string> endpoint_keys = {
-        "enabled", "table", "schema", "schedule", "primary-key", "cursor", "template-file", "retention",
+        "table", "schema", "schedule", "primary-key", "cursor", "template-file", "retention",
         "invalidate-on-write", "refresh-on-write", "delete-handling", "rollback-window"};
-    if (!node.IsMap()) {
-        return;
-    }
     for (const auto& entry : node) {
         const auto key = entry.first.Scalar();
         if (known.count(key) > 0) {
             continue;
         }
-        const bool misplaced = path == "cache" && endpoint_keys.count(key) > 0;
+        std::string hint;
+        if (key == "enabled" && (path == "cache" || path == "cache.ducklake")) {
+            hint = ": `cache.backend: ducklake` selects DuckLake, and caching itself is switched on per endpoint";
+        } else if (path == "cache" && endpoint_keys.count(key) > 0) {
+            hint = ": it belongs in the `cache:` block of an endpoint file";
+        }
         CROW_LOG_WARNING << "Configuration key `" << path << "." << key << "` is ignored; nothing reads it"
-                         << (misplaced ? ": it belongs in the `cache:` block of an endpoint file" : "") << ".";
+                         << hint << ".";
     }
 }
 
@@ -935,8 +953,9 @@ void ConfigManager::refuseRemovedDuckLakeBlock() const {
     }
     std::ostringstream message;
     message << "the top-level `ducklake:` block was replaced by `cache:`. ";
-    // `enabled` was off by default: a block without it configured nothing.
-    if (!node.IsMap() || !node["enabled"] || !node["enabled"].as<bool>(false)) {
+    // `enabled` was off by default: a block without it configured nothing. A value that is not a
+    // boolean was meant as something, so it gets the mapping.
+    if (!node.IsMap() || !node["enabled"] || !node["enabled"].as<bool>(true)) {
         message << "Remove the block: without `enabled: true` it configured nothing. To keep caches in DuckLake, set "
                    "`cache.backend: ducklake` and `cache.ducklake`.";
     } else {
@@ -954,7 +973,7 @@ void ConfigManager::refuseRemovedDuckLakeBlock() const {
         message << ".";
     }
     message << " See section 2.5 of https://github.com/DataZooDE/flapi/blob/main/docs/CONFIG_REFERENCE.md";
-    throw ConfigurationError(message.str(), "ducklake");
+    throw RemovedDuckLakeBlockError(message.str());
 }
 
 void ConfigManager::parseCacheConfig() {
@@ -980,7 +999,7 @@ void ConfigManager::parseCacheConfig() {
         cache_config.warmup = parseWarmupNode(node["warmup"], "cache.warmup");
     }
 
-    if (node["scheduler"]) {
+    if (hasBlock(node, "scheduler", "cache.scheduler")) {
         const auto scheduler = node["scheduler"];
         warnOnUnknownCacheKeys(scheduler, "cache.scheduler", {"enabled", "scan-interval"});
         if (scheduler["enabled"]) {
@@ -1014,6 +1033,14 @@ void ConfigManager::parseCacheConfig() {
 
 void ConfigManager::parseCacheDuckLakeConfig(const YAML::Node& node) {
     auto& ducklake = cache_config.ducklake;
+    // Both were in the old `ducklake:` block, so they arrive here when the whole block is moved. Only
+    // warned about, `warmup: never` would run the populate queries it was there to prevent.
+    for (const std::string key : {"warmup", "scheduler"}) {
+        if (node[key]) {
+            throw ConfigurationError("`" + key + "` applies to both backends: move it to `cache." + key + "`",
+                                     "cache.ducklake." + key);
+        }
+    }
     warnOnUnknownCacheKeys(node, "cache.ducklake",
                            {"alias", "metadata-path", "data-path", "override-data-path", "read-only", "retention",
                             "compaction", "data-inlining-row-limit"});
@@ -1024,7 +1051,7 @@ void ConfigManager::parseCacheDuckLakeConfig(const YAML::Node& node) {
     ducklake.override_data_path = safeGet<bool>(node, "override-data-path", "cache.ducklake.override-data-path", false);
     ducklake.read_only = safeGet<bool>(node, "read-only", "cache.ducklake.read-only", false);
 
-    if (node["retention"]) {
+    if (hasBlock(node, "retention", "cache.ducklake.retention")) {
         const auto retention = node["retention"];
         warnOnUnknownCacheKeys(retention, "cache.ducklake.retention", {"keep-last-snapshots", "max-snapshot-age"});
         if (retention["keep-last-snapshots"]) {
@@ -1037,7 +1064,7 @@ void ConfigManager::parseCacheDuckLakeConfig(const YAML::Node& node) {
         }
     }
 
-    if (node["compaction"]) {
+    if (hasBlock(node, "compaction", "cache.ducklake.compaction")) {
         const auto compaction = node["compaction"];
         warnOnUnknownCacheKeys(compaction, "cache.ducklake.compaction", {"enabled", "schedule", "delete-threshold"});
         ducklake.compaction.enabled = safeGet<bool>(compaction, "enabled", "cache.ducklake.compaction.enabled", false);
@@ -2881,47 +2908,6 @@ std::string ConfigManager::getFullCacheSourcePath(const EndpointConfig& endpoint
     }
     // Cache templates now resolved via YAML; this helper is deprecated in DuckLake flow
     return "";
-}
-
-void ConfigManager::printConfig() const {
-    std::cout << "Current configuration structure:" << std::endl;
-    printYamlNode(config);
-}
-
-void ConfigManager::printYamlNode(const YAML::Node& node, int indent) {
-    std::string indent_str(indent * 2, ' ');
-    
-    switch (node.Type()) {
-        case YAML::NodeType::Null:
-            std::cout << indent_str << "(null)" << std::endl;
-            break;
-        case YAML::NodeType::Scalar:
-            std::cout << indent_str << node.Scalar() << std::endl;
-            break;
-        case YAML::NodeType::Sequence:
-            for (std::size_t i = 0; i < node.size(); i++) {
-                std::cout << indent_str << "- ";
-                printYamlNode(node[i], indent + 1);
-            }
-            break;
-        case YAML::NodeType::Map:
-            for (YAML::const_iterator it = node.begin(); it != node.end(); ++it) {
-                std::cout << indent_str << it->first.Scalar() << ": ";
-                if (it->second.IsScalar()) {
-                    // The node is post-substitution: a password that came from
-                    // {{env.X}} is in it verbatim (#166).
-                    std::cout << (isCredentialKey(it->first.Scalar()) ? std::string("<redacted>")
-                                                                      : it->second.Scalar())
-                              << std::endl;
-                } else {
-                    std::cout << std::endl;
-                    printYamlNode(it->second, indent + 1);
-                }
-            }
-            break;
-        default:
-            std::cout << indent_str << "Unknown YAML node type" << std::endl;
-    }
 }
 
 // Safe getter methods

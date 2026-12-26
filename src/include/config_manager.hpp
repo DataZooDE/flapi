@@ -720,6 +720,10 @@ enum class CacheBackend {
 };
 
 // The top-level `cache:` block (#321). An endpoint's block of the same name is CacheConfig.
+/// The answer of whatever only a DuckLake cache can do.
+inline constexpr const char* kDuckLakeNotEnabled =
+    "DuckLake is not enabled; set `cache.backend: ducklake` in flapi.yaml";
+
 struct GlobalCacheConfig {
     CacheBackend backend = CacheBackend::Native;
     CacheWarmupMode warmup = CacheWarmupMode::Always;
@@ -1167,8 +1171,6 @@ public:
     // storage: with a local template path, connections.*.log-queries /
     // log-parameters / allow).
     void warnOnInertKeys() const;
-    void printConfig() const;
-    static void printYamlNode(const YAML::Node& node, int indent = 0);
 
 protected:
     std::filesystem::path config_file;
@@ -1392,6 +1394,13 @@ private:
         oss << ": " << message;
         return oss.str();
     }
+};
+
+// The configuration still has the top-level `ducklake:` block that `cache:` replaced. Its own type
+// because `flapi pack --skip-validation` packs other broken configurations, but not this one.
+class RemovedDuckLakeBlockError : public ConfigurationError {
+public:
+    explicit RemovedDuckLakeBlockError(const std::string& message) : ConfigurationError(message, "ducklake") {}
 };
 
 } // namespace flapi

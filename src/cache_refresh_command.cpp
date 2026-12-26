@@ -112,7 +112,7 @@ int RunCacheRefreshCommand(std::shared_ptr<ConfigManager> config_manager,
                            const CacheRefreshOptions& options, std::ostream& out) {
     const auto& ducklake = config_manager->getDuckLakeConfig();
     if (!config_manager->usesDuckLake()) {
-        return usageError(out, "DuckLake is not enabled in this configuration (cache.backend: ducklake)");
+        return usageError(out, kDuckLakeNotEnabled);
     }
     if (ducklake.read_only) {
         return usageError(out, "the DuckLake catalog is configured read-only (cache.ducklake.read-only); "
