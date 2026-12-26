@@ -37,8 +37,8 @@ def config(extra_ducklake="", extra=""):
         "project-description: scheduler and maintenance\n"
         "template:\n  path: ./sqls\n"
         "connections:\n  src:\n    properties:\n      path: ./source.csv\n"
-        "ducklake:\n  enabled: true\n  alias: cache\n"
-        "  metadata-path: ./cache.ducklake\n  data-path: ./cache_data\n"
+        "cache:\n  backend: ducklake\n  ducklake:\n    alias: cache\n"
+        "    metadata-path: ./cache.ducklake\n    data-path: ./cache_data\n"
         + extra_ducklake + "rate_limit:\n  enabled: false\n" + extra
     )
 
@@ -332,7 +332,7 @@ class TestWarmupOverExistingTable:
 
 class TestOneShot:
     def test_summary_reports_duration_and_rows_and_compaction_runs(self):
-        root = make_root(config("  warmup: never\n  compaction:\n    enabled: true\n    schedule: '@hourly'\n"), {
+        root = make_root(config("    compaction:\n      enabled: true\n      schedule: '@hourly'\n  warmup: never\n"), {
             "full": endpoint("full", "full_cache", FULL_CACHE),
         })
         r = one_shot(root, "--endpoint", "/full")
@@ -363,8 +363,8 @@ class TestRetentionReclaimsFiles:
     def test_expired_snapshots_files_are_deleted(self):
         # Global retention (it used to be parsed and never read), no inlining so
         # every refresh writes a parquet file.
-        root = make_root(config("  warmup: never\n  data-inlining-row-limit: 0\n"
-                                "  retention:\n    keep-last-snapshots: 1\n"), {
+        root = make_root(config("    data-inlining-row-limit: 0\n"
+                                "    retention:\n      keep-last-snapshots: 1\n  warmup: never\n"), {
             "full": endpoint("full", "full_cache", FULL_CACHE),
         })
         s = start(root)

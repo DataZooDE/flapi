@@ -38,13 +38,13 @@ Designing the cache (mode, templates, deletes) is `flapi-cache-design`.
   the delta size on a big table.
 - **Merge caches slow down with every refresh** (measured on 10M rows: 175 → 377 ms
   over 8 refreshes, ~30 ms each) because delete files pile up, and default
-  compaction does not rewrite them. Size `ducklake.compaction.delete-threshold` to
+  compaction does not rewrite them. Size `cache.ducklake.compaction.delete-threshold` to
   your delta share (§6), or rebuild with `--full` now and then.
 - **A `cursor.type` that does not match the column drops the watermark:** every refresh
   then loads the full source. `flapii templates expand <path> --cache` shows
   `watermark_dropped_reason`, the refresh answer a `warning`, the audit row's `message` too.
 - **The scheduler is on by default** and checks every
-  `ducklake.scheduler.scan-interval` (default: the shorter of
+  `cache.scheduler.scan-interval` (default: the shorter of
   `heartbeat.worker-interval`, 60 s, and the shortest `cache.schedule`; floor 1 s).
   A schedule shorter than an explicit scan interval is rounded up (startup warns).
   A cache is due one `schedule` after its last real refresh, not at boot.
@@ -60,7 +60,7 @@ Designing the cache (mode, templates, deletes) is `flapi-cache-design`.
   `compaction.enabled: true`, runs once per catalog, and its last run survives
   restarts.
 - **Snapshots only expire with a retention policy**: `cache.retention`, or the
-  global `ducklake.retention` for caches without their own block. Without one,
+  global `cache.ducklake.retention` for caches without their own block. Without one,
   every full refresh keeps its Parquet copy forever.
 - **The audit log is bounded**: the newest 1000 rows per cache table, and its own
   snapshots are expired, so a short schedule no longer grows the catalog by itself.
@@ -143,13 +143,13 @@ script (`Processed query:`).
 | Merge rewrites rows that did not change | `WHEN MATCHED AND (t.a IS DISTINCT FROM s.a OR ...) THEN UPDATE` |
 | Overlap window rereads a lot | Shrink it to the measured maximum lateness |
 | Refresh time ≥ schedule | Lengthen `schedule`, or make the refresh cheaper first |
-| Many tiny refreshes (tens to a few thousand rows), many small files | `ducklake.data-inlining-row-limit` up to a few thousand; `ducklake.compaction`. Never raise inlining to the size of a large delta (60-100x slower merges) |
-| Metadata / snapshot count, storage keep growing | `cache.retention` or global `ducklake.retention`; `flapii cache gc <path>` (JSON: `expired_snapshots`, `files_deleted`, `bytes_freed`); an old table after a `schema:` change: `flapii cache drop-table <schema>.<table>` |
-| Incremental (merge) refresh time grows every refresh | Delete files pile up (DuckLake's default rewrites a file only above 0.95 deleted): `ducklake.compaction.delete-threshold` ≈ refreshes between compactions × delta share (§6), or a periodic `flapii cache refresh <path> --full` (476 ms on 10M rows, then back to the fast baseline) |
+| Many tiny refreshes (tens to a few thousand rows), many small files | `cache.ducklake.data-inlining-row-limit` up to a few thousand; `cache.ducklake.compaction`. Never raise inlining to the size of a large delta (60-100x slower merges) |
+| Metadata / snapshot count, storage keep growing | `cache.retention` or global `cache.ducklake.retention`; `flapii cache gc <path>` (JSON: `expired_snapshots`, `files_deleted`, `bytes_freed`); an old table after a `schema:` change: `flapii cache drop-table <schema>.<table>` |
+| Incremental (merge) refresh time grows every refresh | Delete files pile up (DuckLake's default rewrites a file only above 0.95 deleted): `cache.ducklake.compaction.delete-threshold` ≈ refreshes between compactions × delta share (§6), or a periodic `flapii cache refresh <path> --full` (476 ms on 10M rows, then back to the fast baseline) |
 | Out of memory / swapping during a full rebuild | Size `duckdb.max_memory` for the CTAS; RSS grows with width and `duckdb.threads`. Measured `--full` of 10M rows: 0.86 GB peak at `threads: 8`, 1.5 GB at 16; an earlier ~4 GB (10 columns) is an upper bound |
 | Cached GET no faster than (or slower than) the source | A DuckLake read costs ~10 ms per query. A full page also needs a count, but on a cached endpoint that reads only `{{cache.catalog}}.{{cache.schema}}.{{cache.table}}`-style DuckLake tables (no `read_*()`, no `now()`/`random()`) the count is reused until the next refresh; a template that also reads a source, or a two-part table name, counts on every request. `total-count: false` drops the count entirely. Cache remote or slow sources, not local Parquet/DuckDB files |
 | CPU-bound transform, or spilling | `duckdb.threads`, `duckdb.max_memory` |
-| Startup spends minutes warming | `ducklake.warmup: if-empty` with a persistent catalog, or build in CI (`flapi-cache-design`) |
+| Startup spends minutes warming | `cache.warmup: if-empty` with a persistent catalog, or build in CI (`flapi-cache-design`) |
 | Write endpoints slow since write-through | `invalidate-on-write` runs the populate synchronously: make it incremental, or switch to `refresh-on-write` (after the response) |
 
 ## 3. Push the watermark to the source
@@ -275,19 +275,20 @@ connections:
   customers:
     properties:
       path: ./data/customers.parquet
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: ./cache.ducklake
-  data-path: ./cache_data
-  data-inlining-row-limit: 1000
+cache:
+  backend: ducklake
   warmup: if-empty
-  retention:                       # every cache without its own retention block
-    keep-last-snapshots: 48
-  compaction:
-    enabled: true
-    schedule: '@daily'
-    delete-threshold: 0.05         # ~ refreshes between compactions x delta share (§6)
+  ducklake:
+    alias: cache
+    metadata-path: ./cache.ducklake
+    data-path: ./cache_data
+    data-inlining-row-limit: 1000
+    retention:                       # every cache without its own retention block
+      keep-last-snapshots: 48
+    compaction:
+      enabled: true
+      schedule: '@daily'
+      delete-threshold: 0.05         # ~ refreshes between compactions x delta share (§6)
 ```
 
 ```yaml
@@ -347,7 +348,7 @@ SELECT * FROM {{cache.catalog}}.{{cache.schema}}.{{cache.table}} ORDER BY segmen
   `keep-last-snapshots` small (1-2), and run `flapii cache gc <path>` per endpoint
   after a compaction to free the rewritten files now. A table that is not refreshed
   never runs its retention (it runs after a refresh): `gc` it.
-- **Retention** (`cache.retention`, else `ducklake.retention`; an endpoint block
+- **Retention** (`cache.retention`, else `cache.ducklake.retention`; an endpoint block
   replaces the global one) runs after every refresh of that endpoint and on
   `flapii cache gc <path>`; it expires only this table's snapshots, so time travel
   to them stops working, including the earlier incarnations a full refresh or a

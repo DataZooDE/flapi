@@ -921,11 +921,12 @@ project-description: Audit timing test
 http-port: 8080
 template:
   path: ./sqls
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: ./cache.ducklake
-  data-path: ./cache_data
+cache:
+  backend: ducklake
+  ducklake:
+    alias: cache
+    metadata-path: ./cache.ducklake
+    data-path: ./cache_data
 connections:
   test:
     properties:

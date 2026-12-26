@@ -76,11 +76,12 @@ template:
   path: ./sqls
 duckdb:
   default-extensions: [ducklake]
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: )" + (_dir / "catalog.ducklake").string() + R"(
-  data-path: )" + (_dir / "cache_data").string() + R"(
+cache:
+  backend: ducklake
+  ducklake:
+    alias: cache
+    metadata-path: )" + (_dir / "catalog.ducklake").string() + R"(
+    data-path: )" + (_dir / "cache_data").string() + R"(
 )" + extra_ducklake + R"(
 connections:
   local:
@@ -156,7 +157,7 @@ TEST_CASE("flapi cache refresh: refreshes the selected caches once and exits", "
     }
 
     SECTION("a read-only configuration refuses to refresh") {
-        auto cm = catalog.config("  read-only: true\n");
+        auto cm = catalog.config("    read-only: true\n");
         std::ostringstream out;
         CacheRefreshOptions options;
         options.all = true;
@@ -165,7 +166,7 @@ TEST_CASE("flapi cache refresh: refreshes the selected caches once and exits", "
     }
 }
 
-TEST_CASE("ducklake.read-only serves another process's cache and cannot change it", "[ducklake][read_only]") {
+TEST_CASE("cache.ducklake.read-only serves another process's cache and cannot change it", "[ducklake][read_only]") {
     SharedCatalog catalog("flapi_ducklake_reader");
     auto db = flapi::test::SharedDatabaseManager();
     db->reset();
@@ -180,7 +181,7 @@ TEST_CASE("ducklake.read-only serves another process's cache and cannot change i
         db->reset();
     }
 
-    auto reader = catalog.config("  read-only: true\n  warmup: always\n");
+    auto reader = catalog.config("    read-only: true\n  warmup: always\n");
     REQUIRE(reader->getDuckLakeConfig().read_only);
 
     SECTION("read-only forces warm-up off whatever else is configured") {
@@ -214,13 +215,13 @@ TEST_CASE("ducklake.read-only serves another process's cache and cannot change i
     }
 
     SECTION("the heartbeat does no cache maintenance on a reader") {
-        REQUIRE_FALSE(HeartbeatWorker::ShouldRunCacheMaintenance(reader->getDuckLakeConfig()));
+        REQUIRE_FALSE(HeartbeatWorker::ShouldRunCacheMaintenance(reader->getGlobalCacheConfig()));
         auto writer = catalog.config("  scheduler:\n    enabled: true\n");
-        REQUIRE(HeartbeatWorker::ShouldRunCacheMaintenance(writer->getDuckLakeConfig()));
+        REQUIRE(HeartbeatWorker::ShouldRunCacheMaintenance(writer->getGlobalCacheConfig()));
     }
 }
 
-TEST_CASE("ducklake.read-only defaults to false", "[ducklake][read_only]") {
+TEST_CASE("cache.ducklake.read-only defaults to false", "[ducklake][read_only]") {
     SharedCatalog catalog("flapi_ducklake_rw_default");
     REQUIRE_FALSE(catalog.config("")->getDuckLakeConfig().read_only);
 }

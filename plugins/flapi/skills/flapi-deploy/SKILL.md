@@ -19,7 +19,7 @@ user-invocable: false
 ## Critical gotchas
 
 - **In a packed binary, `./data/...` is NOT the bundle.** Relative paths (in `properties`,
-  in `init`, and in `ducklake.metadata-path` / `data-path`) resolve against the **working
+  in `init`, and in `cache.ducklake.metadata-path` / `data-path`) resolve against the **working
   directory** at runtime. To read a bundled file, write `embed://data/file.parquet`
   (`read_parquet`, `read_csv` and `read_json` work). A SQLite file cannot be served from the
   bundle (`ATTACH 'embed://...'` fails with `unable to open database file`).
@@ -66,10 +66,10 @@ user-invocable: false
   one schedule after the newest snapshot. A shipped catalog older than its schedule is
   therefore refreshed at the first scan after **every** cold start. On a writer server
   that an external job refreshes (or on scale-to-zero), set
-  `ducklake.scheduler.enabled: false`. Read-only replicas switch it off themselves.
+  `cache.scheduler.enabled: false`. Read-only replicas switch it off themselves.
 - **A prebuilt DuckLake catalog stores an absolute `data_path`.** Moved to another
   directory or image path it fails to attach (`DATA_PATH parameter ... does not match
-  existing data path in the catalog`) unless `ducklake.override-data-path: true`.
+  existing data path in the catalog`) unless `cache.ducklake.override-data-path: true`.
 
 ## Self-packaging (one binary, `scp` deploy)
 
@@ -114,11 +114,12 @@ connections:
   customers:
     properties:
       path: embed://data/customers.parquet       # read from the bundle
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: /var/lib/flapi/cache.ducklake   # absolute: relative = runtime cwd
-  data-path: /var/lib/flapi/cache_data
+cache:
+  backend: ducklake
+  ducklake:
+    alias: cache
+    metadata-path: /var/lib/flapi/cache.ducklake   # absolute: relative = runtime cwd
+    data-path: /var/lib/flapi/cache_data
 ```
 
 `./api --validate-config` validates the bundled config (no file paths needed).
@@ -222,7 +223,7 @@ Avoid loading data on the boot path. Pick one pattern:
 
 | Data | Pattern |
 |---|---|
-| Small, changes rarely | per-instance cache, `ducklake.warmup: if-empty` on a persistent path, or `always` if a load takes seconds |
+| Small, changes rarely | per-instance cache, `cache.warmup: if-empty` on a persistent path, or `always` if a load takes seconds |
 | Batch-exported Parquet | no `cache:`; read the files in place from a mounted, **versioned** prefix (never overwrite files in place) |
 | Needs snapshots / merge | shared DuckLake catalog: one writer job, read-only replicas |
 
@@ -239,7 +240,7 @@ flapi cache refresh -c flapi.yaml --endpoint /orders --full   # DROP + rebuild, 
 
 If a running server holds the catalog (local DuckDB file), the job exits 1 with an
 `error` saying the DuckLake catalog lock is held and to refresh through the server
-(`flapii cache refresh <path>`). The job also runs a due `ducklake.compaction`.
+(`flapii cache refresh <path>`). The job also runs a due `cache.ducklake.compaction`.
 
 Replica (the catalog must already exist, or startup fails):
 
@@ -249,12 +250,13 @@ project-name: orders-replica
 project-description: Read-only replica of a shared DuckLake catalog
 template:
   path: ./sqls
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: ./cache.ducklake        # shared catalog, e.g. postgres:dbname=flapi host=10.0.0.5
-  data-path: ./cache_data                # e.g. gs://my-api-data/cache/
-  read-only: true                        # no warm-up/refresh/retention/compaction; mutations -> 409
+cache:
+  backend: ducklake
+  ducklake:
+    alias: cache
+    metadata-path: ./cache.ducklake        # shared catalog, e.g. postgres:dbname=flapi host=10.0.0.5
+    data-path: ./cache_data                # e.g. gs://my-api-data/cache/
+    read-only: true                        # no warm-up/refresh/retention/compaction; mutations -> 409
 ```
 
 On a replica, `POST /api/v1/_config/endpoints/{slug}/cache/refresh` (and every other cache
@@ -380,7 +382,7 @@ and audit logs are covered in `flapi-operate`.
    public network.
 4. Choose a cache strategy for the target. Use `if-empty`/`never` with a prebuilt catalog
    for scale-to-zero (`override-data-path: true` if the catalog moved). Replicas use
-   `ducklake.read-only: true`. The scheduler is on by default; turn it off on a writer
+   `cache.ducklake.read-only: true`. The scheduler is on by default; turn it off on a writer
    server an external job refreshes, and on scale-to-zero (`flapi-cache-design`).
 5. Build the artifact: `flapi pack --in . --out api --with-extensions`, or an image `FROM
    ghcr.io/datazoode/flapi:v26.10.31-runtime`, or `pip install flapi-io==26.10.31`.

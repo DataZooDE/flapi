@@ -29,18 +29,19 @@ duckdb:
 
 # DuckLake configuration for testing
 # Paths use environment variables for test isolation (set by conftest.py)
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: {{env.FLAPI_TEST_DUCKLAKE_METADATA}}
-  data-path: {{env.FLAPI_TEST_DUCKLAKE_DATA}}
-  retention:
-    keep-last-snapshots: 3
-    max-snapshot-age: 1d
-  compaction:
-    enabled: false  # Disable for tests
+cache:
+  backend: ducklake
   scheduler:
     enabled: false  # Disable for tests
+  ducklake:
+    alias: cache
+    metadata-path: {{env.FLAPI_TEST_DUCKLAKE_METADATA}}
+    data-path: {{env.FLAPI_TEST_DUCKLAKE_DATA}}
+    retention:
+      keep-last-snapshots: 3
+      max-snapshot-age: 1d
+    compaction:
+      enabled: false  # Disable for tests
 
 # Enable MCP for comprehensive testing
 mcp:

@@ -84,7 +84,7 @@ cache:
   cursor:
     column: updated_at         # Change tracking column
     type: timestamp
-  retention:                   # replaces ducklake.retention for this cache (no merge)
+  retention:                   # replaces cache.ducklake.retention for this cache (no merge)
     keep-last-snapshots: 10    # Max snapshots to keep
     max-snapshot-age: "7d"     # Max age of snapshots
   invalidate-on-write: true    # Refresh synchronously before a write's response
@@ -92,24 +92,25 @@ cache:
   template-file: customers_cache.sql  # The populate SQL
 ```
 
-### Global DuckLake Config
+### Global Cache Config
 
 ```yaml
-ducklake:
-  enabled: true
-  alias: cache                 # Database alias
-  metadata-path: ./cache/metadata
-  data-path: ./cache/data
-  retention:                   # default for caches without their own retention
-    keep-last-snapshots: 100
-    max-snapshot-age: "30d"
-  compaction:
-    enabled: true
-    schedule: "24h"            # interval, or @hourly / @daily / @midnight / @weekly
-    delete-threshold: 0.05     # ~ refreshes between compactions x delta share (DuckLake default 0.95)
+cache:
+  backend: ducklake
   scheduler:
     enabled: true              # the default; false opts out (startup warns)
     scan-interval: "1m"        # default: min(heartbeat.worker-interval, shortest cache.schedule)
+  ducklake:
+    alias: cache                 # Database alias
+    metadata-path: ./cache/metadata
+    data-path: ./cache/data
+    retention:                   # default for caches without their own retention
+      keep-last-snapshots: 100
+      max-snapshot-age: "30d"
+    compaction:
+      enabled: true
+      schedule: "24h"            # interval, or @hourly / @daily / @midnight / @weekly
+      delete-threshold: 0.05     # ~ refreshes between compactions x delta share (DuckLake default 0.95)
 ```
 
 An invalid `compaction.schedule` or `scheduler.scan-interval` stops startup, as
@@ -211,16 +212,16 @@ WHEN NOT MATCHED THEN INSERT *
 `HeartbeatWorker` (src/heartbeat_worker.cpp) runs background cache refresh.
 It runs two cadences on one thread: endpoint heartbeats every
 `heartbeat.worker-interval` (default 60 s), and cache schedules every scan
-interval (`ducklake.scheduler.scan-interval`, default
+interval (`cache.scheduler.scan-interval`, default
 `min(worker-interval, shortest cache.schedule)`, floor 1 s). The scheduler is
-on unless `ducklake.scheduler.enabled: false`. Startup logs `Cache scheduler on:
+on unless `cache.scheduler.enabled: false`. Startup logs `Cache scheduler on:
 N scheduled cache(s), checked every X s` and warns for any schedule shorter than
 the scan interval. Endpoints that share a cache table share one schedule.
 
 There is no refresh at boot: a cache is due one `schedule` after its last real
 refresh, which is this run's warm-up, else the table's newest snapshot, else
 process start. Refreshes through the config service count. Compaction
-(`ducklake.compaction`, enabled + schedule) runs once per catalog when due
+(`cache.ducklake.compaction`, enabled + schedule) runs once per catalog when due
 (`merge_adjacent_files`, `rewrite_data_files`, cleanup), writes an audit row with
 `sync_type` `compaction`, and its due time survives restarts.
 
@@ -363,7 +364,7 @@ SELECT * FROM cache.customers_cache VERSION AS OF 5;
 ### Snapshot Pruning
 
 After a refresh (and on `cache/gc`), the cache's retention, or
-`ducklake.retention` when the cache has none, expires old snapshots, then
+`cache.ducklake.retention` when the cache has none, expires old snapshots, then
 `ducklake_cleanup_old_files(<catalog>, cleanup_all => true)` deletes the
 unreferenced files, so disk space is reclaimed. The audit log is bounded too:
 the newest 1000 `sync_events` rows per cache table are kept, and audit
@@ -579,8 +580,8 @@ On a read-only replica the `cache_not_built` message says the writer has not bui
 the cache yet (`CacheReadiness::replica`), not "warm-up skipped".
 
 The warm-up mode for an endpoint is resolved by
-`ConfigManager::getEffectiveCacheWarmupMode`. The order is: `ducklake.read-only`,
-then the CLI/env override, then `cache.warmup`, then `ducklake.warmup`.
+`ConfigManager::getEffectiveCacheWarmupMode`. The order is: `cache.ducklake.read-only`,
+then the CLI/env override, then the endpoint's `cache.warmup`, then the top-level `cache.warmup`.
 "Table exists" is a lookup in `duckdb_tables()` for the catalog alias, so on a
 `:memory:` database `if-empty` behaves like `always`.
 
@@ -601,7 +602,7 @@ logged only once the ATTACH succeeded. A missing
 local metadata directory or `data-path` is created first
 (`PrepareDuckLakeDirectories`). A replica refuses to start without them. On SIGTERM a server interrupts running populate scripts and
 refuses new refreshes.
-Replicas set `ducklake.read-only: true`. The catalog is then attached
+Replicas set `cache.ducklake.read-only: true`. The catalog is then attached
 `READ_ONLY`, `HeartbeatWorker::ShouldRunCacheMaintenance` returns false (no
 scheduled refresh, retention or compaction). `CacheConfigHandler` answers
 `409 read_only_cache` to refresh, cache config update, GC, cache template

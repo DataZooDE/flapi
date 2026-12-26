@@ -92,8 +92,8 @@ ORDER BY ProductName
 # List all products
 curl http://localhost:8080/northwind/products/
 
-# Filter by name
-curl "http://localhost:8080/northwind/products/?product_name=chai"
+# Filter by name (LIKE is case-sensitive)
+curl "http://localhost:8080/northwind/products/?product_name=Chai"
 
 # Get single product
 curl http://localhost:8080/northwind/products/1
@@ -334,7 +334,7 @@ curl -N -H "Accept: text/event-stream" http://localhost:8080/mcp
 curl -X POST http://localhost:8080/api/v1/_config/endpoints/reload-file \
   -H "X-Config-Token: dev-secret" \
   -H "Content-Type: application/json" \
-  -d '{"file": "northwind/products-catalog-mcp.yaml"}'
+  -d '{"file": "sqls/northwind/products-catalog-mcp.yaml"}'
 # (or with the CLI: `flapii --base-url http://localhost:8080 --config-service-token dev-secret endpoints reload --file examples/sqls/northwind/products-catalog-mcp.yaml`)
 ```
 
@@ -385,17 +385,18 @@ cache:
 ### DuckLake in flapi.yaml
 
 ```yaml
-ducklake:
-  enabled: true
-  alias: cache                    # Access as cache.schema.table
-  metadata-path: ./data/cache.ducklake
-  data-path: ./data/cache
-  retention:
-    keep-last-snapshots: 10
-    max-snapshot-age: 30d
+cache:
+  backend: ducklake
   scheduler:
     enabled: true                 # the default
     scan-interval: 5m             # Check for refresh every 5 minutes
+  ducklake:
+    alias: cache                    # Access as cache.schema.table
+    metadata-path: ./data/cache.ducklake
+    data-path: ./data/cache
+    retention:
+      keep-last-snapshots: 10
+      max-snapshot-age: 30d
 ```
 
 **Note:** The publicis example requires BigQuery access. The pattern works the same with any data source.
@@ -526,7 +527,7 @@ To activate these examples, rename the file (remove `.inactive`) and ensure the 
 |---------|---------|
 | `connections` | Define data sources (databases, files, APIs) |
 | `duckdb` | DuckDB engine settings (memory, threads) |
-| `ducklake` | Cache configuration and scheduling |
+| `cache` | Where endpoint caches are stored, warm-up and scheduling |
 | `mcp` | MCP server settings |
 | `template.path` | Where to find endpoint configs |
 

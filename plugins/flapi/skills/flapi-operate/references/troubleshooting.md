@@ -181,7 +181,7 @@ Run it in the foreground and read the last `[ERROR]` lines. `flapi -c flapi.yaml
 |---|---|---|
 | `environment variable DB_PASSWORD referenced as {{env.NAME}} but not whitelisted` | `{{env.X}}` not matched by `template.environment-whitelist` | Add a regex such as `'^DB_.*'` |
 | `Failed to parse YAML: ... yaml-cpp: error at line 2, column 18: illegal map value` (with the file name) | YAML syntax / indentation | Fix that file |
-| `Invalid compaction schedule '0 3 * * *'` | Cron in `ducklake.compaction.schedule` | An interval (`1d`) or `@hourly`/`@daily`/`@midnight`/`@weekly` |
+| `Invalid compaction schedule '0 3 * * *'` | Cron in `cache.ducklake.compaction.schedule` | An interval (`1d`) or `@hourly`/`@daily`/`@midnight`/`@weekly` |
 | `heartbeat.worker-interval must be a positive number of seconds` / `Invalid scheduler scan-interval` | `0`, negative or unparseable | A positive value (`60`, `30s`) |
 | `'issuer-url' (...{tenant}...) still contains the {tenant} placeholder. Set tenant-id` | OIDC preset without `tenant-id` / `realm` / `domain` | Add the key the message names |
 | `has a description that failed strict validation (mcp.strict-descriptions is true)` | Description scanner | Rephrase the description (`flapi-mcp`) |
@@ -193,7 +193,7 @@ Run it in the foreground and read the last `[ERROR]` lines. `flapi -c flapi.yaml
 | `OIDC error: JWT signature is not canonical base64url` | The client re-encoded the token (padding `=`, `+`/`/`) | Send the token exactly as the IdP issued it |
 | `IO Error: Extension ".../nosuchext.duckdb_extension" not found` | `LOAD` of an extension that is not installed / offline | `INSTALL` it in `init`, or `flapi extensions install -c flapi.yaml` at build time |
 | `Failed to attach DuckLake catalog: another process holds the lock on the DuckDB-file catalog ...` (raw: `Conflicting lock is held in .../flapi (PID n)`) | Another flAPI process (a writer, a replica, or `flapi cache refresh`) holds the DuckDB-file catalog | Stop it (`ps -p n`), or give each process its own `metadata-path`; a writer with replicas needs a Postgres/SQLite/MySQL catalog |
-| `Failed to attach DuckLake catalog: directory ... does not exist (ducklake.read-only: ...)` | Replica started before the catalog exists | Start the writer first, or fix `metadata-path` / `data-path` (a writer creates them) |
+| `Failed to attach DuckLake catalog: directory ... does not exist (cache.ducklake.read-only: ...)` | Replica started before the catalog exists | Start the writer first, or fix `metadata-path` / `data-path` (a writer creates them) |
 | `Cannot list endpoint files under s3://... : listing failed (...) and the manifest ... could not be read` | A remote `template.path` (bucket or http dir): empty/missing prefix, bad credentials, or an http dir with no `manifest.txt` | Check the quoted listing error (403 = credentials: `AWS_*`, `GCS_ACCESS_KEY_ID`/`GCS_SECRET_ACCESS_KEY` for gs://, `AZURE_STORAGE_*` for az://); for plain http(s) add `manifest.txt` (one endpoint YAML per line) |
 | `Bootstrap DuckDB: \`LOAD httpfs\` failed` | Remote `--config`/`template.path` on a host without httpfs (offline) | Pre-install httpfs into `FLAPI_EXTENSION_DIRECTORY` and set `FLAPI_EXTENSIONS_OFFLINE=1` |
 | `the server could not start: bind: Address already in use` | Port taken | `-p <port>` / `FLAPI_PORT`, or stop the other process |

@@ -66,11 +66,12 @@ project-description: Warm-up mode test
 http-port: 8080
 template:
   path: ./sqls
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: ./cache.ducklake
-  data-path: ./cache_data
+cache:
+  backend: ducklake
+  ducklake:
+    alias: cache
+    metadata-path: ./cache.ducklake
+    data-path: ./cache_data
 )" + warmup_line + R"(
 connections:
   test:
@@ -112,16 +113,16 @@ TEST_CASE("Cache warm-up mode strings parse and print", "[cache_manager][warmup_
     REQUIRE(CacheWarmupModeToString(CacheWarmupMode::IfEmpty) == "if-empty");
 }
 
-TEST_CASE("ducklake.warmup defaults to always and is parsed", "[config_manager][warmup_mode]") {
+TEST_CASE("cache.warmup defaults to always and is parsed", "[config_manager][warmup_mode]") {
     SECTION("default") {
         TempTestConfig temp(configWithWarmup(""), "warmup_default");
         auto cm = temp.createConfigManager();
-        REQUIRE(cm->getDuckLakeConfig().warmup == CacheWarmupMode::Always);
+        REQUIRE(cm->getGlobalCacheConfig().warmup == CacheWarmupMode::Always);
     }
     SECTION("if-empty") {
         TempTestConfig temp(configWithWarmup("  warmup: if-empty\n"), "warmup_ifempty");
         auto cm = temp.createConfigManager();
-        REQUIRE(cm->getDuckLakeConfig().warmup == CacheWarmupMode::IfEmpty);
+        REQUIRE(cm->getGlobalCacheConfig().warmup == CacheWarmupMode::IfEmpty);
     }
     SECTION("an unknown value is refused at load") {
         TempTestConfig temp(configWithWarmup("  warmup: sometimes\n"), "warmup_invalid");

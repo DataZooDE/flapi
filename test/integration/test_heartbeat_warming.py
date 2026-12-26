@@ -123,9 +123,9 @@ class _Server:
                 f"http-port: {self.port}\n"
                 "template:\n  path: ./sqls\n"
                 "duckdb:\n  access_mode: READ_WRITE\n"
-                "ducklake:\n  enabled: true\n  alias: cache\n"
-                f"  metadata-path: {os.path.join(self.tmp, 'meta.ducklake')}\n"
-                f"  data-path: {os.path.join(self.tmp, 'data')}\n"
+                "cache:\n  backend: ducklake\n  ducklake:\n    alias: cache\n"
+                f"    metadata-path: {os.path.join(self.tmp, 'meta.ducklake')}\n"
+                f"    data-path: {os.path.join(self.tmp, 'data')}\n"
                 "connections:\n  inmem:\n    properties:\n      database: ':memory:'\n"
                 # worker-interval is an INTEGER number of seconds, not a duration.
                 "heartbeat:\n  enabled: true\n  worker-interval: 1\n")

@@ -131,7 +131,7 @@ only then sends the token: `GET /doc.yaml` (no token) must name this
 directory. Otherwise it says which URL it found and sends nothing there. It
 does not reload into a server that cannot take the edit either: a server
 running from a packed bundle (`flapi pack`; edits on disk cannot reach it), or
-one started before `flapi.yaml` changed when the `ducklake`, `auth` or `mcp`
+one started before `flapi.yaml` changed when the `cache`, `auth` or `mcp`
 settings it reports differ from the file ("restart the server first").
 
 After a shell command that deletes an endpoint YAML in `template.path` (`rm`,

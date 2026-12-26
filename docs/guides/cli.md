@@ -56,7 +56,7 @@ It exits `0` on success, `2` on a permission error, `3` on an invalid project
 name, and `1` on anything else.
 
 To show the cache commands later, give the project a DuckLake catalog and one
-cached endpoint. Add the `ducklake:` block to `demo/flapi.yaml`, which then
+cached endpoint. Add the `cache:` block to `demo/flapi.yaml`, which then
 reads:
 
 <!-- flapi: config group=demo -->
@@ -75,11 +75,12 @@ connections:
     properties:
       path: './data/sample.csv'
 
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: ./cache.ducklake
-  data-path: ./cache_data
+cache:
+  backend: ducklake
+  ducklake:
+    alias: cache
+    metadata-path: ./cache.ducklake
+    data-path: ./cache_data
 ```
 
 Then add three files to `demo/sqls/`: the endpoint, the SQL that serves it, and
@@ -516,7 +517,7 @@ flapii cache gc /sample-cached
 
 ```json
 {
-  "message": "no retention policy configured; nothing expired (set cache.retention or ducklake.retention)",
+  "message": "no retention policy configured; nothing expired (set the endpoint's cache.retention or cache.ducklake.retention in flapi.yaml)",
   "status": "no_policy",
   "expired_snapshots": 0,
   "files_deleted": 0,

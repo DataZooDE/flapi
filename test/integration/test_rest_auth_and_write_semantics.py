@@ -68,12 +68,13 @@ connections:
       CREATE TABLE IF NOT EXISTS app.items (id INTEGER PRIMARY KEY, name VARCHAR);
     properties:
       missing: ./data/does-not-exist.parquet
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: ./cache.ducklake
-  data-path: ./cache_data
+cache:
+  backend: ducklake
   warmup: never
+  ducklake:
+    alias: cache
+    metadata-path: ./cache.ducklake
+    data-path: ./cache_data
 rate_limit:
   enabled: false
 cors:

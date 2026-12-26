@@ -140,7 +140,7 @@ void DatabaseManager::closeDatabaseLocked(bool graceful) {
         const auto& ducklake_config = config_manager->getDuckLakeConfig();
         // Only what was attached: a one-shot refresh that lost the lock race
         // printed "Failed to detach DuckLake catalog ... database not found".
-        if (ducklake_config.enabled && ducklake_attached_) {
+        if (config_manager->usesDuckLake() && ducklake_attached_) {
             const std::string detach = "DETACH " + sql::QuoteIdentifier(ducklake_config.alias) + ";";
             if (run(detach.c_str(), error)) {
                 CROW_LOG_INFO << "Detached DuckLake catalog: " << ducklake_config.alias;
@@ -262,7 +262,7 @@ std::optional<std::string> DatabaseManager::PrepareDuckLakeDirectories(const Duc
         }
         if (ducklake.read_only) {
             return "directory " + RedactConnectionSecrets(dir.string()) +
-                   " does not exist (ducklake.read-only: a replica does not create the catalog; "
+                   " does not exist (cache.ducklake.read-only: a replica does not create the catalog; "
                    "start the writer first or fix metadata-path/data-path)";
         }
         fs::create_directories(dir, ec);
@@ -458,7 +458,7 @@ void DatabaseManager::initializeOpenDatabaseLocked(std::shared_ptr<ConfigManager
     this->config_manager = config_manager;
 
     const auto& ducklake_config = config_manager->getDuckLakeConfig();
-    if (ducklake_config.enabled) {
+    if (config_manager->usesDuckLake()) {
         CROW_LOG_INFO << "Attaching DuckLake catalog at alias '" << ducklake_config.alias << "'";
         std::string attach_stmt = "ATTACH 'ducklake:" + sql::EscapeSqlLiteral(ducklake_config.metadata_path) + "' AS " +
                                   sql::QuoteIdentifier(ducklake_config.alias) + " (DATA_PATH '" +
@@ -685,7 +685,7 @@ DatabaseManager::ExternalAccessAllowList DatabaseManager::ComputeExternalAccessA
     }
 
     const auto& ducklake = config.getDuckLakeConfig();
-    if (ducklake.enabled && IsPlainPath(ducklake.data_path)) {
+    if (config.usesDuckLake() && IsPlainPath(ducklake.data_path)) {
         add_directory(ducklake.data_path);
     }
     // The DuckLake metadata file and the main database are added by DuckDB itself
@@ -737,7 +737,7 @@ DatabaseManager::ExternalAccessAllowList DatabaseManager::ComputeExternalAccessA
 
 std::vector<std::string> DatabaseManager::ComputeExternalAccessPreload(const ConfigManager& config) {
     std::vector<std::string> preload = {"httpfs"};
-    if (config.getDuckLakeConfig().enabled) {
+    if (config.usesDuckLake()) {
         preload.push_back("ducklake");
     }
     // The same places main() looks for az:// when it decides to set up Azure.
@@ -1097,7 +1097,7 @@ void DatabaseManager::createAndInitializeDuckDBConfig(std::shared_ptr<ConfigMana
         // Could not convert string 'analytics' to INT64") - every cache build
         // and every audit event. Applied per flapi connection instead, so
         // endpoint and cache templates still see the configured order.
-        if (key == "default_order" && config_manager->getDuckLakeConfig().enabled) {
+        if (key == "default_order" && config_manager->usesDuckLake()) {
             session_default_order_ = value;
             continue;
         }
