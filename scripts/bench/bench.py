@@ -2,7 +2,12 @@
 """Black-box benchmark of a flapi binary: latency, throughput, startup and memory.
 
     scripts/bench/bench.py --binary build/release/flapi --out /tmp/new.json [--quick]
+    scripts/bench/bench.py --binary build/release/flapi --out /tmp/c.json --cache ducklake
     scripts/bench/compare.py old.json new.json        # exits 1 past a threshold
+
+`--cache` measures cached endpoints instead: reads from a full-refresh cache at rest and while it is
+being rebuilt, and how long full and merge refreshes take. The project is written in the dialect the
+binary understands, so a released binary and the current one can be compared.
 
 Pure standard library, real HTTP against a real server. Run one benchmark at a time
 on an idle machine; the harness takes the median of --runs runs per scenario.
@@ -16,13 +21,20 @@ import signal
 import socket
 import statistics
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "test" / "integration"))
+from cache_dialect import cache_block  # noqa: E402
+
 ENDPOINTS = 50
 ROWS = 2_000_000
+CACHE_ROWS = 1_000_000
+MERGE_ROWS = 20_000         # rows each merge refresh changes
+TOKEN = "bench-token"
 
 
 def free_port():
@@ -73,6 +85,105 @@ def write_project(root: Path, endpoints: int, with_init: bool):
         (root / "sqls" / f"{name}.sql").write_text(sql)
 
 
+TARGET = "{{cache.catalog}}.{{cache.schema}}.{{cache.table}}"
+CACHED_READS = {
+    "cached_scan": "SELECT grp, count(*) AS c, avg(val) AS a FROM %s WHERE grp < 50 GROUP BY grp ORDER BY grp",
+    "cached_paged": "SELECT id, name, val FROM %s WHERE grp = 7 ORDER BY id",
+    "cached_point": "SELECT id, name, val FROM %s WHERE id = 123456",
+}
+
+
+def write_cache_project(root: Path, binary, backend, db_path):
+    """Three reads of one full-refresh cache of CACHE_ROWS rows, and one merge cache."""
+    ducklake = {"alias": "cache", "metadata-path": "./cache.ducklake", "data-path": "./cache_data"}
+    db = f"duckdb:\n  db_path: '{db_path}'\n" if db_path else ""
+    (root / "flapi.yaml").write_text(
+        "project-name: bench\ntemplate:\n  path: ./sqls\n"
+        "connections:\n  big:\n    properties:\n      path: ./data/big.parquet\n"
+        + db + "log-level: warning\n"
+        + cache_block(binary, backend, warmup="never", ducklake=ducklake if backend == "ducklake" else None))
+    for old in (root / "sqls").iterdir():
+        old.unlink()
+    source = f"SELECT id, grp, val, name FROM read_parquet('{{{{{{ conn.path }}}}}}') WHERE id < {CACHE_ROWS}"
+    (root / "sqls" / "full_cache.sql").write_text(f"CREATE OR REPLACE TABLE {TARGET} AS\n{source}\n")
+    # Every refresh rewrites the same MERGE_ROWS rows with a new value, as an upstream update would.
+    (root / "sqls" / "merge_cache.sql").write_text(
+        "{{^cache.previousSnapshotTimestamp}}\n"
+        f"CREATE OR REPLACE TABLE {TARGET} AS {source};\n"
+        "{{/cache.previousSnapshotTimestamp}}\n{{#cache.previousSnapshotTimestamp}}\n"
+        f"MERGE INTO {TARGET} AS t USING (SELECT id, grp, (random() * 1000)::BIGINT AS val, name "
+        f"FROM ({source}) WHERE id < {MERGE_ROWS}) AS s ON t.id = s.id\n"
+        "WHEN MATCHED THEN UPDATE SET val = s.val;\n{{/cache.previousSnapshotTimestamp}}\n")
+    cache = "cache:\n  enabled: true\n  table: {t}\n  template-file: {f}\n"
+    for name, sql in CACHED_READS.items():
+        (root / "sqls" / f"{name}.yaml").write_text(
+            f"url-path: /{name}\nmethod: GET\ntemplate-source: {name}.sql\nconnection: [big]\n"
+            + cache.format(t=name, f="full_cache.sql"))
+        (root / "sqls" / f"{name}.sql").write_text(sql % TARGET)
+    (root / "sqls" / "merged.yaml").write_text(
+        "url-path: /merged\nmethod: GET\ntemplate-source: merged.sql\nconnection: [big]\n"
+        + cache.format(t="merged", f="merge_cache.sql")
+        + "  primary-key: [id]\n  cursor:\n    column: id\n    type: bigint\n")
+    (root / "sqls" / "merged.sql").write_text(f"SELECT id, val FROM {TARGET} WHERE id = 7")
+
+
+def refresh_ms(port, slug):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=300)
+    t = time.perf_counter()
+    c.request("POST", f"/api/v1/_config/endpoints/-{slug}/cache/refresh",
+              headers={"Authorization": f"Bearer {TOKEN}", "Content-Length": "0"})
+    r = c.getresponse()
+    body = r.read()
+    if r.status != 200:
+        raise SystemExit(f"refresh of {slug}: {r.status} {body[:500]!r}")
+    return (time.perf_counter() - t) * 1000
+
+
+def disk_bytes(root: Path):
+    """The cache on disk: DuckLake catalog and data files, or the database file."""
+    skip = {root / "data", root / "sqls"}
+    return sum(f.stat().st_size for d in root.iterdir() if d not in skip
+               for f in ([d] if d.is_file() else d.rglob("*")) if f.is_file())
+
+
+def bench_cache(binary, work, backend, db_path, runs, secs, refreshes):
+    result = {"cache": backend, "db_path": db_path, "scenarios": {}, "refresh_ms": {}}
+    write_cache_project(work, binary, backend, db_path)
+    port = free_port()
+    proc, _ = start(binary, work, port, config_service=True)
+    PID[0] = proc.pid
+    try:
+        for name in (*CACHED_READS, "merged"):
+            result["refresh_ms"][f"first_{name}"] = refresh_ms(port, name)
+        for name in CACHED_READS:
+            load(port, f"/{name}", 1, 1)
+            for conc in (1, 8, 64):
+                result["scenarios"][f"{name}@{conc}"] = median_of(
+                    [load(port, f"/{name}", conc, secs) for _ in range(runs)])
+        for slug, key in (("cached_paged", "full"), ("merged", "merge")):
+            took = [refresh_ms(port, slug) for _ in range(refreshes)]
+            result["refresh_ms"][key] = statistics.median(took)
+        # Reads while the same table is rebuilt over and over.
+        done, took = threading.Event(), []
+
+        def rebuild():
+            while not done.is_set():
+                took.append(refresh_ms(port, "cached_paged"))
+
+        t = threading.Thread(target=rebuild)
+        t.start()
+        result["scenarios"]["cached_paged_during_refresh@8"] = load(port, "/cached_paged", 8, secs * runs)
+        done.set()
+        t.join()
+        result["refresh_ms"]["full_under_load"] = statistics.median(took)
+        time.sleep(2)
+        result["after_load"] = proc_info(proc.pid)
+        result["disk_bytes"] = disk_bytes(work)
+    finally:
+        stop(proc)
+    return result
+
+
 def rss_kb(pid):
     try:
         for line in Path(f"/proc/{pid}/status").read_text().splitlines():
@@ -96,10 +207,11 @@ def proc_info(pid):
     return info
 
 
-def start(binary, root, port):
+def start(binary, root, port, config_service=False):
     env = dict(os.environ, FLAPI_EXTENSION_DIRECTORY=os.environ.get("FLAPI_EXTENSION_DIRECTORY", str(Path.home() / ".duckdb/extensions")))
     t0 = time.time()
-    proc = subprocess.Popen([binary, "-c", str(root / "flapi.yaml"), "--port", str(port)],
+    extra = ["--config-service", "--config-service-token", TOKEN] if config_service else []
+    proc = subprocess.Popen([binary, "-c", str(root / "flapi.yaml"), "--port", str(port), *extra],
                             cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
     deadline = t0 + 300
     while time.time() < deadline:
@@ -189,6 +301,9 @@ def main():
     ap.add_argument("--quick", action="store_true")
     ap.add_argument("--runs", type=int, default=3)
     ap.add_argument("--seconds", type=float, default=5)
+    ap.add_argument("--cache", choices=["ducklake", "native"], help="measure cached endpoints on this backend")
+    ap.add_argument("--db-path", default="./bench.db", help="duckdb.db_path with --cache ('' = the binary's default)")
+    ap.add_argument("--refreshes", type=int, default=15)
     a = ap.parse_args()
     runs, secs = (1, 2) if a.quick else (a.runs, a.seconds)
     binary = str(Path(a.binary).resolve())
@@ -202,6 +317,10 @@ def main():
         stop(proc)
         shutil.rmtree(work / "bench.db", ignore_errors=True)
         (work / "bench.db").unlink(missing_ok=True)
+        if a.cache:
+            result = {"binary": binary, "rows": CACHE_ROWS,
+                      **bench_cache(binary, work, a.cache, a.db_path, runs, secs, 3 if a.quick else a.refreshes)}
+            return report(a.out, result)
         write_project(work, ENDPOINTS, False)
 
         startups, idle = [], []
@@ -230,10 +349,14 @@ def main():
         stop(proc)
     finally:
         shutil.rmtree(work, ignore_errors=True)
-    Path(a.out).write_text(json.dumps(result, indent=2))
+    report(a.out, result)
+
+
+def report(out, result):
+    Path(out).write_text(json.dumps(result, indent=2))
     print(json.dumps({k: v for k, v in result.items() if k != "scenarios"}, indent=2))
     for k, v in result["scenarios"].items():
-        print(f"{k:12s} rps={v['rps']:9.1f} p50={v['p50_ms']:.2f} p95={v['p95_ms']:.2f} p99={v['p99_ms']:.2f} err={v['errors']:.0f} peak_rss={v['peak_rss_kb']/1024:.0f}MB")
+        print(f"{k:30s} rps={v['rps']:9.1f} p50={v['p50_ms']:.2f} p95={v['p95_ms']:.2f} p99={v['p99_ms']:.2f} err={v['errors']:.0f} peak_rss={v['peak_rss_kb']/1024:.0f}MB")
 
 
 if __name__ == "__main__":
