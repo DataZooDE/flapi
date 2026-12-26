@@ -15,6 +15,14 @@ from otel_helpers import flapi_binary, free_port
 
 TOKEN = "integration-config-token"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
+FLAPII_JS = pathlib.Path(__file__).resolve().parents[2] / "cli" / "dist" / "index.js"
+
+
+def flapii_command():
+    """The flapii CLI: FLAPII_BIN (a binary or a .js bundle), else cli/dist."""
+    path = pathlib.Path(os.environ.get("FLAPII_BIN") or FLAPII_JS)
+    assert path.exists(), f"no flapii at {path}: set FLAPII_BIN, or run `npm ci && npm run build` in cli/"
+    return ["node", str(path)] if path.suffix == ".js" else [str(path)]
 
 
 class FlapiProcess:
@@ -80,6 +88,14 @@ class FlapiProcess:
         result = self.mcp("tools/call", {"name": name, "arguments": arguments or {}}, **kwargs)
         assert not result.get("isError"), f"tool {name}: {result}\n{self.log()[-2000:]}"
         return result
+
+    def flapii(self, *args, expect=0):
+        """One flapii command against this server."""
+        r = subprocess.run([*flapii_command(), *args], capture_output=True, text=True, timeout=120, env={
+            **os.environ, "NO_COLOR": "1", "FLAPI_BASE_URL": self.base, "FLAPI_CONFIG_SERVICE_TOKEN": TOKEN,
+            "DATAZOO_DISABLE_TELEMETRY": "1"})
+        assert r.returncode == expect, f"flapii {args}: {r.returncode}\n{r.stdout}\n{r.stderr}\n{self.log()[-2000:]}"
+        return r
 
     def stop(self, timeout=30):
         """SIGTERM; the exit code, or None if it had to be killed."""
