@@ -2,9 +2,22 @@
 
 | Pattern | Catalog | Writer | Readers |
 |---|---|---|---|
-| Per-instance cache (default) | DuckDB file next to the server | the server itself (warm-up + schedule) | the same server |
-| Prebuilt in CI, baked into the image | DuckDB file in the image | `flapi cache refresh` in the build | servers with `warmup: if-empty` or `never` |
-| Shared catalog, live fleet | Postgres (or another multi-client DuckLake catalog), data on object storage | one job or one server | replicas with `read-only: true` |
+| Per-instance cache (default) | none: native tables in `duckdb.db_path`, else `./flapi_cache.db` | the server itself (warm-up + schedule) | the same server |
+| Prebuilt in CI, baked into the image | DuckLake with a DuckDB-file catalog in the image | `flapi cache refresh` in the build | servers with `warmup: if-empty` or `never` |
+| Shared catalog, live fleet | DuckLake with a Postgres (or another multi-client) catalog, data on object storage | one job or one server | replicas with `read-only: true` |
+
+## Per instance: the native cache file
+
+- `duckdb.db_path: /var/lib/flapi/flapi.db` on a persistent volume keeps the cache over a
+  restart; with `warmup: if-empty` the restart then asks the source for nothing.
+- One process per file. A second one does not start: `Failed to open database <file>: ... A
+  DuckDB file serves one process at a time`. On Kubernetes use one replica with a `Recreate`
+  strategy, or a volume per pod (StatefulSet); N pods mean N refreshes at the source.
+- The default is the directory flapi starts in. That must be writable: with a non-root user
+  or a read-only root filesystem set `db_path` to a volume (else startup stops and says so).
+- Disk: a full refresh writes the new copy before the old one is freed, and flAPI frees old
+  copies once they add up to 16 MB. Plan for twice the largest cache table plus that; the
+  file levels off there.
 
 ## One-shot refresh (no server)
 
@@ -14,18 +27,27 @@ flapi cache refresh -c flapi.yaml --endpoint /orders --endpoint /customers
 flapi cache refresh -c flapi.yaml --endpoint /orders --full   # drop and rebuild
 ```
 
-- Exit `0`: every refresh ok. `1`: a refresh failed, or the catalog could not be
-  attached (e.g. it is locked). `2`: usage (no `--all`/`--endpoint`, unknown
-  endpoint, endpoint without cache, ducklake disabled or read-only).
+- Exit `0`: every refresh ok. `1`: a refresh failed, or the database or catalog could
+  not be opened (e.g. it is locked). `2`: usage (no `--all`/`--endpoint`, unknown
+  endpoint, endpoint without cache, DuckLake `read-only`, native with `db_path:
+  ':memory:'`, whose result would be gone when the command ends).
 - stdout is a JSON summary:
   `{"failed":0,"refreshed":[{"endpoint":"/orders","schema":"cache","table":"orders_cache","status":"ok","rows_affected":830,"duration_ms":412}]}`;
-  `"full": true` with `--full`; a failure has `"status":"failed"` and `"error"`.
+  `"full": true` with `--full`; a failure has `"status":"failed"` and `"error"`. On native
+  `"database"` names the file it wrote: run it in the directory the server starts in, or set
+  an absolute `duckdb.db_path`.
   Endpoints sharing a table are refreshed once.
 - It runs the same populate SQL as the server: incremental templates stay
   incremental, an audit row is written, and a due `cache.ducklake.compaction` runs.
 - `time flapi cache refresh ...` is the simplest end-to-end timing.
 
-## The DuckDB-file catalog lock
+## The native file lock
+
+While a server has the native file open the one-shot exits `1`: `a running flapi has <file>
+open; refresh through the server: flapii cache refresh <path>`. Stop the server first, or
+refresh through it.
+
+## The DuckLake DuckDB-file catalog lock
 
 A DuckDB-file `metadata-path` takes a file lock. Verified on v26.10.31:
 
@@ -45,7 +67,7 @@ So with a file catalog:
 - move the catalog to Postgres (or MySQL / SQLite), which a live writer and
   replicas share.
 
-## Prebuilt cache in CI / for serverless
+## Prebuilt cache in CI / for serverless (DuckLake)
 
 ```bash
 flapi -c flapi.yaml --validate-config
@@ -79,7 +101,7 @@ at the first scheduler scan after startup (verified: 5 s after start with
 `cache.scheduler.enabled: false` (an external job refreshes), or use a schedule
 longer than the catalog's age at deploy time.
 
-## Read-only replicas on a shared catalog
+## Read-only replicas on a shared catalog (DuckLake)
 
 ```yaml
 cache:

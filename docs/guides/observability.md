@@ -61,12 +61,6 @@ connections:
   customers:
     properties:
       path: './data/customers.parquet'
-cache:                      # the cache store, needed by /nation-counts
-  backend: ducklake
-  ducklake:
-    alias: cache
-    metadata-path: ./cache.ducklake
-    data-path: ./cache_data
 log-level: info                # task 1
 log-format: json               # task 1
 tracing:                       # task 3
@@ -279,12 +273,6 @@ connections:
   customers:
     properties:
       path: './data/customers.parquet'
-cache:
-  backend: ducklake
-  ducklake:
-    alias: cache
-    metadata-path: ./cache.ducklake
-    data-path: ./cache_data
 ```
 
 **`sqls/nation-counts.yaml`**, **`sqls/nation-counts.sql`** and the broken
@@ -621,8 +609,8 @@ The health probes write no audit line. Reference:
 ## 6. Cache refresh history
 
 `/health` and `flapii metrics` show the current state. In addition, every cache
-refresh is recorded durably, with its mode, outcome, duration, rows and DuckLake
-snapshot (the table version the refresh produced):
+refresh is recorded durably, with its mode, outcome, duration, rows and, for a
+DuckLake cache, the snapshot it produced (the table's version):
 
 ```bash
 flapii cache audit /nation-counts --output table

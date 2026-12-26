@@ -76,7 +76,7 @@ echo "exit=$?"
 | `{{env.X}}` not in `template.environment-whitelist` | unknown top-level key (log line); `${VAR}` literal | |
 | `url-path` not starting with `/` or containing `//`, no `url-path`/`mcp-*`/`dashboard` | unknown keys inside endpoint files (error with `template.strict-endpoint-keys: true`; opt-out via `template.endpoint-extension-keys`) | |
 | `connection:` naming an undefined connection | security warnings (stderr); `field-type` and other known-inert keys | |
-| missing required validator keys (`allowedValues`/`values`) | | DuckLake / cache SQL |
+| missing required validator keys (`allowedValues`/`values`) | | cache SQL |
 | bad `log-level`, `compaction.schedule`, `scan-interval`, OIDC placeholder | | |
 | empty Basic-auth password from an unset env var | | |
 | Mustache syntax in a template (unclosed `{{#x}}`: `<file>:<line>:<col>`) | | |

@@ -28,7 +28,7 @@ user-invocable: false
   fails. `reason` has the DuckDB text, the log has a critical line with the cause; every
   data and config request answers 503 `database_invalidated`.
 - **`degraded` can be 200 or 503.** 503 when a cache **failed** to build. 200 when a cache is
-  **stale** (a refresh failed, the last snapshot is served) or **unbuilt** (warm-up skipped).
+  **stale** (a refresh failed, the last good data is served) or **unbuilt** (warm-up skipped).
 - **A failed first cache build answers `"error":"cache_build_failed"`** (`Retry-After: 5`).
   The SQL error is in the server log (logged once), in `flapii cache audit <path>` and in the
   answer of a manual `flapii cache refresh <path>`, never in the 503 body.
@@ -44,12 +44,16 @@ user-invocable: false
   `cache_not_built`, `cache_build_failed`) counts as `503_cache` per series and as
   `requests.cache_unavailable`, **not** as `5xx` / `server_errors`; other 503s (busy,
   capacity) and MCP tool failures still count as server errors.
-- **`flapi cache refresh` (the one-shot) cannot run next to a server on the same DuckLake
-  file catalog.** It exits 1 with a JSON `error` saying a running server holds the catalog
-  lock; refresh through that server with `flapii cache refresh <path>`.
+- **`flapi cache refresh` (the one-shot) cannot run next to a server on the same cache file**
+  (`flapi_cache.db` / `duckdb.db_path`, or a DuckLake catalog in a DuckDB file). It exits 1 with
+  a JSON `error` that names the file; refresh through that server with `flapii cache refresh
+  <path>`.
+- **Native caches live in the directory flapi is started from** (`./flapi_cache.db`) unless
+  `duckdb.db_path` is set; startup logs `Endpoint caches are kept in <file>`. A server started
+  elsewhere, or a container without a volume, begins with an empty cache.
 - **`--validate-config` does not create the audit log file and skips opening DuckDB unless
   dashboards or `dashboards.ui-assets-dir` are configured.** Without dashboards, a missing
-  extension, a bad `ATTACH` or a DuckLake lock passes validation and fails at startup; `audit.path`
+  extension, a bad `ATTACH` or a locked database file passes validation and fails at startup; `audit.path`
   is validated without creating directories or files.
 - **`flapii` errors show the server's reason**: a status line such as `✘ [400] Bad Request:
   Cache refresh failed`, followed by the JSON body whose `reason` holds the DuckDB error.
@@ -183,12 +187,6 @@ connections:
       INSTALL sqlite;
       LOAD sqlite;
       ATTACH IF NOT EXISTS './data/northwind.sqlite' AS nw (TYPE sqlite, READ_ONLY);
-cache:
-  backend: ducklake
-  ducklake:
-    alias: cache
-    metadata-path: ./cache.ducklake
-    data-path: ./cache_data
 log-level: info            # debug | info | warning (or warn) | error
 log-format: json           # one JSON object per line, with request_id
 log-http-requests: false   # true (debugging only): one line per DuckDB S3/GCS/HTTP request
@@ -277,11 +275,11 @@ flapii cache refresh /products            # build/refresh now, on the running se
 flapii cache refresh /products --full     # drop the table and rebuild from scratch
 flapii cache audit /products -o table     # refresh history with durations, rows, errors
 flapii cache audit                        # all endpoints
-flapii cache gc /products                 # expire snapshots per retention, delete their files (JSON counts; no_policy without retention)
+flapii cache gc /products                 # DuckLake: expire snapshots per retention, delete their files (JSON counts; no_policy without retention, not_applicable on native)
 flapii cache drop-table old.products_cache  # drop a cache table no endpoint uses (after a schema: change)
-flapii cache compact [/products]          # DuckLake compaction now: whole catalog, or one table
-flapi cache refresh -c flapi.yaml --all   # one-shot job; server must NOT be running on this DuckLake
-flapi cache refresh -c flapi.yaml --endpoint /products   # exit 0 ok, 1 failed or catalog locked, 2 usage
+flapii cache compact [/products]          # DuckLake compaction now: whole catalog, or one table (400 on native)
+flapi cache refresh -c flapi.yaml --all   # one-shot job; no server may have the cache file open
+flapi cache refresh -c flapi.yaml --endpoint /products   # exit 0 ok, 1 failed or file locked, 2 usage
 flapi cache refresh -c flapi.yaml --endpoint /orders --method GET   # only when cached endpoints on the path differ
 flapi -c flapi.yaml --no-cache-warmup     # start without building caches
 flapi -c flapi.yaml --cache-warmup if-empty   # always | if-empty | never (env FLAPI_CACHE_WARMUP)
@@ -307,7 +305,7 @@ Full playbooks (symptom, commands, causes, fix):
 | 429 `Rate limit exceeded` | `curl -i` (`X-RateLimit-*`, `Retry-After`) | `rate-limit.max` per `interval` reached |
 | 500 `{"error":"Internal Server Error",...,"request_id":"req-..."}` | `grep <request_id> server.log` | SQL/template error, missing table, connection |
 | 503 | `curl -s localhost:8080/health` | Cache warming/build failed/unbuilt, lock contention, overload |
-| Exits at startup | run in foreground, read the last `[ERROR]` | Env var not whitelisted, missing extension, DuckLake lock, bad YAML |
+| Exits at startup | run in foreground, read the last `[ERROR]` | Env var not whitelisted, missing extension, database file locked or not writable, bad YAML |
 | Slow | `flapii metrics -o table` | Uncached query on a remote source, wide results |
 
 ## Canonical workflow: from a failing request to a fix

@@ -48,7 +48,7 @@ A map of `name -> {init, properties, serialize-access}`. Recipes are in
 
 | Key | Default | Notes |
 |---|---|---|
-| `duckdb.db_path` | in-memory | a file makes the DuckDB database (and a DuckLake cache inside it, if any) persistent |
+| `duckdb.db_path` | `./flapi_cache.db` when an endpoint has a native cache, else in-memory | the DuckDB database file. The default is in the directory flapi is started from; `':memory:'` keeps nothing on disk. One flapi process per file |
 | `duckdb.default-extensions` | `[httpfs, ducklake, fts, json, postgres, sqlite, parquet]` | installed and loaded at startup; built-in `json`/`parquet` are skipped; `[]` = none; must be a list |
 | `duckdb.allow-unsigned-extensions` | `true` | passed to DuckDB `allow_unsigned_extensions` before opening; warns under `restricted` when `true`; set `false` to require signed extensions |
 | `duckdb.<any DuckDB setting>` | – | passed through, e.g. `threads`, `max_memory`, `access_mode`, `extension_directory`, `default_order` |
@@ -65,14 +65,14 @@ Env: `FLAPI_EXTENSION_DIRECTORY` sets `extension_directory` when the config does
 `FLAPI_EXTENSIONS_OFFLINE=1` never downloads an extension, and a missing one becomes a
 startup error. See `flapi-deploy`.
 
-## cache (where endpoint caches live)
+## cache (where endpoint caches live; optional)
 
 Not the endpoint `cache:` block: that one is in the endpoint's own file and switches its cache on. The
 top-level `ducklake` block of an earlier version stops startup with a list of the new names.
 
 | Key | Default | Notes |
 |---|---|---|
-| `cache.backend` | `native` | `ducklake` stores caches in a DuckLake catalog and needs `cache.ducklake.metadata-path` and `data-path`; endpoint caches need it for now. A `cache.ducklake` block without `backend: ducklake` is a load error |
+| `cache.backend` | `native` | `native`: cache tables in the database of `duckdb.db_path`, nothing else to set. `ducklake`: a DuckLake catalog, for a cache several instances share or for its history; needs `cache.ducklake.metadata-path` and `data-path`. A `cache.ducklake` block without `backend: ducklake` is a load error |
 | `cache.warmup` | `always` | `always`, `if-empty`, `never`; an endpoint's own `cache.warmup` and `--cache-warmup` override |
 | `cache.scheduler.enabled` | `true` | endpoint `cache.schedule`s fire; `false` opts out (startup warning) |
 | `cache.scheduler.scan-interval` | min(`heartbeat.worker-interval`, shortest `cache.schedule`), floor 1 s | how often due caches are checked; `<n>[s|m|h|d]`, invalid = load error. Startup logs `Cache scheduler on: N scheduled cache(s), checked every X s` |
@@ -86,6 +86,8 @@ top-level `ducklake` block of an earlier version stops startup with a list of th
 | `cache.ducklake.compaction.enabled` | `false` | with a `schedule`, runs merge / rewrite / cleanup once per catalog when due |
 | `cache.ducklake.compaction.schedule` | – | `<n>[s|m|h|d]` or `@hourly`, `@daily`, `@midnight`, `@weekly`; anything else is a load error. Nothing runs unless `enabled: true` too |
 | `cache.ducklake.data-inlining-row-limit` | – | DuckLake data inlining; a few thousand at most (large values make big merges 60-100x slower) |
+
+`warmup` and `scheduler` apply to both backends. With DuckLake:
 
 ```yaml
 cache:

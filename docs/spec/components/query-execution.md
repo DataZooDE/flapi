@@ -150,7 +150,7 @@ QueryResult executeQuery(const std::string& query,
                         const std::map<std::string, std::string>& params,
                         bool with_pagination = true);
 
-// Execute query against cache tables (DuckLake)
+// Execute query against cache tables (native or DuckLake)
 QueryResult executeDuckLakeQuery(const std::string& query,
                                  const std::map<std::string, std::string>& params);
 

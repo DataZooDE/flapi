@@ -115,13 +115,13 @@ Outside a packed binary, `embed://<path>` resolves to `<config directory>/<path>
 The same config therefore runs, and `flapi cache refresh`es, from its source tree
 before you pack it. Paths that leave the config directory are refused.
 
-**DuckLake files live outside the bundle.** A bundle is read-only, so
-a relative `cache.ducklake.metadata-path` / `data-path` is created in the
+**Caches live outside the bundle.** A bundle is read-only, so the native
+cache file (`flapi_cache.db`, or a relative `duckdb.db_path`) and a relative
+`cache.ducklake.metadata-path` / `data-path` are created in the
 runtime working directory. A missing parent of `metadata-path` and a
 missing `data-path` are created (a read-only replica refuses to start
-instead). Point both at a persistent, writable location in production.
-`flapi pack` never bundles the configured catalog, `*.ducklake` or
-`*.ducklake.wal`. Leave anything else out with `--exclude <glob>`. A packed
+instead). Point them at a persistent, writable location in production.
+`flapi pack` never bundles the caches, wherever the configuration puts them. Leave anything else out with `--exclude <glob>`. A packed
 binary's `cache refresh` and `extensions install` read the bundled
 `flapi.yaml`.
 

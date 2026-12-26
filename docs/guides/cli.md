@@ -55,9 +55,8 @@ needs no server.
 It exits `0` on success, `2` on a permission error, `3` on an invalid project
 name, and `1` on anything else.
 
-To show the cache commands later, give the project a DuckLake catalog and one
-cached endpoint. Add the `cache:` block to `demo/flapi.yaml`, which then
-reads:
+To show the cache commands later, give the project one cached endpoint.
+`demo/flapi.yaml` stays as it is:
 
 <!-- flapi: config group=demo -->
 ```yaml
@@ -74,16 +73,9 @@ connections:
   sample-data:
     properties:
       path: './data/sample.csv'
-
-cache:
-  backend: ducklake
-  ducklake:
-    alias: cache
-    metadata-path: ./cache.ducklake
-    data-path: ./cache_data
 ```
 
-Then add three files to `demo/sqls/`: the endpoint, the SQL that serves it, and
+Add three files to `demo/sqls/`: the endpoint, the SQL that serves it, and
 the SQL that fills the cache.
 
 <!-- flapi: endpoint group=demo file=sample_cached.yaml -->
@@ -477,7 +469,6 @@ flapii cache refresh /sample-cached --full
 
 ```json
 {
-  "snapshot_id": "8",
   "mode": "full",
   "status": "refreshed",
   "rows_affected": 5,
@@ -509,45 +500,36 @@ flapii cache audit /sample-cached -o table
 Without a path, `cache audit` covers every cache; `--table analytics.sample_cache`
 narrows it to one table.
 
-**Garbage-collect** old snapshots under the retention policy:
-
-```bash
-flapii cache gc /sample-cached
-```
-
-```json
-{
-  "message": "no retention policy configured; nothing expired (set the endpoint's cache.retention or cache.ducklake.retention in flapi.yaml)",
-  "status": "no_policy",
-  "expired_snapshots": 0,
-  "files_deleted": 0,
-  "bytes_freed": 0
-}
-```
-
 Also there: `cache template` / `cache update-template` (the populate SQL),
-`cache update` (the cache block), `cache compact` (DuckLake compaction now) and
-`cache drop-table <table>` (an orphaned cache table).
+`cache update` (the cache block) and `cache drop-table <table>` (an orphaned
+cache table).
+
+Two more commands are for [DuckLake caches](./caching.md#native-or-ducklake),
+which keep a history: `cache gc <path>` applies the retention policy and
+`cache compact` merges small files. On a native cache as in this project `gc`
+answers `"status": "not_applicable"` and `compact` exits `1`.
 
 ## 7. Schema introspection
 
 ```bash
 flapii schema connections
-flapii schema tables --connection cache
+flapii schema tables --connection flapi_cache
 ```
 
 ```json
 { "connections": [ { "status": "configured", "type": "csv", "name": "sample-data" } ] }
 {
   "tables": [
-    { "qualified_name": "cache.analytics.sample_cache", "database": "cache", "schema": "analytics", "type": "table", "name": "sample_cache", "connection": "" },
-    { "qualified_name": "cache.audit.sync_events", "database": "cache", "schema": "audit", "type": "table", "name": "sync_events", "connection": "" }
+    { "qualified_name": "flapi_cache.analytics.sample_cache", "database": "flapi_cache", "schema": "analytics", "type": "table", "name": "sample_cache", "connection": "" },
+    { "qualified_name": "flapi_cache.audit.sync_events", "database": "flapi_cache", "schema": "audit", "type": "table", "name": "sync_events", "connection": "" },
+    { "qualified_name": "flapi_cache.main.flapi_mcp_tasks", "database": "flapi_cache", "schema": "main", "type": "table", "name": "flapi_mcp_tasks", "connection": "" }
   ]
 }
 ```
 
-`--connection` filters by **attached database name**: the DuckLake alias
-(`cache`) or a database a connection's `init` attaches. A connection that only
+`--connection` filters by **attached database name**: flAPI's own
+(`flapi_cache`, after the file the caches are in), the alias of a DuckLake
+catalog, or a database a connection's `init` attaches. A connection that only
 holds a file path, like `sample-data`, attaches nothing and lists no tables
 (`{"tables":[]}` in JSON output, or `No tables found` in human/table output).
 
@@ -556,7 +538,7 @@ supports `--connection`, `--table`, and `-d`/`--database` filters (as well as
 `-o table`):
 
 ```bash
-flapii schema get --connection cache --table sample_cache
+flapii schema get --connection flapi_cache --table sample_cache
 ```
 
 ```json
@@ -696,31 +678,31 @@ endpoint files.
 ### Refresh caches once: `flapi cache refresh`
 
 For a scheduled job (cron, Airflow, a Cloud Run Job after `dbt build`) when no
-server holds the catalog:
+server has the caches open:
 
 ```bash
 flapi cache refresh -c flapi.yaml --endpoint /sample-cached
 ```
 
 ```json
-{"failed":0,"refreshed":[{"rows_affected":5,"duration_ms":20,"status":"ok","table":"sample_cache","schema":"analytics","endpoint":"/sample-cached"}]}
+{"database":"/home/you/flapi-work/demo/flapi_cache.db","failed":0,"refreshed":[{"rows_affected":5,"duration_ms":20,"status":"ok","table":"sample_cache","schema":"analytics","endpoint":"/sample-cached"}]}
 ```
 
 `--all` refreshes every cache, `--full` rebuilds from scratch. Exit `0` if all
 refreshed, `1` if one failed, `2` for a usage error (no `--endpoint` or
 `--all`, an endpoint without a cache).
 
-It opens the DuckLake catalog for writing. A file catalog (`metadata-path`
-ending in `.ducklake`) is locked by the server that has it open, so with the
-server running you get, with exit `1`:
+It writes the same `flapi_cache.db` the server uses, so run it in the directory
+the server starts in. The server locks that file while it runs; you then get,
+with exit `1`:
 
 ```json
-{"error":"a running flapi holds the DuckLake catalog lock; refresh through the server: flapii cache refresh /sample-cached (if the holders are read-only replicas, stop the replicas, or use a Postgres/SQLite/MySQL DuckLake catalog, which a writer and replicas can share)"}
+{"error":"a running flapi has /home/you/flapi-work/demo/flapi_cache.db open; refresh through the server: flapii cache refresh /sample-cached"}
 ```
 
-A server is running: use `flapii cache refresh <path>`. No server, or
-read-only replicas on a Postgres/SQLite/MySQL catalog: use
-`flapi cache refresh --endpoint <path>`.
+A server is running: use `flapii cache refresh <path>`. No server, or a
+[DuckLake](./serverless.md) catalog in Postgres, SQLite or MySQL that a writer
+and replicas share: use `flapi cache refresh --endpoint <path>`.
 
 ### Pre-install extensions: `flapi extensions install`
 
@@ -737,7 +719,7 @@ runtime. Details: [CLI_REFERENCE §3](../CLI_REFERENCE.md#3-self-packaging-subco
 
 ### Pack a single binary: `flapi pack`, `info`, `unpack`
 
-`pack` bundles **every file** under `--in`, except the DuckLake catalog. Run it
+`pack` bundles **every file** under `--in`, except the caches. Run it
 from outside the project, and exclude scratch directories:
 
 ```bash
@@ -747,7 +729,7 @@ flapi pack --in ./demo --out demo-api --exclude 'extensions/**'
 ```
 
 ```text
-Excluded 2 file(s) (DuckLake catalog / --exclude), e.g. extensions/x/a.duckdb_extension
+Excluded 2 file(s) (caches / --exclude), e.g. extensions/x/a.duckdb_extension
 Packed 13 entries (4141 bytes) into demo-api
 Entries (13):
   .gitignore (248 bytes)
@@ -852,7 +834,7 @@ Add `&target=cache` to check a cache's populate template the same way.
 | A YAML edit has no effect | Endpoint YAML is read only at startup and on reload | `flapii endpoints reload <path>`; new files: `--file` |
 | `reload /x` → `404 Endpoint not found` | The server never loaded that file | `flapii endpoints reload --file sqls/x.yaml` |
 | `error: unknown option '--endpoint'` from flapii | `--endpoint` belongs to the server's one-shot `flapi cache refresh` | flapii takes the path as an argument: `flapii cache refresh <path>` |
-| `flapi cache refresh` → `holds the DuckLake catalog lock` | A server has the file catalog open | Refresh through it: `flapii cache refresh <path>` |
+| `flapi cache refresh` → `a running flapi has … open` (or `holds the DuckLake catalog lock`) | A server has the cache file open | Refresh through it: `flapii cache refresh <path>` |
 | `log-level get` vs `--log-level` | `GET /api/v1/_config/log-level` returns the active startup level immediately | Update at runtime with `set <level>` |
 | `[DEP0169] DeprecationWarning: url.parse()` on stderr | Printed by older Node/CLI builds (`26.6.13`) | Upgrade to `26.11.26` |
 | `flapii --version` prints `26.11.26`, not the server's version | It is the CLI's own version | `flapii health` shows `server.version` |

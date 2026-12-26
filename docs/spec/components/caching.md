@@ -1,14 +1,46 @@
 # Caching System
 
-This document describes the DuckLake-based caching architecture in flAPI.
+This document describes how flAPI materialises slow queries into cache tables.
 
 ## Overview
 
-flAPI uses DuckLake for result caching, providing:
-- Snapshot-based table versioning
-- Time-travel queries for rollback
-- Efficient incremental refresh
-- Scheduled background refresh
+One engine, two places for the tables (`cache.backend`,
+[why](../DESIGN_DECISIONS.md#5-cache-tables-native-by-default-ducklake-on-request)):
+
+- **native** (default): ordinary tables in flAPI's own DuckDB database
+- **ducklake**: tables of an attached DuckLake catalog, with snapshots, time
+  travel, retention and several instances on one catalog
+
+Both have full, append and merge refreshes, each in one transaction, a background
+scheduler, readiness, warm-up modes and the audit log.
+
+### What differs between the backends
+
+`ConfigManager::usesDuckLake()` is asked only where snapshots matter. Everything
+else goes through `ConfigManager::getCacheCatalog()`: the DuckLake alias, or the
+name of the main database, which `DatabaseManager` reads once with
+`current_database()` after opening it (`memory`, a file's stem, or whatever the
+host of an embedded flAPI opened).
+
+| | native | ducklake |
+|---|---|---|
+| Watermark without a `cursor:` | start of the last successful refresh in `audit.sync_events`, none when the table is gone (`lastNativeRefresh`). The start, because a source row written while the refresh ran may not have been read | commit time of the newest snapshot that wrote the table (`fetchSnapshotInfo`) |
+| Last refresh of an earlier process (schedule, `data_age_seconds`) | end of that refresh in the audit log | newest snapshot |
+| `snapshot_id` in audit rows, `{{cache.snapshotId}}` | null, absent | the snapshot |
+| Retention, compaction, expiry of the audit log's snapshots | nothing to do; gc answers `not_applicable`, compact `400 ducklake_disabled` | yes |
+| `AT (...)` | `400 time_travel_requires_ducklake` (`RequestHandler`); a warning at load (`collectDuckLakeOnlyWarnings`) | yes |
+| `drop-table` | only a table whose newest relevant audit row is a refresh (`isNativeCacheTable`): the main database can hold the user's own tables | any table of the catalog that no endpoint uses |
+| `total_count` reuse | no, it is tagged with snapshot ids | yes |
+
+`{{cache.catalog}}` of a native cache can be a file name that SQL does not accept
+bare (`my-cache.db`, `order.db`). `SQLTemplateProcessor::SubstituteCatalog`
+quotes it where the template left it bare, and only there. DuckLake aliases are
+rendered as they are.
+
+**The default file.** `ChooseNativeCacheDatabase` (`src/server_startup.cpp`) sets
+`db_path` to `flapi_cache.db` in the current directory when it is empty and an
+endpoint has a native cache. Only the server and `flapi cache refresh` call it, not
+`--validate-config`, `flapi pack` or `flapi::Embedder`.
 
 ## Architecture
 
@@ -23,9 +55,9 @@ graph TB
         HW[HeartbeatWorker]
     end
 
-    subgraph "DuckLake"
-        DL[(DuckLake Tables)]
-        Snapshots[(Snapshots)]
+    subgraph "Cache catalog"
+        DL[(Cache tables)]
+        Snapshots[(Snapshots: DuckLake only)]
     end
 
     subgraph "Source Data"
@@ -84,7 +116,7 @@ cache:
   cursor:
     column: updated_at         # Change tracking column
     type: timestamp
-  retention:                   # replaces cache.ducklake.retention for this cache (no merge)
+  retention:                   # DuckLake only; replaces cache.ducklake.retention for this cache (no merge)
     keep-last-snapshots: 10    # Max snapshots to keep
     max-snapshot-age: "7d"     # Max age of snapshots
   invalidate-on-write: true    # Refresh synchronously before a write's response
@@ -198,9 +230,9 @@ WHEN NOT MATCHED THEN INSERT *
 |----------|-------------|
 | `{{cache.table}}` | Cache table name |
 | `{{cache.schema}}` | Cache schema name |
-| `{{cache.catalog}}` | Cache catalog (DuckLake alias) |
-| `{{cache.previousSnapshotTimestamp}}` | Incremental watermark: `max(<cursor>)` over the cached rows when a `cursor:` is configured, else the last refresh's commit timestamp. See CONFIG_REFERENCE for why the commit timestamp alone loses rows. |
-| `{{cache.snapshotTimestamp}}` / `{{cache.snapshotId}}` | The table's newest snapshot when this refresh started (the last refresh that wrote it); kept with `--full` |
+| `{{cache.catalog}}` | Cache catalog (the main database's name, or the DuckLake alias) |
+| `{{cache.previousSnapshotTimestamp}}` | Incremental watermark: `max(<cursor>)` over the cached rows when a `cursor:` is configured, else the time of the last refresh (native: its start, DuckLake: its commit). See CONFIG_REFERENCE for why a commit timestamp alone loses rows. |
+| `{{cache.snapshotTimestamp}}` / `{{cache.snapshotId}}` | The table's newest snapshot when this refresh started (the last refresh that wrote it); kept with `--full`. Native: the start of the last successful refresh, and no id |
 | `{{cache.previousSnapshotId}}` | The same snapshot id (for time travel); kept when only the cursor watermark is dropped, erased with `--full` |
 | `{{cache.cursorColumn}}` / `{{cache.cursorType}}` | The declared cursor |
 | `{{cache.primaryKeys}}` | The declared primary key, comma-joined |
@@ -219,7 +251,7 @@ N scheduled cache(s), checked every X s` and warns for any schedule shorter than
 the scan interval. Endpoints that share a cache table share one schedule.
 
 There is no refresh at boot: a cache is due one `schedule` after its last real
-refresh, which is this run's warm-up, else the table's newest snapshot, else
+refresh, which is this run's warm-up, else the last one of an earlier process, else
 process start. Refreshes through the config service count. Compaction
 (`cache.ducklake.compaction`, enabled + schedule) runs once per catalog when due
 (`merge_adjacent_files`, `rewrite_data_files`, cleanup), writes an audit row with
@@ -233,7 +265,7 @@ through the HTTP router**:
 | Path | Entry point | Applies to |
 |------|-------------|------------|
 | Endpoint warm-up | `APIServer::warmEndpoint()` → `RequestHandler::handleRequest()` | every endpoint with `heartbeat.enabled: true`, cached or not |
-| DuckLake schedule | `CacheManager::refreshCache()` | every endpoint with `cache.schedule` |
+| Cache schedule | `CacheManager::refreshCache()` | every endpoint with `cache.schedule` |
 
 The warm-up runs the endpoint's whole read path as a synthetic GET (connection,
 extensions, template render, query) and discards the result, so a cache-backed
@@ -275,7 +307,7 @@ sequenceDiagram
     participant HW as HeartbeatWorker
     participant CM as ConfigManager
     participant Cache as CacheManager
-    participant DuckLake
+    participant DB as Cache catalog
 
     loop Every check_interval
         HW->>CM: getEndpoints()
@@ -283,8 +315,8 @@ sequenceDiagram
             HW->>Cache: isCacheStale(endpoint)
             alt Cache is stale
                 HW->>Cache: refreshCache(endpoint)
-                Cache->>DuckLake: Execute populate template
-                DuckLake-->>Cache: New snapshot created
+                Cache->>DB: Execute populate template
+                DB-->>Cache: Committed (DuckLake: a new snapshot)
             end
         end
     end
@@ -293,7 +325,7 @@ sequenceDiagram
 ### One refresh at a time per catalog
 
 `CacheManager::lockCatalogWrites()` serialises every write flAPI makes to the
-DuckLake catalog on its own: a populate script with its retention and audit row
+cache catalog on its own: a populate script with its retention and audit row
 (`refreshCache`), compaction, garbage collection, `drop-table`, and the cache-target
 `validate_only` check that executes a template's READ_ONLY `ATTACH`. The duplicate
 check comes first, so a second refresh of the SAME table is still coalesced
@@ -340,7 +372,7 @@ Supported formats:
 - `1h` - 1 hour
 - `24h` - 24 hours
 
-## Snapshot Management
+## Snapshot Management (DuckLake)
 
 ### Creating Snapshots
 
@@ -366,9 +398,10 @@ SELECT * FROM cache.customers_cache VERSION AS OF 5;
 After a refresh (and on `cache/gc`), the cache's retention, or
 `cache.ducklake.retention` when the cache has none, expires old snapshots, then
 `ducklake_cleanup_old_files(<catalog>, cleanup_all => true)` deletes the
-unreferenced files, so disk space is reclaimed. The audit log is bounded too:
-the newest 1000 `sync_events` rows per cache table are kept, and audit
-snapshots are expired together with the cache's.
+unreferenced files, so disk space is reclaimed. The audit log is bounded too, on
+both backends: the newest 1000 `sync_events` rows per cache table are kept, plus
+the row of the last successful refresh. Audit snapshots are expired together with
+the cache's.
 
 Retention is per table (`CacheManager::applyRetention` -> `buildExpireSql`):
 expiry names explicit snapshot ids, never a catalog-wide `older_than`. A
@@ -464,7 +497,7 @@ sequenceDiagram
     alt cache starting / failed / not built
         CM-->>RH: blocked (cache_warming | cache_build_failed | cache_not_built)
         RH-->>Client: 503 + Retry-After
-    else ready (or stale: last refresh failed, previous snapshot served)
+    else ready (or stale: last refresh failed, previous data served)
         CM-->>RH: none
         RH->>DuckDB: serving template over cache.<schema>.<table>
         DuckDB-->>RH: rows
@@ -474,7 +507,8 @@ sequenceDiagram
 
 Refreshes run off the request path (warm-up, HeartbeatWorker schedule, config
 service / `flapii cache refresh`, `flapi cache refresh`). Each one writes a row to
-`<alias>.audit.sync_events` with `duration_ms`, `rows_affected` and
+`<cache catalog>.audit.sync_events` (created on demand by the first writer of a row,
+`initializeAuditTables`) with `duration_ms`, `rows_affected` and
 `snapshot_id` (the snapshot that refresh committed; null when it committed
 none), and updates the in-memory roll-up served under `caches` by
 `GET /api/v1/_config/metrics`.
@@ -495,7 +529,7 @@ has none yet (a replica on a catalog its writer has not migrated).
 
 A full page of a paginated GET needs `SELECT COUNT(*) FROM (<page query>)` for
 `total_count` (see `RunPaginated`, `src/database_manager.cpp`); on a DuckLake
-table that costs about as much as the page. The count of a cached endpoint is
+table that costs about as much as the page. The count of a DuckLake-cached endpoint is
 kept in a process-wide LRU (`CountCache`, `src/count_cache.cpp`, 10,000 entries)
 keyed by the rendered SQL plus the bound values (length-prefixed, so no value can
 be spliced into another's; a key over 4 KB is not cached), and tagged with the catalog's
@@ -541,7 +575,7 @@ and then tried again; turning off and back on is logged once each. Responses are
 ## Readiness during warmup
 
 There is **no per-request cache hit/miss check**. The cache is a materialised
-DuckLake table that the endpoint's template queries directly; a cached endpoint
+table that the endpoint's template queries directly; a cached endpoint
 runs the same SQL path as any other.
 
 What does happen per request is a readiness check. While a cache table is still
@@ -556,7 +590,7 @@ than serving an empty table as though it were an empty result.
 | `Starting` | before warm-up reaches the cache | `503 cache_warming` | `503 starting` |
 | `Ready` | a refresh succeeded, or warm-up was skipped and the table exists | served | `200 ready` (or `degraded` + `stale` after a failed refresh) |
 | `Failed` | the first build failed (logged once) | `503 cache_build_failed`, `Retry-After: 5` | `503 degraded` |
-| `Stale` | a refresh failed over a table that exists (including a failed warm-up over a table an earlier run built) | served (previous snapshot) | `200 degraded`, `stale` list |
+| `Stale` | a refresh failed over a table that exists (including a failed warm-up over a table an earlier run built) | served (previous data) | `200 degraded`, `stale` list |
 | `Unbuilt` | warm-up was skipped (`never`, `read-only`) and the table does not exist | `503 cache_not_built` | `200 degraded`, `unbuilt` list |
 
 The registry follows the endpoint table. `ConfigManager::addEndpointsChangedListener`
@@ -582,16 +616,18 @@ the cache yet (`CacheReadiness::replica`), not "warm-up skipped".
 The warm-up mode for an endpoint is resolved by
 `ConfigManager::getEffectiveCacheWarmupMode`. The order is: `cache.ducklake.read-only`,
 then the CLI/env override, then the endpoint's `cache.warmup`, then the top-level `cache.warmup`.
-"Table exists" is a lookup in `duckdb_tables()` for the catalog alias, so on a
-`:memory:` database `if-empty` behaves like `always`.
+"Table exists" is a lookup in `duckdb_tables()` for the cache catalog, so with native
+caches in a `:memory:` database `if-empty` behaves like `always`.
 
 ## Writer and readers
 
 `flapi cache refresh` (`src/cache_refresh_command.cpp`) is the writer. It runs
 `CacheManager::refreshCache` for the selected endpoints and exits. Its summary
 gives each item's `duration_ms`, `rows_affected` and, with `--full`,
-`"full": true`; it also compacts when compaction is due. If a running server
-holds the catalog lock it prints
+`"full": true`; it also compacts when compaction is due. With native caches it
+writes the server's database file, names it as `database` in the summary, refuses
+`:memory:` (exit 2), and answers `a running flapi has <file> open; ...` while a
+server holds it. If a running server holds a DuckLake catalog's lock it prints
 `{"error":"a running flapi holds the DuckLake catalog lock; refresh through the server: flapii cache refresh <path> (if the holders are read-only replicas, stop the replicas, or use a Postgres/SQLite/MySQL DuckLake catalog, which a writer and replicas can share)"}`
 and exits 1. A server or replica that cannot attach a locked DuckDB-file catalog
 fails with `Failed to attach DuckLake catalog: another process holds the lock ...`
@@ -624,5 +660,5 @@ Postgres/SQLite/MySQL, because a DuckDB-file catalog serves one process.
 
 ## Related Documentation
 
-- [DESIGN_DECISIONS.md](../DESIGN_DECISIONS.md#5-ducklake-for-caching) - Why DuckLake
+- [DESIGN_DECISIONS.md](../DESIGN_DECISIONS.md#5-cache-tables-native-by-default-ducklake-on-request) - Why tables, and why two backends
 - [query-execution.md](./query-execution.md) - Query execution details

@@ -1,6 +1,9 @@
 # Time travel over a cache table
 
-Every committed write to a cache table is a DuckLake snapshot. A serving template
+**Needs `cache.backend: ducklake`.** A native cache holds only the current data; a request
+whose template renders `AT (...)` answers `400 time_travel_requires_ducklake`.
+
+Every committed write to a DuckLake cache table is a snapshot. A serving template
 can read an older one with `AT (VERSION => n)` or `AT (TIMESTAMP => ...)`. Retention
 (`cache.retention`, `cache.ducklake.retention`) expires old snapshots, after which they
 can no longer be read.

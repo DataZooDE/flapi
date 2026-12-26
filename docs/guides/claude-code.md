@@ -2,7 +2,7 @@
 
 flAPI ships a [Claude Code](https://claude.com/claude-code) plugin. With it
 installed, Claude knows how to set up a flAPI project, write REST endpoints and
-MCP tools, design and tune DuckLake caches, secure, test, deploy and operate a
+MCP tools, design and tune caches, secure, test, deploy and operate a
 server. It checks its own edits against your config, and it can manage a running
 server through flAPI's MCP config tools.
 

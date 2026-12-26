@@ -15,9 +15,3 @@ connections:
       INSTALL sqlite;
       LOAD sqlite;
       ATTACH IF NOT EXISTS './data/northwind.sqlite' AS nw (TYPE sqlite, READ_ONLY);
-cache:
-  backend: ducklake
-  ducklake:
-    alias: cache
-    metadata-path: ./cache.ducklake
-    data-path: ./cache_data

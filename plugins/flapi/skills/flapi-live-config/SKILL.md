@@ -34,7 +34,7 @@ tools (`flapi_*`) inside the server. `flapii` is its CLI client. It is **off by 
   that file declared (200 `"status":"removed"`, `"removed":["GET /x"]`). A reload that
   changes `cache.table` makes the endpoint 503 `cache_not_built` until a refresh (or
   serves at once if that table exists) and drops the old table from `/health`. Changes to
-  `flapi.yaml` (connections, auth, ducklake, mcp) need a restart.
+  `flapi.yaml` (connections, auth, cache, mcp) need a restart.
 - **Several endpoints can share a url-path** (`GET /orders` + `POST /orders`). Every slug
   route then needs `?method=` (`flapii ... --method POST`); without it the answer is 400
   `Ambiguous: /orders is served by GET (...), POST (...); specify ?method=GET|POST`. The

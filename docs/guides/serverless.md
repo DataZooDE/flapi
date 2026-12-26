@@ -17,7 +17,7 @@ startup. When the data changes in batches (a nightly `dbt build`), produce it
 
 | Your data | Pattern | Startup cost | Query cost |
 |---|---|---|---|
-| Small (< ~500 MB), changes rarely | Per-instance cache with `cache.warmup: if-empty` on a persistent `cache.ducklake.metadata-path` and `data-path`, or plain `always` if a load takes seconds | one load per instance | local DuckLake table |
+| Small (< ~500 MB), changes rarely | Per-instance native cache: no settings, and every start loads it. Where an instance has a disk of its own that survives restarts, put `duckdb.db_path` on it and set `cache.warmup: if-empty` | one load per instance | local table |
 | Batch-exported Parquet (any size) | **Read in place**: no `cache:`; the template reads the files (§ 2) | none | file scan with row-group pruning |
 | Needs snapshots, incremental merge or time travel | **Shared DuckLake**: one writer job (`flapi cache refresh`), read-only replicas (§ 3) | catalog attach only | catalog look-ups + file scan |
 
