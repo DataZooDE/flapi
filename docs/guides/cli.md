@@ -501,7 +501,7 @@ Without a path, `cache audit` covers every cache; `--table analytics.sample_cach
 narrows it to one table.
 
 Also there: `cache template` / `cache update-template` (the populate SQL),
-`cache update` (the cache block) and `cache drop-table <table>` (an orphaned
+`cache update` (the cache block) and `cache drop-table <schema>.<table>` (an orphaned
 cache table).
 
 Two more commands are for [DuckLake caches](./caching.md#native-or-ducklake),

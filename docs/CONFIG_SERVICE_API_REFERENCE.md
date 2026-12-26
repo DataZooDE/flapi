@@ -1003,7 +1003,7 @@ Errors are JSON `{"error": ..., "reason": ...}`:
 
 | Status | When |
 |--------|------|
-| `200` | refreshed, or already running |
+| `200` | refreshed |
 | `400` | cache not enabled (`"error": "Cache is not enabled for this endpoint"`), or the refresh failed (`"error": "Cache refresh failed"`, `"reason"`: the error) |
 | `404` | unknown endpoint (`"error": "Endpoint not found"`) |
 | `409` | `cache.ducklake.read-only: true`: `{"error":"read_only_cache","message":"... refresh it from the writer, e.g. `flapi cache refresh`"}` |

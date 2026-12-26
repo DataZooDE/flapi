@@ -52,7 +52,9 @@ The five-minute cache in section 1 is fine on a laptop. Before you deploy one:
 **Take native for one instance, and DuckLake when several instances share a cache,
 the cache belongs in a bucket, or you need its history.** The templates are the
 same for both, because they name the table with `{{cache.catalog}}`. A switch
-copies nothing: the new backend starts empty and the next start builds it.
+copies nothing: a new backend starts empty and the next start builds it.
+Switching back finds the tables of last time: refresh, or remove the old file first,
+if you set `warmup: if-empty`.
 
 Sections 1 to 4 use the native cache and apply to both. Section 5 is about what
 only DuckLake can do.
@@ -185,7 +187,8 @@ What to know about it:
 
 - It belongs to the **directory flAPI is started from**. Two projects started from
   the same directory would share it, and only one flAPI at a time can open it: give
-  each its own `duckdb.db_path`.
+  each its own `duckdb.db_path`. To move an existing file, stop flAPI, move it, and
+  set the path.
 - `duckdb.db_path: ':memory:'` keeps the caches in memory: no file, and every start
   builds them again.
 - It is flAPI's main database. What a connection's `init` creates there without
@@ -230,7 +233,7 @@ That is a working cache. The rest of this guide deepens it one step at a time.
 | Trigger | What happens |
 |---|---|
 | **Startup** | Caches are warmed: `cache.warmup` in `flapi.yaml` (or in one endpoint's `cache:` block, which wins) `always` (default) re-runs every populate template, `if-empty` builds only tables that do not exist yet, `never` builds none. |
-| **Schedule** | `cache.schedule` (`30s`, `5m`, `6h`, `1d`). The first scheduled refresh comes one `schedule` after the last real refresh, not at boot. |
+| **Schedule** | `cache.schedule` (`30s`, `5m`, `6h`, `1d`). The first scheduled refresh comes one `schedule` after the last real refresh, not at boot; due caches are looked for every minute, or every shortest `schedule` when that is less, so it can be that much later. |
 | **On demand** | `flapii cache refresh <path>`, with `--full` to rebuild from scratch. |
 | **After a write** | `invalidate-on-write` / `refresh-on-write` on a write endpoint, see [section 4](#4-writes-that-keep-the-cache-fresh). |
 | **From a pipeline** | `flapi cache refresh -c flapi.yaml --all`, no server. |
@@ -1098,6 +1101,8 @@ balancer will not notice. Alert on:
   config-service token);
 - audit rows with `status: error` (`flapii cache audit <path>`), and the
   `failures` count in the metrics;
+- on a read-only DuckLake replica only `data_age_seconds`: it does not refresh, so
+  its `/health` stays `ready` when the writer's source is down;
 - for append caches, a scheduled reconcile query that counts source rows the
   cache is missing ([late rows](../../plugins/flapi/skills/flapi-cache-design/references/delete-patterns.md#detecting-lost-rows)).
 

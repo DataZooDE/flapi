@@ -2075,7 +2075,7 @@ If the **first build** fails, the endpoint keeps returning `503` with `Retry-Aft
 }
 ```
 
-The failure detail is only in the server log, logged once. This is intentional: a cached endpoint must
+The failure detail is in the server log and the refresh history (`flapii cache audit`), not in this answer. This is intentional: a cached endpoint must
 never return `200` with empty or partial results from a half-built cache. A failing **refresh** of a cache
 that was already built does not take the endpoint offline: it keeps serving the previous data (see
 `/health`: `stale`). That includes a restart with `warmup: always` whose rebuild fails while the table
@@ -2264,9 +2264,13 @@ Special variables available in cache-enabled SQL templates:
 
 ```sql
 -- Incremental refresh template
+{{^cache.previousSnapshotTimestamp}}
+CREATE OR REPLACE TABLE {{cache.catalog}}.{{cache.schema}}.{{cache.table}} AS
+SELECT * FROM source_table
+{{/cache.previousSnapshotTimestamp}}
+{{#cache.previousSnapshotTimestamp}}
 INSERT INTO {{cache.catalog}}.{{cache.schema}}.{{cache.table}}
 SELECT * FROM source_table
-{{#cache.previousSnapshotTimestamp}}
 WHERE updated_at > TIMESTAMP '{{{cache.previousSnapshotTimestamp}}}'
 {{/cache.previousSnapshotTimestamp}}
 ```

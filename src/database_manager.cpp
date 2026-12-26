@@ -383,7 +383,16 @@ void DatabaseManager::initializeDBManagerFromConfig(std::shared_ptr<ConfigManage
             duckdb_config config;
             std::string db_path = config_manager->getDuckDBPath();
             createAndInitializeDuckDBConfig(config_manager, config);
-            
+
+            // As for a DuckLake catalog. When it fails, opening the file fails too and says why.
+            const auto directory = std::filesystem::path(db_path).parent_path();
+            if (config_manager->hasNativeCaches() && !directory.empty() && db_path.find("://") == std::string::npos) {
+                std::error_code ec;
+                if (std::filesystem::create_directories(directory, ec)) {
+                    CROW_LOG_INFO << "Created the directory of the cache database: " << directory.string();
+                }
+            }
+
             // Open the database using the configuration
             char* error = nullptr;
             if (duckdb_open_ext(db_path.c_str(), &db, config, &error) == DuckDBError) {

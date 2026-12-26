@@ -121,7 +121,7 @@ cache file (`flapi_cache.db`, or a relative `duckdb.db_path`) and a relative
 runtime working directory. A missing parent of `metadata-path` and a
 missing `data-path` are created (a read-only replica refuses to start
 instead). Point them at a persistent, writable location in production.
-`flapi pack` never bundles the caches, wherever the configuration puts them. Leave anything else out with `--exclude <glob>`. A packed
+`flapi pack` never bundles the caches, wherever the configuration puts them. It does not know the files of a backend you used earlier: check `info`, and delete them or name them in `--exclude`. Leave anything else out with `--exclude <glob>`. A packed
 binary's `cache refresh` and `extensions install` read the bundled
 `flapi.yaml`.
 
