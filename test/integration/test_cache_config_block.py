@@ -103,6 +103,41 @@ def test_the_old_block_is_refused_with_a_migration_message(project, entry, enabl
     assert not (root.parent / "bundled").exists()
 
 
+@pytest.mark.parametrize("skip", [[], ["--skip-validation"]], ids=["validated", "skip-validation"])
+def test_pack_never_bundles_a_configuration_with_the_old_block(project, skip):
+    # Its catalog and data directory would not be recognised, and cached data would ship in the binary.
+    root = project(OLD.format(enabled="true"))
+    (root / "lake_files").mkdir()
+    (root / "lake_files/orders.parquet").write_bytes(b"cached rows")
+    code, output = run(root, "pack", "--in", ".", "--out", "../bundled", *skip)
+    assert code != 0, output
+    assert "ducklake.data-path -> cache.ducklake.data-path" in output, output
+    assert not (root.parent / "bundled").exists()
+
+
+def test_pack_says_when_it_cannot_tell_what_to_leave_out(project):
+    root = project(NEW.replace("warmup: always", "warmup: sometimes"))
+    code, output = run(root, "pack", "--in", ".", "--out", "../bundled", "--skip-validation")
+    assert code == 0, output   # --skip-validation packs a broken configuration, as documented
+    assert "warning" in output and "cache.warmup" in output and "--exclude" in output, output
+
+
+@pytest.mark.parametrize("broken", [
+    ("  scheduler:\n    scan-interval: 1s\n", "  scheduler: false\n"),
+    ("  warmup: always\n", "  warmup: [never]\n"),
+    ("template:\n  path: ./sqls\n", "template: ./sqls\n"),   # any other block
+], ids=["scheduler", "warmup", "template"])
+def test_a_malformed_value_never_prints_the_configuration(project, broken):
+    root = project(NEW.replace("./meta.ducklake", "postgres:host=db user=flapi password=hunter2"))
+    config = root / "flapi.yaml"
+    assert broken[0] in config.read_text()
+    config.write_text(config.read_text().replace(*broken))
+    for entry in ("server", "validate-config", "cache refresh"):
+        code, output = run(root, *ENTRY_POINTS[entry]())
+        assert code != 0, output
+        assert "hunter2" not in output, f"{entry} printed the catalog password:\n{output}"
+
+
 def test_a_half_finished_migration_is_refused(project):
     root = project(NEW.replace("  backend: ducklake\n", ""))
     code, output = run(root, "-c", "flapi.yaml", "--validate-config")

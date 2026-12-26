@@ -181,6 +181,30 @@ TEST_CASE("Invalid cache settings are refused and name the key", "[config_manage
                  ContainsSubstring("cache.ducklake.compaction.delete-threshold"));
     // A scalar where a block belongs would otherwise read as "nothing set".
     REQUIRE_THAT(loadError("cache: ducklake\n"), ContainsSubstring("backend: ducklake"));
+    REQUIRE_THAT(loadError("cache:\n  scheduler: false\n"), ContainsSubstring("cache.scheduler"));
+    REQUIRE_THAT(loadError("cache:\n  warmup: [never]\n"), ContainsSubstring("cache.warmup"));
+    REQUIRE_THAT(loadError(std::string(kDuckLakeCache) + "    retention: 5\n"),
+                 ContainsSubstring("cache.ducklake.retention"));
+    REQUIRE_THAT(loadError(std::string(kDuckLakeCache) + "    compaction: true\n"),
+                 ContainsSubstring("cache.ducklake.compaction"));
+}
+
+TEST_CASE("A block without content is the same as no block", "[config_manager][cache_config]") {
+    REQUIRE(loadError("cache:\n  scheduler:\n").empty());
+    REQUIRE(loadError(std::string(kDuckLakeCache) + "    retention:\n    compaction:\n").empty());
+}
+
+TEST_CASE("Settings left under cache.ducklake stop the load", "[config_manager][cache_config]") {
+    // Moving the whole old block below `cache.ducklake` is the likeliest wrong migration. Ignored,
+    // `warmup: never` would run every populate query the operator had switched off.
+    REQUIRE_THAT(loadError(std::string(kDuckLakeCache) + "    warmup: never\n"),
+                 ContainsSubstring("`cache.warmup`"));
+    REQUIRE_THAT(loadError(std::string(kDuckLakeCache) + "    scheduler:\n      enabled: false\n"),
+                 ContainsSubstring("`cache.scheduler`"));
+    // Harmless with the backend selected, but it says what selects it.
+    REQUIRE_THAT(warningsFor(std::string(kDuckLakeCache) + "    enabled: true\n"),
+                 ContainsSubstring("cache.backend: ducklake"));
+    REQUIRE_THAT(warningsFor("cache:\n  enabled: true\n"), ContainsSubstring("cache.backend: ducklake"));
 }
 
 TEST_CASE("cache.ducklake without backend: ducklake is an error", "[config_manager][cache_config]") {
@@ -227,6 +251,11 @@ TEST_CASE("The removed top-level ducklake block stops the load", "[config_manage
         const auto error = loadError("ducklake:\n" + off);
         REQUIRE_THAT(error, ContainsSubstring("Remove the block"));
         REQUIRE_THAT(error, ContainsSubstring("cache.ducklake"));
+    }
+    SECTION("an unreadable `enabled` gets the mapping, not the advice to delete settings") {
+        const auto error = loadError("ducklake:\n  enabled: 1\n  data-path: ./cache_data\n");
+        REQUIRE_THAT(error, ContainsSubstring("ducklake.data-path -> cache.ducklake.data-path"));
+        REQUIRE_THAT(error, !ContainsSubstring("Remove the block"));
     }
     SECTION("also next to the new block") {
         REQUIRE_THAT(loadError(std::string(kDuckLakeCache) + "ducklake:\n  enabled: true\n"),
