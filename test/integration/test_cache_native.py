@@ -486,9 +486,11 @@ def test_a_table_of_the_users_own_is_not_overwritten(project, cache):
         server.wait_for("/health/live")
         assert wait_until(lambda: "flAPI did not build it" in server.log()), server.log()[-3000:]
         for query in ("", "?full=true"):
-            error = json.dumps(refresh(server, "customers", expect=500, query=query))
+            error = json.dumps(refresh(server, "customers", expect=400, query=query))
             assert "main.customers" in error and "flAPI did not build it" in error, error
         assert ids(server, "/mine") == [42]
+        body = server.get("/customers", 503)
+        assert body.json()["error"] == "cache_build_failed", "not the rows of somebody else's table"
         server.stop()
     r = p.run("cache", "refresh", "--endpoint", "/customers", "--full")
     assert r.returncode == 1 and "flAPI did not build it" in r.stdout, r.stdout + r.stderr
@@ -529,7 +531,8 @@ def test_the_one_shot_names_the_file_that_is_locked(project, tmp_path):
         r = p.run("cache", "refresh", "--all")
         assert r.returncode == 1, r.stdout + r.stderr
         said = r.stdout + r.stderr
-        assert str(source) in said and f"PID {server.proc.pid}" in said, said
+        # The file stays redacted: an init statement can hold a password.
+        assert "connection 'shop' init" in said and f"PID {server.proc.pid}" in said, said
         assert "flapii cache refresh" not in said, said
     assert p.run("cache", "refresh", "--all").returncode == 0
 

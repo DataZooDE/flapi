@@ -118,6 +118,8 @@ flapi is **started from**, created only when an endpoint has a cache. Startup lo
 - `duckdb.db_path: ':memory:'` keeps no file and rebuilds on every start.
 - The file is flAPI's main database, so tables that a connection's `init` creates are
   kept too: write `CREATE TABLE IF NOT EXISTS`.
+- flAPI refreshes and drops only tables it built. A `cache.table` that is already in the
+  database fails with `flAPI did not build it`: choose another `table` or `schema`.
 - On native, `AT (...)` answers `400 time_travel_requires_ducklake` and
   `cache.retention` has no effect (`--validate-config` warns about both).
 

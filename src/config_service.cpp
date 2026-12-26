@@ -5,6 +5,7 @@
 #include <sstream>
 #include <regex>
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <set>
 
@@ -4165,13 +4166,19 @@ crow::response CacheConfigHandler::dropCacheTable(const crow::request& req) {
     }
     // Only an OBSOLETE table: one no configured endpoint caches into. Dropping a
     // live cache would turn its endpoint into a 503 until the next refresh.
+    // DuckDB's names ignore case.
+    const auto same_name = [](const std::string& a, const std::string& b) {
+        return std::equal(a.begin(), a.end(), b.begin(), b.end(), [](unsigned char x, unsigned char y) {
+            return std::tolower(x) == std::tolower(y);
+        });
+    };
     const auto endpoint_table = config_manager_->getEndpoints();
     for (const auto& endpoint : *endpoint_table) {
         if (!endpoint.cache.enabled || endpoint.cache.table.empty()) {
             continue;
         }
         const std::string ep_schema = endpoint.cache.schema.empty() ? "main" : endpoint.cache.schema;
-        if (ep_schema == schema && endpoint.cache.table == table) {
+        if (same_name(ep_schema, schema) && same_name(endpoint.cache.table, table)) {
             return error(409, "cache_table_in_use",
                          schema + "." + table + " is the cache table of " +
                              (endpoint.urlPath.empty() ? endpoint.getName() : endpoint.urlPath) +

@@ -35,8 +35,9 @@ CachedEndpointLookup FindCachedEndpointForPath(const ConfigManager& config_manag
 // The DuckDB error a second process gets when a running server holds the file lock of the
 // DuckLake catalog or of the `native_database`, and the message the one-shot prints instead of it.
 bool IsCatalogLockError(const std::string& message);
-std::string CatalogLockMessage(const std::string& endpoint_path, const std::string& native_database = "");
-// What to print for `error`; empty when it is no lock error.
+std::string CatalogLockMessage(const std::string& endpoint_path);
+// What to print for `error`; empty when it is no lock error, or, with native caches, when another file than
+// `native_database` is locked (one that a connection attaches): DuckDB's own words name that one.
 std::string LockedCacheMessage(const std::string& error, const std::string& endpoint_path,
                                const std::string& native_database);
 

@@ -636,10 +636,14 @@ database, which belongs to one process at a time. It keeps the current data only
 - `AT (VERSION => ...)` and `AT (TIMESTAMP => ...)` on a cached endpoint answer `400 time_travel_requires_ducklake`,
   and startup and `--validate-config` warn when the template names the cache table that way,
 - `flapii cache gc` reports `not_applicable`, and `flapii cache compact` answers `400 ducklake_disabled`,
-- `flapii cache drop-table` drops only tables that, by the audit log, a refresh built.
+- flAPI writes and drops only tables that, by the audit log, a refresh built. A refresh whose `cache.table` is
+  already in the database as somebody else's table fails, leaves it alone, and the endpoint answers
+  `503 cache_build_failed`: choose another `table` or `schema`.
+  Data and audit row are committed together (a template with its own `BEGIN`/`COMMIT` commits before its row).
 
 The caches of an [embedded](guides/embedding.md) flAPI go into the host's database. An endpoint whose cache is the
-server's first, added through the config service, is cached in memory until the next start (without `db_path`).
+server's first, added through the config service, is cached in memory until the next start (without `db_path`); the
+answer to a refresh says so in `warning`.
 
 #### DuckLake backend
 

@@ -699,7 +699,7 @@ rather than re-appended; the item then also says `"full": true`. The run also
 compacts the catalog when `cache.ducklake.compaction` is due.
 
 If a running server has the native cache file open, the command prints
-`{"error":"a running flapi has /srv/shop/flapi_cache.db open; refresh through the server: flapii cache refresh <path>"}`
+`{"error":"/srv/shop/flapi_cache.db is open in /usr/local/bin/flapi (PID 4711). If that is a flapi server, refresh through it: flapii cache refresh <path>"}`
 and exits `1`. If it holds the DuckLake catalog (a DuckDB-file catalog is locked
 by the process that has it open), the command prints
 `{"error":"a running flapi holds the DuckLake catalog lock; refresh through the server: flapii cache refresh <path> (if the holders are read-only replicas, stop the replicas, or use a Postgres/SQLite/MySQL DuckLake catalog, which a writer and replicas can share)"}`

@@ -138,7 +138,7 @@ void DatabaseManager::checkpointGrownFile() {
         checkpointed_size_ = usedFileBytes(db);
     } catch (const std::exception& ex) {
         // Refused while another transaction writes; the next refresh tries again.
-        CROW_LOG_DEBUG << "Checkpoint of the cache database postponed: " << ex.what();
+        CROW_LOG_INFO << "The cache database keeps growing until it can be checkpointed: " << ex.what();
     }
 }
 
@@ -2419,6 +2419,9 @@ std::optional<int64_t> DatabaseManager::executeDuckLakeScript(const std::string&
         }
         run();
         require_target();
+        if (target && target->record) {
+            executor.execute(target->record(total), "cache refresh");
+        }
         if (!own_transaction) {
             executor.execute("COMMIT", "cache refresh");
         }

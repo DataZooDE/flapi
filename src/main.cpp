@@ -724,7 +724,8 @@ int main(int argc, char* argv[])
     pack_cmd.add_argument("--exclude")
         .help("Do not bundle files matching this glob (relative to --in; * within a segment, ** across; "
               "a name without / matches at any depth); repeatable. The DuckLake catalog "
-              "(metadata-path, data-path, *.ducklake, *.ducklake.wal) is always excluded.")
+              "(metadata-path, data-path, *.ducklake, *.ducklake.wal) and the database file of native caches "
+              "(flapi_cache.db or duckdb.db_path) are always excluded: a deployment builds its own.")
         .append()
         .default_value(std::vector<std::string>{});
     pack_cmd.add_argument("--skip-validation")
@@ -925,7 +926,12 @@ int main(int argc, char* argv[])
                     std::vector<std::string> cache_files{ducklake.metadata_path, ducklake.metadata_path + ".wal",
                                                          ducklake.data_path};
                     if (cm->hasNativeCaches()) {
-                        cache_files = {cm->getDuckDBConfig().db_path, cm->getDuckDBConfig().db_path + ".wal"};
+                        const std::string& db_path = cm->getDuckDBConfig().db_path;
+                        if (!db_path.empty()) {
+                            cache_files = {db_path, db_path + ".wal", db_path + ".tmp"};
+                        } else {
+                            cache_files.clear();   // flapi_cache.db: a default exclusion
+                        }
                     }
                     for (const auto& configured : cache_files) {
                         const auto colon = configured.find(':');

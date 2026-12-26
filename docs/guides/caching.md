@@ -181,7 +181,7 @@ Endpoint caches are kept in /home/you/shop/flapi_cache.db (set `duckdb.db_path` 
 ```
 
 It holds the cache tables and the audit log, and the next start finds them there.
-Three things to know about it:
+What to know about it:
 
 - It belongs to the **directory flAPI is started from**. Two projects started from
   the same directory would share it, and only one flAPI at a time can open it: give
@@ -192,6 +192,12 @@ Three things to know about it:
   naming a database is kept too, so write `CREATE TABLE IF NOT EXISTS`. Without a
   cached endpoint and without `db_path` that database is in memory, and no file is
   created.
+- flAPI writes and serves only cache tables it built. If `cache.table` names one of
+  your own tables, the refresh fails, your table stays as it is, and the endpoint
+  answers `503 cache_build_failed`: choose another `table` or `schema`.
+- It holds a copy of the source's rows. New files follow the umask, which usually
+  lets every user of the machine read them: start flAPI with `umask 077` if they
+  should not.
 
 That is a working cache. The rest of this guide deepens it one step at a time.
 
@@ -324,8 +330,8 @@ snapshot id, and the file it wrote:
 
 - Run it in the directory the server starts in, or set `duckdb.db_path` to an
   absolute path: otherwise it fills a file of its own.
-- While a server has the file open it fails (exit `1`): `a running flapi has
-  .../flapi_cache.db open; refresh through the server: flapii cache refresh /segments`.
+- While a server has the file open it fails (exit `1`): `.../flapi_cache.db is
+  open in .../flapi (PID 4711). If that is a flapi server, refresh through it: flapii cache refresh /segments`.
 - With `db_path: ':memory:'` it refuses (exit `2`), because the result would be gone
   when the command ends.
 - With DuckLake, run it after the upstream build and let read-only replicas serve the

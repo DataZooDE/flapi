@@ -33,12 +33,8 @@ bool IsCatalogLockError(const std::string& message) {
            message.find("Conflicting lock is held") != std::string::npos;
 }
 
-std::string CatalogLockMessage(const std::string& endpoint_path, const std::string& native_database) {
+std::string CatalogLockMessage(const std::string& endpoint_path) {
     const std::string path = endpoint_path.empty() ? std::string("<path>") : endpoint_path;
-    if (!native_database.empty()) {
-        return "a running flapi has " + native_database +
-               " open; refresh through the server: flapii cache refresh " + path;
-    }
     // The holder may be read-only replicas, which cannot refresh at all - so
     // "refresh through the server" alone was a dead end there.
     return "a running flapi holds the DuckLake catalog lock; refresh through the server: flapii cache refresh " + path +
@@ -48,7 +44,25 @@ std::string CatalogLockMessage(const std::string& endpoint_path, const std::stri
 
 std::string LockedCacheMessage(const std::string& error, const std::string& endpoint_path,
                                const std::string& native_database) {
-    return IsCatalogLockError(error) ? CatalogLockMessage(endpoint_path, native_database) : "";
+    if (!IsCatalogLockError(error)) {
+        return "";
+    }
+    if (native_database.empty()) {
+        return CatalogLockMessage(endpoint_path);
+    }
+    if (error.find(native_database) == std::string::npos) {
+        return "";
+    }
+    // "... Conflicting lock is held in /usr/bin/flapi (PID 7) by user ..."
+    std::string holder = "another process";
+    const std::string held = "Conflicting lock is held in ";
+    if (const auto from = error.find(held); from != std::string::npos) {
+        if (const auto to = error.find(')', from); to != std::string::npos) {
+            holder = error.substr(from + held.size(), to + 1 - from - held.size());
+        }
+    }
+    return native_database + " is open in " + holder + ". If that is a flapi server, refresh through it: "
+           "flapii cache refresh " + (endpoint_path.empty() ? std::string("<path>") : endpoint_path);
 }
 
 CachedEndpointLookup FindCachedEndpointForPath(const ConfigManager& config_manager, const std::string& path,
@@ -163,9 +177,9 @@ int RunCacheRefreshCommand(std::shared_ptr<ConfigManager> config_manager,
         }
     } catch (const std::exception& ex) {
         // The raw DuckDB lock text names a file and a PID but not what to do.
-        if (IsCatalogLockError(ex.what())) {
+        if (const auto message = LockedCacheMessage(ex.what(), hint_path, native_database); !message.empty()) {
             crow::json::wvalue body;
-            body["error"] = CatalogLockMessage(hint_path, native_database);
+            body["error"] = message;
             out << body.dump() << std::endl;
             return 1;
         }
@@ -196,7 +210,7 @@ int RunCacheRefreshCommand(std::shared_ptr<ConfigManager> config_manager,
     refresh_options.full = options.full;
 
     int failed = 0;
-    bool lock_error = false;
+    std::string lock_error;
     std::vector<crow::json::wvalue> results;
     for (const auto& endpoint : selected) {
         crow::json::wvalue item;
@@ -213,9 +227,10 @@ int RunCacheRefreshCommand(std::shared_ptr<ConfigManager> config_manager,
         } catch (const std::exception& ex) {
             ++failed;
             item["status"] = "failed";
-            if (IsCatalogLockError(ex.what())) {
-                lock_error = true;
-                item["error"] = CatalogLockMessage(endpoint.urlPath, native_database);
+            if (const auto message = LockedCacheMessage(ex.what(), endpoint.urlPath, native_database);
+                !message.empty()) {
+                lock_error = LockedCacheMessage(ex.what(), hint_path, native_database);
+                item["error"] = message;
             } else {
                 item["error"] = std::string(ex.what());
             }
@@ -242,7 +257,7 @@ int RunCacheRefreshCommand(std::shared_ptr<ConfigManager> config_manager,
     // The one-shot is how cron/k8s deployments without a long-running writer refresh,
     // so it is also where their compaction has to happen. Due-ness comes from the
     // audit log, so a frequent cron does not compact on every run.
-    if (!lock_error) {
+    if (lock_error.empty()) {
         try {
             if (cache_manager->compactionDue(config_manager, std::chrono::system_clock::now())) {
                 cache_manager->performCompaction(config_manager);
@@ -258,8 +273,8 @@ int RunCacheRefreshCommand(std::shared_ptr<ConfigManager> config_manager,
     if (!native_database.empty()) {
         summary["database"] = native_database;
     }
-    if (lock_error) {
-        summary["error"] = CatalogLockMessage(hint_path, native_database);
+    if (!lock_error.empty()) {
+        summary["error"] = lock_error;
     }
     out << summary.dump() << std::endl;
     return failed > 0 ? 1 : 0;

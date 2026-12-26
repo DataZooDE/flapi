@@ -29,7 +29,7 @@ host of an embedded flAPI opened).
 | `snapshot_id` in audit rows, `{{cache.snapshotId}}` | null, absent | the snapshot |
 | Retention, compaction, expiry of the audit log's snapshots | nothing to do; gc answers `not_applicable`, compact `400 ducklake_disabled` | yes |
 | `AT (...)` | `400 time_travel_requires_ducklake` (`RequestHandler`); a warning at load (`collectDuckLakeOnlyWarnings`) | yes |
-| `drop-table` | only a table whose newest relevant audit row is a refresh (`isNativeCacheTable`): the main database can hold the user's own tables | any table of the catalog that no endpoint uses |
+| `drop-table` | only a table whose newest relevant audit row is a refresh (`isNativeCacheTable`): the main database can hold the user's own tables. The same check comes before every refresh (`requireOwnTable`) and before a table is served as a cache (`cacheBuilt`) | any table of the catalog that no endpoint uses |
 | `total_count` reuse | no, it is tagged with snapshot ids | yes |
 
 `{{cache.catalog}}` of a native cache can be a file name that SQL does not accept
@@ -624,8 +624,9 @@ caches in a `:memory:` database `if-empty` behaves like `always`.
 gives each item's `duration_ms`, `rows_affected` and, with `--full`,
 `"full": true`; it also compacts when compaction is due. With native caches it
 writes the server's database file, names it as `database` in the summary, refuses
-`:memory:` (exit 2), and answers `a running flapi has <file> open; ...` while a
-server holds it. If a running server holds a DuckLake catalog's lock it prints
+`:memory:` (exit 2), and answers `<file> is open in <program> (PID <n>). ...` while
+another process holds it (`LockedCacheMessage`; a lock on any other file, such as an attached source, keeps
+DuckDB's own message). If a running server holds a DuckLake catalog's lock it prints
 `{"error":"a running flapi holds the DuckLake catalog lock; refresh through the server: flapii cache refresh <path> (if the holders are read-only replicas, stop the replicas, or use a Postgres/SQLite/MySQL DuckLake catalog, which a writer and replicas can share)"}`
 and exits 1. A server or replica that cannot attach a locked DuckDB-file catalog
 fails with `Failed to attach DuckLake catalog: another process holds the lock ...`

@@ -164,6 +164,7 @@ grep -i "cache build failed" server.log
 | Body / health | Cause | Fix |
 |---|---|---|
 | `cache_warming` "still being built"; health `starting` | Warm-up in progress | Wait; size the startup probe for the build time |
+| `the table <schema>.<table> is already in the database and flAPI did not build it` | `cache.table` names one of your own tables; the refresh did not start and the endpoint answers 503 | Another `cache.table` or `cache.schema`, or drop the table yourself |
 | `cache_build_failed`; health `degraded` (503) | First build failed: SQL error, a bare `SELECT` (`statement N of the template is a bare SELECT`), or the script left no table | Fix the cache template, `flapii cache refresh <path>` |
 | `cache_not_built`; health `degraded` (200) with `unbuilt` | Warm-up skipped | `flapii cache refresh <path>` or drop `--no-cache-warmup`. On a read-only replica: refresh on the writer; the replica serves it within ~5 s (log `now exists in the shared catalog`) |
 | `The database is busy; retry shortly.` | Lock contention (a write or another process) | Retry; avoid a second process on the same DuckLake catalog |

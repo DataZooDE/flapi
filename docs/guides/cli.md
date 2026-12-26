@@ -697,7 +697,7 @@ the server starts in. The server locks that file while it runs; you then get,
 with exit `1`:
 
 ```json
-{"error":"a running flapi has /home/you/flapi-work/demo/flapi_cache.db open; refresh through the server: flapii cache refresh /sample-cached"}
+{"error":"/home/you/flapi-work/demo/flapi_cache.db is open in /home/you/.local/bin/flapi (PID 4711). If that is a flapi server, refresh through it: flapii cache refresh /sample-cached"}
 ```
 
 A server is running: use `flapii cache refresh <path>`. No server, or a
@@ -834,7 +834,7 @@ Add `&target=cache` to check a cache's populate template the same way.
 | A YAML edit has no effect | Endpoint YAML is read only at startup and on reload | `flapii endpoints reload <path>`; new files: `--file` |
 | `reload /x` → `404 Endpoint not found` | The server never loaded that file | `flapii endpoints reload --file sqls/x.yaml` |
 | `error: unknown option '--endpoint'` from flapii | `--endpoint` belongs to the server's one-shot `flapi cache refresh` | flapii takes the path as an argument: `flapii cache refresh <path>` |
-| `flapi cache refresh` → `a running flapi has … open` (or `holds the DuckLake catalog lock`) | A server has the cache file open | Refresh through it: `flapii cache refresh <path>` |
+| `flapi cache refresh` → `… is open in … (PID …)` (or `holds the DuckLake catalog lock`) | A server has the cache file open | Refresh through it: `flapii cache refresh <path>` |
 | `log-level get` vs `--log-level` | `GET /api/v1/_config/log-level` returns the active startup level immediately | Update at runtime with `set <level>` |
 | `[DEP0169] DeprecationWarning: url.parse()` on stderr | Printed by older Node/CLI builds (`26.6.13`) | Upgrade to `26.11.26` |
 | `flapii --version` prints `26.11.26`, not the server's version | It is the CLI's own version | `flapii health` shows `server.version` |

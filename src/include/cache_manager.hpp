@@ -339,7 +339,8 @@ private:
     std::set<std::thread::id> active_refresh_threads_;
     std::atomic<int> audit_events_since_prune_{0};
     /// Creates audit.sync_events in the cache catalog, once per process; false when it is not there.
-    bool ensureAuditTables(std::shared_ptr<ConfigManager> config_manager);
+    /// `error` receives the reason.
+    bool ensureAuditTables(std::shared_ptr<ConfigManager> config_manager, std::string* error = nullptr);
     std::mutex audit_tables_mutex_;
     bool audit_tables_ready_ = false;
 
@@ -504,9 +505,19 @@ private:
     std::optional<std::chrono::system_clock::time_point> newestSnapshotTimeForKey(
         std::shared_ptr<ConfigManager> config_manager, const CacheKey& key);
     /// `expression` over the successful refreshes the audit log has for a native cache table.
-    /// Without snapshots the log is what tells when, and whether, flAPI wrote a table.
+    /// Without snapshots the log is what tells when, and whether, flAPI wrote a table. Names are
+    /// compared as DuckDB does, ignoring case. All of them throw when the database cannot answer:
+    /// "no record" and "could not look" must not be confused.
     std::optional<std::string> lastNativeRefresh(const CacheKey& key, const std::string& expression);
     bool isNativeCacheTable(const CacheKey& key);
+    bool nativeTableExists(const CacheKey& key);
+    /// Whether there is a table to serve that a refresh built. The native backend shares its database with
+    /// the user's own tables, and one of those must not pass for a cache. A failed lookup reads as "no".
+    bool cacheBuilt(const std::shared_ptr<ConfigManager>& config_manager, const CacheKey& key);
+    /// Throws when the table a native refresh would write is there and is not flAPI's.
+    void requireOwnTable(const std::shared_ptr<ConfigManager>& config_manager, const CacheKey& key);
+    /// Prunes the audit log once every kAuditPruneEvery events.
+    void auditEventAdded(const std::shared_ptr<ConfigManager>& config_manager);
 
     mutable std::mutex inflight_mutex_;
     std::set<CacheKey> inflight_refreshes_;
