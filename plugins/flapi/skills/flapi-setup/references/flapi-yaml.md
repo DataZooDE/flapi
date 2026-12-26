@@ -48,7 +48,7 @@ A map of `name -> {init, properties, serialize-access}`. Recipes are in
 
 | Key | Default | Notes |
 |---|---|---|
-| `duckdb.db_path` | `./flapi_cache.db` when an endpoint has a native cache, else in-memory | the DuckDB database file. The default is in the directory flapi is started from; `':memory:'` keeps nothing on disk. One flapi process per file |
+| `duckdb.db_path` | `./flapi_cache.db` when an endpoint has a native cache, else in-memory | the DuckDB database file. The default is in the directory flAPI is started from; `':memory:'` keeps nothing on disk. One flAPI process per file |
 | `duckdb.default-extensions` | `[httpfs, ducklake, fts, json, postgres, sqlite, parquet]` | installed and loaded at startup; built-in `json`/`parquet` are skipped; `[]` = none; must be a list |
 | `duckdb.allow-unsigned-extensions` | `true` | passed to DuckDB `allow_unsigned_extensions` before opening; warns under `restricted` when `true`; set `false` to require signed extensions |
 | `duckdb.<any DuckDB setting>` | – | passed through, e.g. `threads`, `max_memory`, `access_mode`, `extension_directory`, `default_order` |

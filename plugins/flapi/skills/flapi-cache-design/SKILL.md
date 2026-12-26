@@ -106,7 +106,7 @@ flapi is **started from**, created only when an endpoint has a cache. Startup lo
 
 | | `native` (default) | `ducklake` |
 |---|---|---|
-| Several flapi processes on one cache | no: one process per file | one writer, many read-only replicas |
+| Several flAPI processes on one cache | no: one process per file | one writer, many read-only replicas |
 | Time travel, retention, `gc`, compaction | no | yes |
 | Cache in a bucket | no | yes |
 | Modes, schedules, warm-up, write-through, audit log | yes | yes |

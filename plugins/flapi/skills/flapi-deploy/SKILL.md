@@ -174,7 +174,7 @@ docker exec api bash -c 'exec 3<>/dev/tcp/127.0.0.1/8080 && printf "GET /health/
 ```
 
 A relative property path (`./data/x.parquet`) resolves against the mounted config directory.
-Mount the config read-only and keep what flapi writes on a volume, with absolute paths:
+Mount the config read-only and keep what flAPI writes on a volume, with absolute paths:
 `duckdb.db_path: /var/lib/flapi/flapi.db` (native caches), or the DuckLake catalog and data.
 
 Bake the config, its data and a prebuilt cache into an image (in CI first: `flapi cache

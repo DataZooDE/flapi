@@ -13,7 +13,7 @@
 - One process per file. A second one does not start: `Failed to open database <file>: ... A
   DuckDB file serves one process at a time`. On Kubernetes use one replica with a `Recreate`
   strategy, or a volume per pod (StatefulSet); N pods mean N refreshes at the source.
-- The default is the directory flapi starts in. That must be writable: with a non-root user
+- The default is the directory flAPI starts in. That must be writable: with a non-root user
   or a read-only root filesystem set `db_path` to a volume (else startup stops and says so).
 - Disk: a full refresh writes the new copy before the old one is freed, and flAPI frees old
   copies once they add up to 16 MB. Plan for twice the largest cache table plus that; the
@@ -43,9 +43,8 @@ flapi cache refresh -c flapi.yaml --endpoint /orders --full   # drop and rebuild
 
 ## The native file lock
 
-While a server has the native file open the one-shot exits `1`: `a running flapi has <file>
-open; refresh through the server: flapii cache refresh <path>`. Stop the server first, or
-refresh through it.
+While a server has the native file open the one-shot exits `1`. The error names the file and
+the way out: stop the server first, or refresh through it with `flapii cache refresh <path>`.
 
 ## The DuckLake DuckDB-file catalog lock
 
