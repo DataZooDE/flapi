@@ -917,7 +917,7 @@ A cache counts as **failed** only when no table exists to serve: its first build
 logged once, with the reason.
 
 `caches.ready` counts caches that are ready and current; a `stale` cache (serving its last snapshot
-while refreshes fail) is counted in `caches.stale` only, no longer in `ready`.
+while refreshes fail) is counted in `caches.stale` only.
 
 If a data request has been in flight for `stall-timeout-s` seconds or longer (top-level key, default
 `60`, `0` disables), `/health` returns `503` with `"status": "stalled"`, `"stalled_after_s"` and

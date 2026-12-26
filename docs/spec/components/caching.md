@@ -341,13 +341,12 @@ Identifiers flAPI builds itself (the DuckLake alias in `ATTACH`/`DETACH`, `CREAT
 every catalog-qualified statement) are double-quoted, so `alias: my-lake` and `schema: my-schema` work.
 
 Attach names are instance-wide in DuckDB. Two populate templates that each run
-`DETACH DATABASE IF EXISTS src; ATTACH ... AS src (READ_ONLY)` used to run in
-parallel and hit `INTERNAL Error: Database name src was already used by a different
-database for this meta transaction`, which INVALIDATES the database: every later
-query failed with `database has been invalidated` until restart. Measured with three
-such caches refreshed concurrently, five rounds: all 15 refreshes now succeed (about
-1.5 s in all for 20k/5k/10k-row sources); before, the first round invalidated the
-database. The user-facing recipe still gives each populate template a unique alias,
+`DETACH DATABASE IF EXISTS src; ATTACH ... AS src (READ_ONLY)` must not run in
+parallel: they hit `INTERNAL Error: Database name src was already used by a different
+database for this meta transaction`, which INVALIDATES the database, and every later
+query fails with `database has been invalidated` until restart. Three such
+caches asked to refresh at once, five rounds: all 15 refreshes succeed, in about 1.5 s for
+20k/5k/10k-row sources. The user-facing recipe still gives each populate template a unique alias,
 and keeps uncached endpoints off those aliases (they exist only after a refresh).
 
 `DatabaseHealth` (`src/database_health.cpp`) is the safety net for any other cause:
@@ -597,14 +596,13 @@ The registry follows the endpoint table. `ConfigManager::addEndpointsChangedList
 calls `CacheManager::syncReadinessWithEndpoints` after every change (create, update,
 delete, reload, reload-file, the MCP config tools): an entry for a table no endpoint
 names any more is dropped with its refresh stats, a newly named table starts `Ready`
-when it exists in the catalog, else `Unbuilt`. A changed `cache.table` used to have no
-entry (its GET answered 500) and the old one stayed in `/health` until restart.
+when it exists in the catalog, else `Unbuilt`.
 
 The registry is initialised **once**: `DatabaseManager::initializeDatabase` calls
 `CacheManager::initializeReadiness` (`src/database_manager.cpp`) before the HTTP
 thread exists, so `/health` and cached endpoints are `Starting` from the very first
-request. `warmUpCaches`/`warmUpCachesAsync` no longer re-run it (that `clear()`ed the
-registry under a live server and let `/health` briefly report `ready`, #198); a reload
+request. `warmUpCaches`/`warmUpCachesAsync` must not re-run it: clearing the registry under a
+live server would let `/health` briefly report `ready` (#198); a reload
 goes through `syncReadinessWithEndpoints`. A read-only replica never warms up, so
 `initializeReadiness` settles it synchronously: `Ready` when the table exists in the
 catalog, else `Unbuilt` - a never-built table answers `cache_not_built` from the first

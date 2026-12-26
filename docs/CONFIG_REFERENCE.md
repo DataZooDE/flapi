@@ -655,19 +655,6 @@ Snapshot-based caching with time travel, retention and a catalog that several in
 | `cache.ducklake.data-inlining-row-limit` | integer | - | Maximum rows to inline in metadata. Keep it to a few thousand: at or above the size of a large merge delta (~112k rows at 200000) refreshes were 60-100x slower |
 | `cache.ducklake.override-data-path` | boolean | `false` | Attach with `OVERRIDE_DATA_PATH`: use this `data-path` although the catalog recorded another one. A catalog stores its data path as an absolute path, so a catalog prebuilt elsewhere (CI, another directory, another image path) otherwise fails with `DATA_PATH parameter ... does not match existing data path in the catalog` |
 
-#### Migrating from the `ducklake:` block
-
-The top-level `ducklake:` block was removed. A configuration that still has it does not start. For a
-block with `enabled: true` the error lists each key it found with its new name. No data changes, only `flapi.yaml`:
-
-| Before | Now |
-|--------|-----|
-| `ducklake: {enabled: true}` | `cache: {backend: ducklake}` |
-| `ducklake: {enabled: false}` | remove the block |
-| `warmup` in the block | `cache.warmup` |
-| `scheduler` in the block | `cache.scheduler` |
-| every other key in the block | the same key under `cache.ducklake` |
-
 ```yaml
 cache:
   backend: ducklake
@@ -788,8 +775,8 @@ Configures the Model Context Protocol (MCP) server.
 > **MCP has no port or host of its own.** It is served by the same server as the
 > REST API, on the HTTP port and host (`http-port`, `-p/--port`/`FLAPI_PORT`,
 > `--host`/`FLAPI_HOST`), at `mcp.path` (default `/mcp`) and at `/mcp/jsonrpc`. `mcp.port`, `mcp.host` and
-> `mcp.allow-list-changed-notifications` were documented in earlier versions but
-> never took effect; flAPI now logs a warning when any of them is set.
+> `mcp.allow-list-changed-notifications` have no effect; flAPI logs a warning when any of
+> them is set.
 
 **MCP Authentication:**
 
@@ -876,8 +863,7 @@ applies per block, and the same goes for the global block and `mcp.auth`.
 An enabled block whose `type` is not a scheme flAPI has (a typo such as `basci`) fails to load, and is
 refused on reload, with `AUTH_UNKNOWN_TYPE: Endpoint GET /x has auth type 'basci', which is not a scheme
 flAPI supports. Valid types: basic, bearer, jwt (alias of bearer), oidc.` The same applies to the global
-block and to `mcp.auth.type` (which also accepts `jwt`). Such a block used to answer 401 to every request
-and log nothing.
+block and to `mcp.auth.type` (which also accepts `jwt`).
 
 **Basic-auth cost.** A PBKDF2 hash at 600 000 iterations costs ~165 ms of CPU to check, and Basic auth
 sends the password with every request. flAPI remembers a **successful** check for 5 minutes (at most
@@ -2221,9 +2207,8 @@ Special variables available in cache-enabled SQL templates:
 | `{{cache.snapshotTimestamp}}` / `{{cache.snapshotId}}` | Native: the start (UTC) of the last successful refresh, and no id. DuckLake: commit time (UTC) and id of the newest snapshot that wrote this table before this refresh, i.e. its last refresh that changed rows (a 0-row refresh writes none). Read before this refresh writes anything, so it is never this refresh's own snapshot. **Not** the same value as `previousSnapshotTimestamp` when a `cursor:` is configured — see below. Do not use it as an incremental watermark. Kept with `--full`. |
 | `{{cache.previousSnapshotId}}` | The same snapshot id. Absent on a native cache, for a table no snapshot has touched yet, and with `--full`. It is **kept** when a `cursor:` is configured but no watermark can be read (an empty cache table, a value that does not match `cursor.type`): there only `previousSnapshotTimestamp` is erased, so guard the full-load branch on `{{^cache.previousSnapshotTimestamp}}`. |
 
-> `{{cache.currentSnapshotTimestamp}}` appeared in an earlier version of this
-> table and has never existed — the implemented name is
-> `{{cache.snapshotTimestamp}}`. A template using the old name renders an empty
+> `{{cache.currentSnapshotTimestamp}}` does not exist; the name is
+> `{{cache.snapshotTimestamp}}`. A template using the wrong name renders an empty
 > string, which inside a `WHERE ... > TIMESTAMP '...'` is a SQL error rather
 > than a silent one.
 >

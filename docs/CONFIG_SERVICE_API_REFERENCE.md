@@ -538,8 +538,8 @@ still served, they are unloaded and the answer is `200`:
  "message": "Endpoint file no longer exists; its endpoints were unloaded"}
 ```
 
-It used to answer `404` and leave the routes loaded. `POST .../endpoints/{slug}/reload` on an endpoint whose
-YAML was deleted does the same (`"status": "removed"`).
+`POST .../endpoints/{slug}/reload` on an endpoint whose
+YAML was deleted unloads it, too (`"status": "removed"`).
 
 **CLI:** `flapii endpoints reload --file sqls/orders_post.yaml`
 
@@ -725,8 +725,7 @@ Content-Type: application/json
 `expanded` is the SQL the serving path runs: a `{{ params.x }}` whose field has a typed validator
 (`int`, `number`, `boolean`, `date`, `time`, ...) is a `?` placeholder and its value is bound, listed in
 `bindings` in placeholder order (`value` is `null` for an absent parameter: the placeholder binds NULL).
-The value used to be pasted into `expanded`, which showed SQL that never runs (`ALFKI IS NULL OR ...`,
-or `( IS NULL OR c <= )` for an absent value). `{{{ }}}` and untyped fields are still substituted.
+`{{{ }}}` and untyped fields are substituted.
 
 `?target=cache` renders the cache populate template as the next refresh would (no bindings). When the
 cursor watermark read from the cache table does not match `cursor.type` (it is then dropped and the
@@ -751,7 +750,7 @@ and then checked, **never run**:
    transaction, and a `CREATE TABLE ... AS` as `... WITH NO DATA`, so a later statement that writes the
    table they create (`MERGE INTO` on a first build) is bound against its real columns.
 4. for `target=cache`, an `ATTACH ... (READ_ONLY)` in the template is executed, so the statements that
-   read the attached database are checked against it (they used to fail with `schema src does not exist`).
+   read the attached database are checked against it.
    A `DETACH` is executed only for a database this check attached; a database the server already has
    attached is used as it is (a `not_checked` warning, or `stale` if its file was replaced since). Everything the check attached is detached again afterwards. An `ATTACH`
    without `READ_ONLY` is not executed: it is a `not_checked` warning, and so is every statement that
@@ -984,8 +983,7 @@ this refresh committed; it is absent when the refresh committed none (for exampl
 change). When a refresh of the same
 table is already running (warm-up, the scheduler, another request) nothing is started and the answer is
 **`409`** with a `Retry-After: 5` header and the body
-`{"status": "already_running", "endpoint": ..., "full": ...}`. It used to be a `200` with that body, which a
-script could not tell from a refresh that ran. A client that only needs the cache to be fresh can wait
+`{"status": "already_running", "endpoint": ..., "full": ...}`. A client that only needs the cache to be fresh can wait
 `Retry-After` seconds and ask again; `flapii cache refresh` reports it and exits non-zero.
 
 `full` is `true` when the refresh loaded the whole source: `?full=true`, a full-mode cache (no
@@ -995,9 +993,9 @@ The audit row records the same value (column `full`).
 Refreshes run **one at a time** - populate script, retention and audit row - and so
 do compaction, garbage collection, `drop-table` and `?target=cache&validate_only=1`. A refresh of another
 table waits for the running one; a second refresh of the SAME table answers `409 already_running` at once.
-Two populate templates that `DETACH DATABASE IF EXISTS src; ATTACH ... AS src` used to run in parallel
-and collide on the alias ("Database name src was already used by a different database for this meta
-transaction"), which invalidates the DuckDB database (see `503 database_invalidated` below).
+Two populate templates that `DETACH DATABASE IF EXISTS src; ATTACH ... AS src` would, run in parallel,
+collide on the alias ("Database name src was already used by a different database for this meta
+transaction"), and that invalidates the DuckDB database (see `503 database_invalidated` below).
 Serialisation prevents that crash; still give each populate template its own alias (`src_orders`,
 `src_events`), because an attach is process-wide and a shared one is detached under whatever else reads it.
 
@@ -1142,7 +1140,7 @@ No body (or `{}`) compacts the whole catalog. `endpoint` (with an optional `meth
 
 `files_rewritten` is present when DuckLake reports how many files it replaced. An audit row with
 `sync_type` `compaction` is recorded: a catalog-wide run under an empty `cache_table` AND an empty
-`cache_schema` (it used to be `main`), a table run under that table.
+`cache_schema`, a table run under that table.
 
 | Status | When |
 |--------|------|

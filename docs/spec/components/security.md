@@ -179,8 +179,7 @@ Loads Basic-auth users (`{"auth":[{username, password, roles}]}`) from AWS Secre
 (`AuthMiddleware::initializeAwsSecretsManager` -> `AwsHelper::loadUsers`, `src/auth_middleware.cpp`).
 
 - **Where the users live & rotation.** Parsed into `AwsHelper`'s in-memory map, keyed by `secret-name`, behind `secrets_mutex_`. They
-  used to be a table `auth_<name>` in the main DuckDB, readable by every SQL template and listed by the
-  schema API (#254). A secret shared by several endpoints is fetched once. Secrets support periodic background
+  are not in DuckDB, where every SQL template could read them and the schema API would list them (#254). A secret shared by several endpoints is fetched once. Secrets support periodic background
   rotation via `from-aws-secretmanager.refresh` (e.g. `5m`), on-demand refresh via
   `POST /api/v1/_config/auth/secrets/refresh`, and runtime endpoint changes via
   `AuthMiddleware::onEndpointsChanged()` (`#257`): updated secrets invalidate cached PBKDF2 verifications,

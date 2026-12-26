@@ -856,7 +856,7 @@ cache:
 ```
 
 The next start builds `/segments` in the new catalog. Its templates stay as they
-are, and `flapi_cache.db` is no longer used; delete it when you like.
+are. DuckLake does not use `flapi_cache.db`; delete it when you like.
 
 Every refresh that writes rows now commits a **snapshot**; the audit row
 records its `snapshot_id` (null for a 0-row refresh, which writes none).

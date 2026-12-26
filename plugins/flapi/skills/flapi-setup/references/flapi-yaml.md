@@ -67,8 +67,8 @@ startup error. See `flapi-deploy`.
 
 ## cache (where endpoint caches live; optional)
 
-Not the endpoint `cache:` block: that one is in the endpoint's own file and switches its cache on. The
-top-level `ducklake` block of an earlier version stops startup with a list of the new names.
+Not the endpoint `cache:` block: that one is in the endpoint's own file and switches its cache on.
+DuckLake settings go under `cache.ducklake`; at the top level they stop startup.
 
 | Key | Default | Notes |
 |---|---|---|
