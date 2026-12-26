@@ -9,13 +9,13 @@ description: >
   instructions. Covers connecting Claude Code, Claude Desktop and other clients and
   calling tools/list and tools/call with curl. Use when a user wants an MCP tool,
   resource or prompt, needs an agent to call their SQL, or an MCP call misbehaves.
-version: 26.12.20
+version: 26.12.26
 user-invocable: false
 ---
 
 # flAPI MCP Cheat Sheet
 
-**flAPI:** v26.12.20 | **Skill:** Develop | **See also:** `flapi-rest`, `flapi-auth`, `flapi-live-config`, `flapi-testing`, `flapi-operate`
+**flAPI:** v26.12.26 | **Skill:** Develop | **See also:** `flapi-rest`, `flapi-auth`, `flapi-live-config`, `flapi-testing`, `flapi-operate`
 
 MCP is served on the **same port as REST**, at `POST /mcp` (JSON-RPC 2.0; `mcp.path` moves it)
 and always at `POST /mcp/jsonrpc` too.
@@ -143,6 +143,7 @@ become `string` with `format`. A string validator's `regex` becomes `pattern`, a
 | `name` | required | Tool name in `tools/list` / `tools/call` |
 | `description` | required | What the agent reads. Scanned (below) |
 | `result-mime-type` | `application/json` | MIME type of the result |
+| `ui-resource` | - | `ui://...` URI of the tool's MCP App; the app is served by a C++ host that embeds flAPI |
 | `allowed-roles` | unset | Roles that may call it. **Required on every tool once `mcp.auth.enabled: true`**: a tool without it is denied. `[]` denies everyone. Ignored while MCP auth is off |
 | `response.max-rows` | unset | Cap rows returned to the agent (at least 1). The query stops within about one chunk (~2048 rows) of the cap; the result carries `structuredContent.truncated` |
 | `response.redact-columns` | `[]` | Replace these columns' values with `"<redacted>"` (the key stays) |

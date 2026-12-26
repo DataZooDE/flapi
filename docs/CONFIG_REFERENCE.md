@@ -1,6 +1,6 @@
 # flAPI Configuration Reference
 
-**flAPI Version:** v26.12.20 (releases are numbered `vYY.MM.DD`)
+**flAPI Version:** v26.12.26 (releases are numbered `vYY.MM.DD`)
 **DuckDB Version:** 2.0.1
 
 This document provides a complete reference for all configuration options in flAPI, the SQL-to-API framework that generates REST APIs and MCP tools from SQL templates.
@@ -1514,6 +1514,7 @@ MCP tools expose SQL queries as callable tools for AI models.
 | `mcp-tool.name` | string | **required** | Unique tool name (alphanumeric, underscores) |
 | `mcp-tool.description` | string | **required** | Tool description for AI models |
 | `mcp-tool.result-mime-type` | string | `application/json` | Result MIME type |
+| `mcp-tool.ui-resource` | string | - | MCP App of this tool, a `ui://...` URI (anything else stops startup). Clients that support MCP Apps get it as `_meta.ui.resourceUri` in `tools/list` and `tools/call`. The app itself is served by a C++ host that embeds flAPI (`mcp_ui_resource_provider`) |
 | `mcp-tool.allowed-roles` | array[string] | - | Required roles to call this tool (required when `mcp.auth.enabled: true`; `["*"]` permits any authenticated caller) |
 | `mcp-tool.async` | boolean | `false` | Enable MCP 2026-07-28 Tasks execution (`task`-augmented `tools/call` runs on background worker threads) |
 | `mcp-tool.async-after-ms` | integer | `0` | Wait up to this many milliseconds synchronously before promoting an `async: true` call to a background task |
@@ -2403,7 +2404,7 @@ OpenID Connect authentication with external identity providers.
 | `auth.oidc.enable-refresh-tokens` | boolean | `false` | Refresh tokens flag (parsed; unused by validation, warns at load) |
 | `auth.oidc.scopes` | array[string] | - | OAuth scopes (parsed; unused by validation, warns at load) |
 | `auth.oidc.jwks-cache-hours` | integer | `24` | JWKS cache duration |
-| `auth.oidc.jwks-cooldown-seconds` | integer | `30` | Cooldown after an unresolved unknown-`kid` JWKS miss |
+| `auth.oidc.jwks-cooldown-seconds` | integer | `30` | Cooldown after an unresolved unknown-`kid` JWKS miss, and after a failed discovery of the provider |
 
 **Example:**
 

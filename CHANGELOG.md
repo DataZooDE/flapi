@@ -2,7 +2,7 @@
 
 All notable changes to flAPI are documented here. Versions follow `vYY.MM.DD` (the date the binary set was cut). Earlier history is in the git log.
 
-## Unreleased
+## v26.12.26 — endpoint caches without DuckLake, and one `cache:` block for everything about caching
 
 ### Breaking
 
@@ -42,11 +42,21 @@ All notable changes to flAPI are documented here. Versions follow `vYY.MM.DD` (t
   - `AT (VERSION => ...)` and `AT (TIMESTAMP => ...)` answer `400 time_travel_requires_ducklake`;
     `--validate-config` warns about them, and about `retention` settings that only DuckLake reads.
   - `flapi pack` leaves the cache file out of the bundle.
+- **An MCP tool can open its own MCP App (`#318`).** `mcp-tool.ui-resource: ui://...` attaches the app to
+  the tool in `tools/list` and `tools/call` for clients that support MCP Apps. A C++ host that embeds
+  flAPI serves the app itself: `mcp_ui_apps`, `mcp_ui_resource_provider` and `mcp_tool_ui_uri` in
+  `flapi::Embedder::Options`.
 - **`examples/data/write-examples` is a project you can run.** Its write endpoints refresh the caches of
   the reading ones.
 
 ### Fixed
 
+- **Slow MCP calls no longer hold up other requests (`#317`).** They run on the same worker pool as REST
+  requests, so `/health` keeps answering. When the pool is full, the call gets `503` with `Retry-After`.
+- **An unreachable OIDC provider is not asked again on every request (`#317`).** After a failed discovery
+  flAPI waits `auth.oidc.jwks-cooldown-seconds` (default 30) before it tries again.
+- **No crash when the telemetry server closes the connection.** Telemetry is also silent in CI
+  environments, unless `DATAZOO_TELEMETRY_IN_CI=1` is set.
 - **A refresh in the first moments after startup is in the refresh history.** The audit table was still
   being created, and the row was lost.
 - **`examples/cloud-native/flapi-https.yaml` starts.** The connection its endpoints use was missing, and
