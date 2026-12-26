@@ -117,6 +117,29 @@ def dashboards(server):
     return {"open_dashboard": opened["content"][0], "description": description}
 
 
+def writes(server):
+    """Every write is in the cached read endpoint's next answer."""
+    user = ("api_user", "secret")
+
+    def customers():
+        return {c["customer_id"]: (c["name"], c["email"]) for c in rows(server.get("/customers"))}
+
+    server.request("POST", "/customers", expect=401, json={"name": "Eve", "email": "eve@example.com"})
+    made = server.request("POST", "/customers", expect=201, auth=user, json={"name": "Ada", "email": "ada@example.com"})
+    key = rows(made)[0]["customer_id"]
+    assert customers()[key] == ("Ada", "ada@example.com")
+    server.request("PUT", f"/customers/{key}", auth=user, json={"name": "Ada L."})
+    assert customers()[key] == ("Ada L.", "ada@example.com")
+    server.request("PATCH", f"/customers/{key}", auth=user, json={"email": "ada@example.org"})
+    assert customers()[key] == ("Ada L.", "ada@example.org")
+    server.request("DELETE", "/orders/1", auth=user)
+    assert rows(server.get("/orders")) == [{"order_id": 2, "item": "mouse"}]
+    # The first start makes customer 1, the second finds it and makes customer 2.
+    assert sorted(customers()) == list(range(1, key + 1)), "customers are kept over a restart"
+    return dict.fromkeys(["GET /customers", "POST /customers", "PUT /customers/:customer_id",
+                          "PATCH /customers/:customer_id", "/orders", "/orders/:order_id"])
+
+
 def host_orders(server):
     rows = server.get("/orders").json()["data"]
     assert [r["order_id"] for r in rows] == [1, 2, 3]
@@ -135,6 +158,7 @@ SERVED = {
     "flapi-bigquery-procedure.yaml": nothing_local,
     "mcp-apps/flapi.yaml": dashboards,
     "embed_host/flapi.yaml": host_orders,
+    "data/write-examples/flapi.yaml": writes,
 }
 # template.path is somebody's bucket or website: a local stand-in serves the templates.
 REMOTE = {"flapi-s3.yaml", "flapi-gcs.yaml", "cloud-native/flapi-s3.yaml", "cloud-native/flapi-https.yaml"}
@@ -150,8 +174,9 @@ def test_every_example_is_accounted_for():
 def start(name, project, home):
     env = {"HOME": str(home), "JWT_SECRET": JWT_SECRET, "OIDC_CLIENT_SECRET": "unused", "AWS_REGION": "eu-central-1"}
     config, cwd = f"examples/{name}", project
-    if name.startswith("mcp-apps/"):  # its README starts it from its own directory
-        config, cwd = "flapi.yaml", project / "examples/mcp-apps"
+    env["API_PASSWORD"] = "secret"
+    if name.startswith(("mcp-apps/", "data/write-examples/")):  # started from their own directory
+        config, cwd = "flapi.yaml", (project / "examples" / name).parent
     if name.startswith("embed_host/"):  # a host program, not flapi, runs this one
         return FlapiProcess(config, cwd, env=env, binary=embed_host_binary(),
                             program_args=["--config", config, "--port", "{port}"])
@@ -171,6 +196,38 @@ def test_example_serves_and_survives_a_restart(name, project, home):
                 assert not left_out, f"{name} serves endpoints this test never calls: {left_out}"
             assert server.stop() == 0, server.log()[-3000:]
     assert answers[0] == answers[1]
+
+
+DUCKLAKE = """
+cache:
+  backend: ducklake
+  ducklake:
+    metadata-path: ./cache.ducklake
+    data-path: ./cache_data
+"""
+
+
+def on_ducklake(name, text):
+    """The same example with its cache tables in DuckLake: its own commented block, where it has one."""
+    if "\n# cache:\n#   backend: ducklake\n" not in text:
+        assert not re.search(r"^cache:", text, re.M), name
+        return text + DUCKLAKE
+    native, block = re.search(r"^cache:\n(?:[ ].*\n)+", text, re.M), re.search(r"^# cache:\n(?:#   .*\n)+", text, re.M)
+    return text.replace(native[0], "").replace(block[0], re.sub(r"^# ", "", block[0], flags=re.M))
+
+
+@pytest.mark.parametrize("name", ["flapi.yaml", "data/write-examples/flapi.yaml"])
+def test_cached_example_serves_the_same_from_ducklake(name, project, home):
+    config = project / "examples" / name
+    config.write_text(on_ducklake(name, config.read_text()))
+    for _ in range(2):
+        with start(name, project, home) as server:
+            server.wait_for("/health")
+            shown = server.config("GET", "/project").json()
+            assert shown["cache"]["backend"] == "ducklake"
+            SERVED[name](server)
+            assert server.stop() == 0, server.log()[-3000:]
+    assert list(project.rglob("*.ducklake")) and not list(project.rglob("flapi_cache.db"))
 
 
 # ── templates in a bucket or on a website ─────────────────────────────────────────────────────────
@@ -211,7 +268,7 @@ def test_remote_example_loads_its_templates_and_serves(name, project, home, webs
             "GCS_ENDPOINT_URL": url, "GCS_ACCESS_KEY_ID": "GOOGTESTKEY", "GCS_SECRET_ACCESS_KEY": "y"})
         templates = pathlib.Path(root, path.split("://", 1)[1])
 
-    connection = "local-data" if "  local-data:" in text else "local-parquet"
+    connection = next(c for c in ("local-data", "local-parquet", "customers-parquet") if f"  {c}:" in text)
     source = "{{{ conn.path }}}" + ("" if name.startswith("cloud-native/") else "customers.parquet")
     templates.mkdir(parents=True)
     (templates / "remote.yaml").write_text(REMOTE_ENDPOINT.format(connection=connection))
@@ -222,6 +279,20 @@ def test_remote_example_loads_its_templates_and_serves(name, project, home, webs
     with FlapiProcess(config, config.parent, env=env) as server:
         server.wait_for("/health")
         assert server.get("/remote/customers").json()["data"] == [{"customers": 1500}]
+
+
+def test_https_example_serves_the_templates_of_this_repository(project, home, website):
+    """flapi-https.yaml as shipped, against a copy of what raw.githubusercontent.com serves for main."""
+    root, url = website
+    shutil.copytree(EXAMPLES / "sqls", root / "DataZooDE/flapi/main/examples/sqls")
+    config = project / "examples/cloud-native/flapi-https.yaml"
+    config.write_text(config.read_text().replace("  path: https://raw.githubusercontent.com/", f"  path: {url}/"))
+    with FlapiProcess(config, config.parent, env={"HOME": str(home)}) as server:
+        server.wait_for("/health")
+        found = rows(server.get("/customers/?segment=AUTOMOBILE", auth=ADMIN))
+        assert found and {c["segment"]["segment"] for c in found} == {"AUTOMOBILE"}
+        basic = {"Authorization": "Basic YWRtaW46c2VjcmV0"}
+        assert "BUILDING" in str(server.tool("customer_lookup", {"segment": "BUILDING"}, headers=basic)["content"])
 
 
 @pytest.mark.parametrize("name", sorted(VALIDATED))

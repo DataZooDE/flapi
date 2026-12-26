@@ -41,6 +41,15 @@ void writeCached(TempTestConfig& temp, const std::string& name) {
     temp.writeSqlTemplate(name + "_cache.sql", kCreate);
 }
 
+// The directory flapi is started from, for as long as this lives.
+struct StartedFrom {
+    explicit StartedFrom(const std::filesystem::path& dir) : previous(std::filesystem::current_path()) {
+        std::filesystem::current_path(dir);
+    }
+    ~StartedFrom() { std::filesystem::current_path(previous); }
+    std::filesystem::path previous;
+};
+
 // A project with one cached endpoint and its database, open.
 struct Opened {
     explicit Opened(TempTestConfig& temp) : config(temp.createConfigManager()), db(std::make_shared<DatabaseManager>()) {
@@ -88,15 +97,11 @@ TEST_CASE("The catalog of native caches is flAPI's own database", "[cache_native
         TempTestConfig temp(nativeConfig("duckdb:\n  db_path: ./my-cache.db\n"), "native_quoted");
         writeCached(temp, "orders");
         temp.writeSqlTemplate("orders_cache.sql", kCreate);
-        const auto previous = std::filesystem::current_path();
-        std::filesystem::current_path(temp.dirPath());
-        {
-            Opened o(temp);
-            REQUIRE(o.config->getCacheCatalog() == "my-cache");
-            o.refresh("/orders");
-            REQUIRE(o.one("SELECT CAST(id AS VARCHAR) AS v FROM \"my-cache\".cache.orders") == "1");
-        }
-        std::filesystem::current_path(previous);
+        const StartedFrom dir(temp.dirPath());
+        Opened o(temp);
+        REQUIRE(o.config->getCacheCatalog() == "my-cache");
+        o.refresh("/orders");
+        REQUIRE(o.one("SELECT CAST(id AS VARCHAR) AS v FROM \"my-cache\".cache.orders") == "1");
     }
     SECTION("DuckLake's is its alias") {
         TempTestConfig temp(nativeConfig("cache:\n  backend: ducklake\n  ducklake:\n    alias: lake\n"
@@ -195,6 +200,26 @@ TEST_CASE("Snapshot jobs do nothing on a native cache", "[cache_native]") {
     REQUIRE(o.cache->performCompaction(o.config).status == "skipped");
     REQUIRE_FALSE(o.cache->compactionDue(o.config, std::chrono::system_clock::now()));
     REQUIRE(o.one("SELECT CAST(count(*) AS VARCHAR) AS v FROM memory.audit.sync_events") == "1");
+}
+
+TEST_CASE("The database file does not gain a copy with every rebuild", "[cache_native][file_size]") {
+    TempTestConfig temp(nativeConfig("duckdb:\n  db_path: ./grow.db\n"), "native_growth");
+    writeCached(temp, "orders");
+    // About 2.5 MB a time, of which DuckDB's write-ahead log sees a few KB.
+    temp.writeSqlTemplate("orders_cache.sql",
+                          "CREATE OR REPLACE TABLE {{cache.catalog}}.{{cache.schema}}.{{cache.table}} AS "
+                          "SELECT i AS id, hash(i) AS h FROM range(250000) t(i)");
+    const StartedFrom dir(temp.dirPath());
+    Opened o(temp);
+    o.refresh("/orders");
+    const auto one_copy = std::filesystem::file_size("grow.db");
+    REQUIRE(one_copy > 1'000'000);
+    for (int i = 0; i < 40; ++i) {
+        o.refresh("/orders");
+    }
+    INFO("one copy " << one_copy << ", after 41 " << std::filesystem::file_size("grow.db"));
+    REQUIRE(std::filesystem::file_size("grow.db") < 16 * 1024 * 1024 + 4 * one_copy);
+    REQUIRE(o.one("SELECT CAST(count(*) AS VARCHAR) AS v FROM grow.cache.orders") == "250000");
 }
 
 TEST_CASE("Only tables flAPI built are dropped from its database", "[cache_native][drop_table]") {

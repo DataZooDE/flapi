@@ -164,7 +164,7 @@ def test_a_db_path_whose_name_is_no_plain_identifier(project, db_file):
     with p.start() as server:
         server.wait_for()
         assert ids(server) == [1, 2, 3]
-        assert server.get("/quoted").json()["data"][0]["catalog"] == pathlib.Path(db_file).stem
+        assert server.get("/quoted").json()["data"][0]["catalog"] == db_file.split(".")[0]
         assert refresh(server)["status"] == "refreshed"
         assert len(audit(server)) == 2
         rows = server.config("GET", "/metrics").json()["caches"]
@@ -253,7 +253,7 @@ def test_the_watermark_without_a_cursor_is_the_start_of_the_last_refresh(project
         assert first["full"] is True and first["snapshot_id"] is None
 
         shown = server.config("POST", "/endpoints/-orders/template/expand?target=cache", json={"parameters": {}}).json()
-        started = datetime.strptime(first["sync_started_at"][:23], "%Y-%m-%d %H:%M:%S.%f")
+        started = datetime.fromisoformat(first["sync_started_at"][:23])
         assert before - timedelta(seconds=1) <= started <= utc()
         assert started.strftime("%Y-%m-%d %H:%M:%S.%f")[:23] in shown["expanded"], shown
 
@@ -269,15 +269,16 @@ def test_the_watermark_without_a_cursor_is_the_start_of_the_last_refresh(project
         refresh(server, expect=400)
         again = server.config("POST", "/endpoints/-orders/template/expand?target=cache", json={"parameters": {}}).json()
         last_good = [e for e in audit(server) if e["status"] == "success"][0]["sync_started_at"][:23]
-        assert last_good in again["expanded"]
+        assert last_good.replace("T", " ") in again["expanded"]
         shutil.move(p.root / "away", p.root / "orders.csv")
 
         assert refresh(server, query="?full=true")["full"] is True
         assert ids(server) == [1, 4]
         server.stop()
+    p.orders([(5, 50, utc(60).strftime("%Y-%m-%d %H:%M:%S"))])
     with p.start() as server:   # warmup: always, so the start refreshes: incrementally, from the kept audit log
         server.wait_for()
-        assert audit(server)[0]["full"] is False
+        assert ids(server) == [1, 4, 5], "a rebuild would hold only what the source has now"
 
 
 def test_a_cursor_reads_the_watermark_from_the_data(project):
@@ -535,7 +536,7 @@ def test_a_cache_added_to_a_running_server(project):
     with p.start() as server:
         server.wait_for()
         p.endpoint()
-        server.config("POST", "/endpoints/reload-file", json={"file": "sqls/orders.yaml"})
+        server.config("POST", "/endpoints/reload-file", json={"file": "sqls/orders.yaml"}, expect=201)
         server.get("/orders", expect=503)
         refresh(server)
         assert ids(server) == [1, 2, 3]

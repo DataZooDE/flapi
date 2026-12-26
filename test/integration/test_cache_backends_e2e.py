@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 import requests
@@ -472,6 +473,8 @@ def test_the_caching_guide_quick_start_word_for_word(tmp_path):
                 name = re.match(r"(?:#|--) (\S+)\n", body).group(1)
                 (cwd / name).write_text(body)
                 continue
+            if language == "text":      # what a command prints
+                continue
             assert language == "bash", language
             body = re.sub(r"^export FLAPI_CONFIG_SERVICE_TOKEN=.*\n", "", body, flags=re.M)   # the test's own
             script = names + body.replace("localhost:8080", f"localhost:{port}")
@@ -502,23 +505,39 @@ def test_the_caching_guide_quick_start_word_for_word(tmp_path):
     assert not list(cwd.glob("*.ducklake"))
 
 
-def test_the_native_file_stops_growing(shop):
-    """50 rebuilds of a million rows: the file holds the old and the new copy, not every copy."""
+@pytest.mark.parametrize("readers", [0, 4])
+def test_the_native_file_stops_growing(shop, readers):
+    """50 rebuilds of a million rows: the file holds the old and the new copy, not every copy, also while it is read."""
     s = shop("native").endpoint(
         "big", populate=f"CREATE OR REPLACE TABLE {TABLE} AS SELECT i AS id, hash(i) AS h, i % 1000 AS bucket, "
-        "'text ' || (i % 5000) AS note FROM range(1000000) t(i)", serve=f"SELECT count(*) AS n FROM {TABLE}")
+        "'text ' || (i % 5000) AS note FROM range(1000000) t(i)",
+        serve=f"SELECT count(*) AS n, count(DISTINCT note) AS notes FROM {TABLE}")
 
     def size():
         return sum(f.stat().st_size for f in s.root.glob("flapi_cache.db*"))
 
-    sizes = []
+    sizes, answers, done = [], [], threading.Event()
+
+    def read(server):
+        while not done.is_set():
+            answers.append(rest(server, "big"))
+
     with s.start() as server:
         server.wait_for()
         sizes.append(size())
-        for _ in range(50):
-            assert server.config("POST", "/endpoints/-big/cache/refresh").json()["rows_affected"] == 1000000
-            sizes.append(size())
-        assert rest(server, "big") == [{"n": 1000000}]
+        with ThreadPoolExecutor(max(readers, 1)) as pool:
+            running = [pool.submit(read, server) for _ in range(readers)]
+            try:
+                for _ in range(50):
+                    assert server.config("POST", "/endpoints/-big/cache/refresh").json()["rows_affected"] == 1000000
+                    sizes.append(size())
+            finally:
+                done.set()
+            for reader in running:
+                reader.result()
+        answers.append(rest(server, "big"))
+        assert all(answer == [{"n": 1000000, "notes": 5000}] for answer in answers)
+        assert len(answers) > 10 * readers
         assert server.stop() == 0
     assert max(sizes[25:]) <= 1.1 * max(sizes[:25]), sizes
     assert max(sizes) <= 5 * sizes[0], sizes
