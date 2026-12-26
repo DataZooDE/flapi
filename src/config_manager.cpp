@@ -351,6 +351,9 @@ void ConfigManager::applyEnvironmentPolicy() {
     }
 
     if (root && root.IsMap()) {
+        // Here and not only in parseMainConfig(): no other mistake may be reported instead, because
+        // `flapi pack --skip-validation` packs whatever else is wrong.
+        refuseRemovedDuckLakeBlock(root);
 
         // `environment-whitelist:` at the TOP level is read by nothing. The shipped
         // S3/GCS/Azure examples had one, so anyone copying them believed
@@ -528,7 +531,7 @@ void ConfigManager::parseMainConfig() {
                 "environment variables.",
                 "server");
         }
-        refuseRemovedDuckLakeBlock();
+        refuseRemovedDuckLakeBlock(config);   // again: an include may have brought it in
 
         warnOnUnknownTopLevelKeys();
 
@@ -946,8 +949,8 @@ void warnOnUnknownCacheKeys(const YAML::Node& node, const std::string& path, con
 // The top-level `ducklake:` block until v26.12. Refused rather than translated: read as "no cache
 // settings" it would silently move every cache to the native backend. Names keys, never values: a
 // metadata-path is often a DSN with a password in it.
-void ConfigManager::refuseRemovedDuckLakeBlock() const {
-    const auto node = config["ducklake"];
+void ConfigManager::refuseRemovedDuckLakeBlock(const YAML::Node& root) {
+    const auto node = root["ducklake"];
     if (!node) {
         return;
     }
@@ -1044,6 +1047,13 @@ void ConfigManager::parseCacheDuckLakeConfig(const YAML::Node& node) {
     warnOnUnknownCacheKeys(node, "cache.ducklake",
                            {"alias", "metadata-path", "data-path", "override-data-path", "read-only", "retention",
                             "compaction", "data-inlining-row-limit"});
+
+    for (const std::string key : {"metadata-path", "data-path"}) {
+        // yaml-cpp reads an empty value as the text "null": a catalog of that name would be created.
+        if (node[key] && (node[key].IsNull() || (node[key].IsScalar() && node[key].Scalar().empty()))) {
+            throw ConfigurationError("`" + key + "` is empty", "cache.ducklake." + key);
+        }
+    }
 
     ducklake.alias = safeGet<std::string>(node, "alias", "cache.ducklake.alias", std::string("cache"));
     ducklake.metadata_path = safeGet<std::string>(node, "metadata-path", "cache.ducklake.metadata-path");

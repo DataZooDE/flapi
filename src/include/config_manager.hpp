@@ -1333,7 +1333,7 @@ protected:
     void parseHttpConfig();
     void parseTemplateConfig();
     void parseDashboardsConfig();
-    void refuseRemovedDuckLakeBlock() const;
+    static void refuseRemovedDuckLakeBlock(const YAML::Node& root);
     void parseCacheConfig();
     void parseCacheDuckLakeConfig(const YAML::Node& node);
     void parseDuckDBHardeningConfig();

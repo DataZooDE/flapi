@@ -570,6 +570,12 @@ def main_config_stale(base: str, cfg: Path, project: dict) -> str | None:
     compared = {"cache": ("backend",), "cache.ducklake": ("alias", "read-only"), "auth": ("enabled",),
                 "mcp": ("enabled",)}
     in_file = block_scalars(cfg, tuple(compared))
+    try:
+        text = cfg.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    if "backend" not in text and "{{include" not in text:
+        in_file.setdefault("cache", {})["backend"] = "native"   # the default, once the key is removed
     diffs = []
     for section, keys in compared.items():
         served: object = project
