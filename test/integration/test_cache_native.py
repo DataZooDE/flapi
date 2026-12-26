@@ -194,6 +194,18 @@ def test_no_file_unless_a_native_cache_needs_one(project, case):
     assert not (p.root / "flapi_cache.db").exists()
 
 
+def test_the_directory_of_the_file_is_created(project):
+    """As the one of a DuckLake catalog: a packed binary starts in an empty directory."""
+    p = project(main="duckdb:\n  db_path: ./state/new/orders.db\n").endpoint()
+    with p.start() as server:
+        server.wait_for()
+        assert ids(server) == [1, 2, 3]
+    assert (p.root / "state/new/orders.db").is_file()
+
+    r = project("one-shot", main="duckdb:\n  db_path: ./state/orders.db\n").endpoint().run("cache", "refresh", "--all")
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
 def test_an_unwritable_start_directory_stops_the_start(project, tmp_path):
     p = project().endpoint()
     start = tmp_path / "read-only"
