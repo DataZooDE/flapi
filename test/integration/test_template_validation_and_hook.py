@@ -18,6 +18,7 @@ shared layout of a writer and a replica.
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -403,6 +404,15 @@ def test_hook_says_restart_when_flapi_yaml_changed_under_the_server(server):
         assert "Restart the server first" in context, context
         assert "cache.ducklake.alias is lake in flapi.yaml, cache on the server" in context, context
         assert "hot-reloaded" not in context, context
+
+        # Without the whole block the caches are native, which no line of the file says.
+        start = original.index("cache:\n")
+        block = re.match(r"cache:\n(?:[ \t]+.*\n|\n)*", original[start:]).group(0)
+        with open(cfg, "w") as f:
+            f.write(original.replace(block, ""))
+        code, context, err = run_hook(server, os.path.join(server.sqls, "items.sql"))
+        assert code == 0, err
+        assert "cache.backend is native in flapi.yaml, ducklake on the server" in context, context
     finally:
         with open(cfg, "w") as f:
             f.write(original)

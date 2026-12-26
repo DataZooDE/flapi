@@ -91,7 +91,7 @@ def test_the_old_block_is_refused_with_a_migration_message(project, entry, enabl
     root = project(OLD.format(enabled=enabled))
     before = sorted(p.name for p in root.iterdir())
     code, output = run(root, *ENTRY_POINTS[entry]())
-    assert code != 0, output
+    assert code == 1, output
     assert "cache.ducklake" in output and "ducklake" in output, output
     if enabled == "true":
         for old, new in {"ducklake.alias": "cache.ducklake.alias", "ducklake.warmup": "cache.warmup",
@@ -106,11 +106,12 @@ def test_the_old_block_is_refused_with_a_migration_message(project, entry, enabl
 @pytest.mark.parametrize("skip", [[], ["--skip-validation"]], ids=["validated", "skip-validation"])
 def test_pack_never_bundles_a_configuration_with_the_old_block(project, skip):
     # Its catalog and data directory would not be recognised, and cached data would ship in the binary.
-    root = project(OLD.format(enabled="true"))
+    # `server:` is refused as well: whatever else is wrong, the old block has to be found first.
+    root = project(OLD.format(enabled="true") + "server:\n  port: 9000\n")
     (root / "lake_files").mkdir()
     (root / "lake_files/orders.parquet").write_bytes(b"cached rows")
     code, output = run(root, "pack", "--in", ".", "--out", "../bundled", *skip)
-    assert code != 0, output
+    assert code == 1, output
     assert "ducklake.data-path -> cache.ducklake.data-path" in output, output
     assert not (root.parent / "bundled").exists()
 
@@ -134,14 +135,14 @@ def test_a_malformed_value_never_prints_the_configuration(project, broken):
     config.write_text(config.read_text().replace(*broken))
     for entry in ("server", "validate-config", "cache refresh"):
         code, output = run(root, *ENTRY_POINTS[entry]())
-        assert code != 0, output
+        assert code == 1, output
         assert "hunter2" not in output, f"{entry} printed the catalog password:\n{output}"
 
 
 def test_a_half_finished_migration_is_refused(project):
     root = project(NEW.replace("  backend: ducklake\n", ""))
     code, output = run(root, "-c", "flapi.yaml", "--validate-config")
-    assert code != 0, output
+    assert code == 1, output
     assert "backend: ducklake" in output, output
 
 
@@ -163,6 +164,21 @@ def test_the_new_block_configures_ducklake(project):
         assert "ducklake" not in shown, shown
     assert (root / "meta.ducklake").exists()
     assert list((root / "lake_files").rglob("*.parquet"))
+
+
+def test_the_server_reads_warmup_and_scheduler_from_the_cache_block(project):
+    # Values that nothing else would produce: the schedule alone would give a scan every second.
+    root = project(NEW.replace("scan-interval: 1s", "scan-interval: 3s"))
+    with FlapiProcess("flapi.yaml", root) as server:
+        server.wait_for("/health")
+        assert "checked every 3 s (cache.scheduler.scan-interval)" in server.log(), server.log()[-3000:]
+    (root / "flapi.yaml").write_text(
+        MAIN + NEW.replace("warmup: always", "warmup: never").replace("    scan-interval: 1s\n", "    enabled: false\n")
+        .replace("./meta.ducklake", "./other.ducklake"))
+    with FlapiProcess("flapi.yaml", root) as server:
+        server.wait_for("/health")
+        assert "Cache scheduler off (cache.scheduler.enabled: false)" in server.log(), server.log()[-3000:]
+        assert server.request("GET", "/orders", expect=503).json()["error"] == "cache_not_built"
 
 
 def test_misplaced_keys_are_named(project):

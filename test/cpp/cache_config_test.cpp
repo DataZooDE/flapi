@@ -163,6 +163,11 @@ TEST_CASE("backend: ducklake reads cache.ducklake", "[config_manager][cache_conf
                      ContainsSubstring("cache.ducklake.metadata-path"));
         REQUIRE_THAT(loadError("cache:\n  backend: ducklake\n  ducklake:\n    metadata-path: ./m\n"),
                      ContainsSubstring("cache.ducklake.data-path"));
+        // An empty value read as the text "null", and DuckLake created a catalog of that name.
+        REQUIRE_THAT(loadError("cache:\n  backend: ducklake\n  ducklake:\n    metadata-path:\n    data-path: ./d\n"),
+                     ContainsSubstring("cache.ducklake.metadata-path"));
+        REQUIRE_THAT(loadError("cache:\n  backend: ducklake\n  ducklake:\n    metadata-path: ./m\n    data-path: ''\n"),
+                     ContainsSubstring("cache.ducklake.data-path"));
     }
 }
 
@@ -256,6 +261,13 @@ TEST_CASE("The removed top-level ducklake block stops the load", "[config_manage
         const auto error = loadError("ducklake:\n  enabled: 1\n  data-path: ./cache_data\n");
         REQUIRE_THAT(error, ContainsSubstring("ducklake.data-path -> cache.ducklake.data-path"));
         REQUIRE_THAT(error, !ContainsSubstring("Remove the block"));
+    }
+    SECTION("before anything else that is wrong") {
+        // `flapi pack --skip-validation` packs other broken configurations, so this one must be told apart.
+        const std::string other = GENERATE("server:\n  port: 9000\n", "environment-whitelist: ['^X$']\n",
+                                           "cors: '{{env.NOT_LISTED}}'\n");
+        TempTestConfig temp(project("ducklake:\n  enabled: true\n  data-path: ./d\n" + other), "cache_config_first");
+        REQUIRE_THROWS_AS(temp.createConfigManager(), RemovedDuckLakeBlockError);
     }
     SECTION("also next to the new block") {
         REQUIRE_THAT(loadError(std::string(kDuckLakeCache) + "ducklake:\n  enabled: true\n"),
