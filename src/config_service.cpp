@@ -158,7 +158,7 @@ void addCacheTargetParams(const std::shared_ptr<ConfigManager>& config_manager,
 
 /// The DuckLake table a cached endpoint's cache writes, or nullopt.
 std::optional<PopulateTarget> cacheTableOf(const ConfigManager& config_manager, const EndpointConfig& endpoint) {
-    if (!endpoint.cache.enabled || endpoint.cache.table.empty() || !config_manager.getDuckLakeConfig().enabled) {
+    if (!endpoint.cache.enabled || endpoint.cache.table.empty() || !config_manager.usesDuckLake()) {
         return std::nullopt;
     }
     return PopulateTarget{config_manager.getDuckLakeConfig().alias,
@@ -1515,7 +1515,7 @@ crow::response AuditLogHandler::getCacheAuditLog(const std::string& path) {
         }
 
         const auto& ducklake_config = config_manager_->getDuckLakeConfig();
-        if (!ducklake_config.enabled) {
+        if (!config_manager_->usesDuckLake()) {
             return crow::response(400, "DuckLake not enabled");
         }
 
@@ -1536,7 +1536,7 @@ crow::response AuditLogHandler::getCacheAuditLog(const std::string& path) {
 crow::response AuditLogHandler::getAllCacheAuditLogs(const std::string& table, const std::string& sync_type) {
     try {
         const auto& ducklake_config = config_manager_->getDuckLakeConfig();
-        if (!ducklake_config.enabled) {
+        if (!config_manager_->usesDuckLake()) {
             return crow::response(400, "DuckLake not enabled");
         }
 
@@ -3227,7 +3227,7 @@ crow::response TemplateHandler::expandTemplate(const crow::request& req, const s
                 return crow::response(400, "Cache not enabled for this endpoint");
             }
             auto cache_manager = db_manager_ ? db_manager_->getCacheManager() : nullptr;
-            if (!cache_manager || !config_manager_->getDuckLakeConfig().enabled) {
+            if (!cache_manager || !config_manager_->usesDuckLake()) {
                 return crow::response(400, "DuckLake not enabled");
             }
             std::map<std::string, std::string> cache_params;
@@ -3834,13 +3834,13 @@ crow::response CacheConfigHandler::getCacheConfig(const crow::request& req, cons
 
 namespace {
 
-// ducklake.read-only: this instance serves a catalog another process writes.
+// cache.ducklake.read-only: this instance serves a catalog another process writes.
 // The message names what to do INSTEAD for this operation: "refresh it from the
 // writer" was the answer to a garbage collection and a template edit as well.
 crow::response readOnlyCacheResponse(const std::string& advice) {
     crow::json::wvalue body;
     body["error"] = "read_only_cache";
-    body["message"] = "The DuckLake catalog is attached read-only (ducklake.read-only); " + advice;
+    body["message"] = "The DuckLake catalog is attached read-only (cache.ducklake.read-only); " + advice;
     crow::response response(409, body);
     response.set_header("Content-Type", "application/json");
     return response;
@@ -4152,8 +4152,8 @@ crow::response CacheConfigHandler::dropCacheTable(const crow::request& req) {
     if (config_manager_->getDuckLakeConfig().read_only) {
         return readOnlyCacheResponse("drop the table from the writer instance");
     }
-    if (!config_manager_->getDuckLakeConfig().enabled) {
-        return error(400, "ducklake_disabled", "DuckLake is not enabled (ducklake.enabled)");
+    if (!config_manager_->usesDuckLake()) {
+        return error(400, "ducklake_disabled", "DuckLake is not enabled (cache.backend: ducklake)");
     }
     auto json = crow::json::load(req.body);
     if (!json || json.t() != crow::json::type::Object || !json.has("table") ||
@@ -4234,8 +4234,8 @@ crow::response CacheConfigHandler::compactCache(const crow::request& req) {
     if (config_manager_->getDuckLakeConfig().read_only) {
         return readOnlyCacheResponse("compaction rewrites files; run it on the writer");
     }
-    if (!config_manager_->getDuckLakeConfig().enabled) {
-        return error(400, "ducklake_disabled", "DuckLake is not enabled (ducklake.enabled)");
+    if (!config_manager_->usesDuckLake()) {
+        return error(400, "ducklake_disabled", "DuckLake is not enabled (cache.backend: ducklake)");
     }
     std::string schema;
     std::string table;

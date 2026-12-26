@@ -388,7 +388,7 @@ class TestReplicaWording:
         w = servers(root)   # creates the catalog, builds nothing (warmup: never)
         w.stop()
         with open(os.path.join(root, "flapi.yaml"), "w") as f:
-            f.write(base_config("  read-only: true"))
+            f.write(base_config("    read-only: true"))
         r = servers(root)
         answer = requests.get(f"{r.base}/full", timeout=10)
         assert answer.status_code == 503, answer.text

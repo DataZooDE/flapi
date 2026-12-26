@@ -383,7 +383,6 @@ TEST_CASE("ConfigService: TemplateHandler::expandTemplate validate_only=1 covers
         std::ofstream(temp_dir / "flapi.yaml")
             << "project-name: validate-only-test\nproject-description: d\n"
             << "template:\n  path: " << (temp_dir / "sqls").string() << "\n"
-            << "ducklake:\n  enabled: false\n"
             << "connections:\n  default:\n    init: 'SELECT 1;'\n";
     }
 
@@ -683,8 +682,8 @@ TEST_CASE("ConfigService: updateCacheConfig covers errors, partial updates, and 
             std::ofstream(ro_dir / "ep.yaml") << "url-path: /cached\nmethod: GET\ntemplate-source: q.sql\n";
             std::ofstream(ro_dir / "flapi.yaml")
                 << "project-name: cache-ro\nproject-description: d\ntemplate:\n  path: " << ro_dir << "\n"
-                << "ducklake:\n  enabled: true\n  read-only: true\n  metadata-path: " << (ro_dir / "meta.ducklake").string()
-                << "\n  data-path: " << (ro_dir / "data").string() << "\n";
+                << "cache:\n  backend: ducklake\n  ducklake:\n    read-only: true\n    metadata-path: " << (ro_dir / "meta.ducklake").string()
+                << "\n    data-path: " << (ro_dir / "data").string() << "\n";
         }
         auto ro_cm = std::make_shared<ConfigManager>(ro_dir / "flapi.yaml");
         ro_cm->loadConfig();

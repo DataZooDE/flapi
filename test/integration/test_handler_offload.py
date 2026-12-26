@@ -386,9 +386,9 @@ class TestHeartbeatRequestsAreNotOffloaded:
                 "stall-timeout-s: 5\n"
                 "template:\n  path: ./sqls\n"
                 "duckdb:\n  access_mode: READ_WRITE\n"
-                "ducklake:\n  enabled: true\n  alias: cache\n"
-                f"  metadata-path: {os.path.join(s.tmp, 'meta.ducklake')}\n"
-                f"  data-path: {os.path.join(s.tmp, 'data')}\n"
+                "cache:\n  backend: ducklake\n  ducklake:\n    alias: cache\n"
+                f"    metadata-path: {os.path.join(s.tmp, 'meta.ducklake')}\n"
+                f"    data-path: {os.path.join(s.tmp, 'data')}\n"
                 "connections:\n  inmem:\n    properties:\n      database: ':memory:'\n"
                 # worker-interval is an INTEGER number of seconds, not a duration
                 "heartbeat:\n  enabled: true\n  worker-interval: 1\n")
@@ -479,9 +479,9 @@ class TestSigtermDuringStartup:
                 f"http-port: {s.port}\n"
                 "template:\n  path: ./sqls\n"
                 "duckdb:\n  access_mode: READ_WRITE\n"
-                "ducklake:\n  enabled: true\n  alias: cache\n"
-                f"  metadata-path: {os.path.join(s.tmp, 'meta.ducklake')}\n"
-                f"  data-path: {os.path.join(s.tmp, 'data')}\n"
+                "cache:\n  backend: ducklake\n  ducklake:\n    alias: cache\n"
+                f"    metadata-path: {os.path.join(s.tmp, 'meta.ducklake')}\n"
+                f"    data-path: {os.path.join(s.tmp, 'data')}\n"
                 "connections:\n  inmem:\n    properties:\n      database: ':memory:'\n")
         env = {**os.environ, "DATAZOO_DISABLE_TELEMETRY": "1",
                "FLAPI_DISABLE_HANDLER_OFFLOAD": "0", "FLAPI_IO_THREADS": "2"}

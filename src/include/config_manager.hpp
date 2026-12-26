@@ -34,7 +34,7 @@ namespace flapi {
 
 struct TimeInterval {
     static std::optional<std::chrono::seconds> parseInterval(const std::string& interval);
-    // A maintenance schedule (ducklake.compaction.schedule): an interval as parseInterval
+    // A maintenance schedule (cache.ducklake.compaction.schedule): an interval as parseInterval
     // takes it, or one of the shorthands @hourly, @daily, @weekly.
     static std::optional<std::chrono::seconds> parseSchedule(const std::string& schedule);
 };
@@ -255,7 +255,7 @@ struct CacheConfig {
     std::optional<std::string> template_file;
     bool invalidate_on_write = false;  // Invalidate cache after write operations
     bool refresh_on_write = false;      // Refresh cache immediately after write operations
-    std::optional<CacheWarmupMode> warmup;  // Overrides ducklake.warmup for this endpoint
+    std::optional<CacheWarmupMode> warmup;  // Overrides the top-level cache.warmup for this endpoint
 
     bool hasCursor() const { return cursor.has_value(); }
     bool hasPrimaryKey() const { return !primary_keys.empty(); }
@@ -686,13 +686,13 @@ struct DuckLakeRetentionConfig {
 struct DuckLakeCompactionConfig {
     bool enabled = false;
     std::optional<std::string> schedule;
-    // ducklake.compaction.delete-threshold: the fraction of deleted rows (0 < x <= 1)
+    // cache.ducklake.compaction.delete-threshold: the fraction of deleted rows (0 < x <= 1)
     // above which ducklake_rewrite_data_files rewrites a data file. Unset = DuckLake's
     // default (0.95), which a merge cache's delete files rarely reach.
     std::optional<double> delete_threshold;
 };
 
-struct DuckLakeSchedulerConfig {
+struct CacheSchedulerConfig {
     // ON by default: a `cache.schedule` is itself the opt-in. It used to default to off,
     // so a schedule silently never fired unless this block also said `enabled: true`.
     // `enabled: false` written in the config is honoured as an explicit opt-out.
@@ -701,18 +701,32 @@ struct DuckLakeSchedulerConfig {
     std::optional<std::string> scan_interval;   // validated at load (TimeInterval)
 };
 
+// `cache.ducklake`: the catalog the cache tables live in with `cache.backend: ducklake`.
 struct DuckLakeConfig {
-    bool enabled = false;
     std::string alias = "cache";
     std::string metadata_path;
     std::string data_path;
     bool override_data_path = false;
     bool read_only = false;  // Attach READ_ONLY; implies warm-up never and no cache maintenance
-    CacheWarmupMode warmup = CacheWarmupMode::Always;
     DuckLakeRetentionConfig retention;
     DuckLakeCompactionConfig compaction;
-    DuckLakeSchedulerConfig scheduler;
     std::optional<std::size_t> data_inlining_row_limit;
+};
+
+// Where the cache tables live.
+enum class CacheBackend {
+    Native,    // plain tables in flAPI's own DuckDB database
+    DuckLake,  // a DuckLake catalog: shared between instances, with snapshots and time travel
+};
+
+// The top-level `cache:` block (#321). An endpoint's block of the same name is CacheConfig.
+struct GlobalCacheConfig {
+    CacheBackend backend = CacheBackend::Native;
+    CacheWarmupMode warmup = CacheWarmupMode::Always;
+    CacheSchedulerConfig scheduler;
+    DuckLakeConfig ducklake;  // only set with backend DuckLake
+
+    bool usesDuckLake() const { return backend == CacheBackend::DuckLake; }
 };
 
 struct StorageCacheConfig {
@@ -938,13 +952,15 @@ public:
     std::shared_ptr<IFileProvider> getFileProvider() const;
 
     const GlobalHeartbeatConfig& getGlobalHeartbeatConfig() const { return global_heartbeat_config; }
-    const DuckLakeConfig& getDuckLakeConfig() const { return ducklake_config; }
+    const GlobalCacheConfig& getGlobalCacheConfig() const { return cache_config; }
+    const DuckLakeConfig& getDuckLakeConfig() const { return cache_config.ducklake; }
+    bool usesDuckLake() const { return cache_config.usesDuckLake(); }
     const DuckDBHardeningConfig& getDuckDBHardeningConfig() const { return duckdb_hardening_config; }
     // Whether the main configuration file was loaded from s3://, gs://, az://, http(s)://...
     bool isRemoteConfig() const;
     // Set from --cache-warmup / FLAPI_CACHE_WARMUP; wins over the config files.
     void setCacheWarmupOverride(std::optional<CacheWarmupMode> mode) { cache_warmup_override = mode; }
-    // read-only > override > endpoint cache.warmup > ducklake.warmup
+    // read-only > override > endpoint cache.warmup > top-level cache.warmup
     CacheWarmupMode getEffectiveCacheWarmupMode(const EndpointConfig& endpoint) const;
     const MCPConfig& getMCPConfig() const { return mcp_config; }
     const StorageConfig& getStorageConfig() const { return storage_config; }
@@ -1281,7 +1297,7 @@ protected:
     DashboardsGlobalConfig dashboards_global_config;
     CorsConfig cors_config;
     GlobalHeartbeatConfig global_heartbeat_config;
-    DuckLakeConfig ducklake_config;
+    GlobalCacheConfig cache_config;
     DuckDBHardeningConfig duckdb_hardening_config;
     std::optional<CacheWarmupMode> cache_warmup_override;
     MCPConfig mcp_config;
@@ -1315,7 +1331,9 @@ protected:
     void parseHttpConfig();
     void parseTemplateConfig();
     void parseDashboardsConfig();
-    void parseDuckLakeConfig();
+    void refuseRemovedDuckLakeBlock() const;
+    void parseCacheConfig();
+    void parseCacheDuckLakeConfig(const YAML::Node& node);
     void parseDuckDBHardeningConfig();
     void validateDuckDBHardeningPolicy() const;
     void parseMCPConfig();

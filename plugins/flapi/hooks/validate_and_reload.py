@@ -493,35 +493,28 @@ def project_name(cfg: Path) -> str | None:
     return _scalar(match.group(1)) if match else None
 
 
-def top_level_scalars(cfg: Path, sections: tuple[str, ...]) -> dict[str, dict[str, str]]:
-    """The scalar keys directly under each named top-level block of flapi.yaml."""
+def block_scalars(cfg: Path, blocks: tuple[str, ...]) -> dict[str, dict[str, str]]:
+    """The scalar keys directly under each named block of flapi.yaml; `cache.ducklake` names a nested one."""
     try:
         lines = cfg.read_text(encoding="utf-8").splitlines()
     except OSError:
         return {}
     out: dict[str, dict[str, str]] = {}
-    current: str | None = None
-    child_indent: int | None = None
+    path: list[tuple[int, str]] = []   # (indent, key) of the enclosing keys
     for line in lines:
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         indent = len(line) - len(line.lstrip())
-        if indent == 0:
-            match = re.match(r"^([A-Za-z_-]+):\s*(?:#.*)?$", line)
-            current = match.group(1) if match and match.group(1) in sections else None
-            child_indent = None
-            if current:
-                out.setdefault(current, {})
-            continue
-        if current is None:
-            continue
-        if child_indent is None:
-            child_indent = indent
-        if indent != child_indent:
-            continue
+        while path and path[-1][0] >= indent:
+            path.pop()
         match = re.match(r"^\s*([A-Za-z_-]+):\s*(.*?)\s*(?:#.*)?$", line)
-        if match and match.group(2):
-            out[current][match.group(1)] = match.group(2)
+        if not match:
+            continue
+        key, value = match.groups()
+        parent = ".".join(name for _, name in path)
+        if value and parent in blocks:
+            out.setdefault(parent, {})[key] = value
+        path.append((indent, key))
     return out
 
 
@@ -574,11 +567,14 @@ def main_config_stale(base: str, cfg: Path, project: dict) -> str | None:
     # startup is still a change, and the comparison below finds no diff if nothing differs.
     if uptime is not None and mtime < time.time() - uptime - 2:
         return None   # not touched since the server started
-    compared = {"ducklake": ("enabled", "alias", "read-only"), "auth": ("enabled",), "mcp": ("enabled",)}
-    in_file = top_level_scalars(cfg, tuple(compared))
+    compared = {"cache": ("backend",), "cache.ducklake": ("alias", "read-only"), "auth": ("enabled",),
+                "mcp": ("enabled",)}
+    in_file = block_scalars(cfg, tuple(compared))
     diffs = []
     for section, keys in compared.items():
-        served = project.get(section)
+        served: object = project
+        for name in section.split("."):
+            served = served.get(name) if isinstance(served, dict) else None
         if not isinstance(served, dict):
             continue
         for key in keys:

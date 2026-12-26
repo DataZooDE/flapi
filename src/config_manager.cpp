@@ -82,7 +82,7 @@ std::string CacheWarmupModeToString(CacheWarmupMode mode) {
 
 CacheWarmupMode ConfigManager::getEffectiveCacheWarmupMode(const EndpointConfig& endpoint) const {
     // A read-only replica cannot build anything, whatever else asks it to.
-    if (ducklake_config.read_only) {
+    if (cache_config.ducklake.read_only) {
         return CacheWarmupMode::Never;
     }
     if (cache_warmup_override) {
@@ -91,7 +91,7 @@ CacheWarmupMode ConfigManager::getEffectiveCacheWarmupMode(const EndpointConfig&
     if (endpoint.cache.warmup) {
         return *endpoint.cache.warmup;
     }
-    return ducklake_config.warmup;
+    return cache_config.warmup;
 }
 
 namespace {
@@ -408,10 +408,11 @@ const std::vector<std::string>& ConfigManager::KnownTopLevelKeys() {
     // shipped examples carry) and `environment-whitelist` (rejected with its own
     // error by applyEnvironmentPolicy). scripts/check_known_config_keys.sh fails
     // when a reader is added to this file without its key being listed here.
+    // `server` and `ducklake` are read only to be refused with their own error.
     static const std::vector<std::string> keys = {
         "project-name", "project-description", "server-name", "http-port", "http-host",
         "log-level", "stall-timeout-s", "log-format", "log-http-requests", "cache-schema", "telemetry",
-        "template", "duckdb", "ducklake", "audit", "tracing", "storage", "mcp", "http",
+        "template", "duckdb", "cache", "ducklake", "audit", "tracing", "storage", "mcp", "http",
         "heartbeat", "connections", "rate_limit", "cors", "enforce-https", "auth",
         "cli", "dashboards", "version", "environment-whitelist", "server", "duckdb-hardening",
         "max-request-body-bytes"};
@@ -524,6 +525,7 @@ void ConfigManager::parseMainConfig() {
                 "environment variables.",
                 "server");
         }
+        refuseRemovedDuckLakeBlock();
 
         warnOnUnknownTopLevelKeys();
 
@@ -582,7 +584,7 @@ void ConfigManager::parseMainConfig() {
         parseAuthConfig();
         parseDuckDBConfig();
         parseDuckDBHardeningConfig();
-        parseDuckLakeConfig();
+        parseCacheConfig();
         parseMCPConfig();
         parseAuditConfig();
         parseTracingConfig();
@@ -892,94 +894,187 @@ void ConfigManager::validateDuckDBHardeningPolicy() const {
         reject_if_http_userinfo(path, "`duckdb-hardening.allowed-paths`", "duckdb-hardening.allowed-paths");
     }
     reject_if_http_userinfo(template_config.path, "`template.path`", "template.path");
-    if (ducklake_config.enabled) {
-        reject_if_http_userinfo(ducklake_config.data_path, "`ducklake.data-path`", "ducklake.data-path");
+    if (cache_config.usesDuckLake()) {
+        reject_if_http_userinfo(cache_config.ducklake.data_path, "`cache.ducklake.data-path`",
+                                "cache.ducklake.data-path");
     }
 }
 
-// DuckLake configuration methods
-void ConfigManager::parseDuckLakeConfig() {
-    ducklake_config = DuckLakeConfig{};
+// Cache configuration methods
+namespace {
 
-    if (!config["ducklake"]) {
+// Warns about keys of a `cache:` block that nothing reads. Endpoint files have a block of the
+// same name, so an endpoint's key in the main configuration is the likeliest mistake.
+void warnOnUnknownCacheKeys(const YAML::Node& node, const std::string& path, const std::set<std::string>& known) {
+    static const std::set<std::string> endpoint_keys = {
+        "enabled", "table", "schema", "schedule", "primary-key", "cursor", "template-file", "retention",
+        "invalidate-on-write", "refresh-on-write", "delete-handling", "rollback-window"};
+    if (!node.IsMap()) {
         return;
     }
-
-    auto node = config["ducklake"];
-    ducklake_config.enabled = safeGet<bool>(node, "enabled", "ducklake.enabled", false);
-    ducklake_config.alias = safeGet<std::string>(node, "alias", "ducklake.alias", std::string("cache"));
-
-    if (ducklake_config.enabled) {
-        ducklake_config.metadata_path = safeGet<std::string>(node, "metadata-path", "ducklake.metadata-path");
-        ducklake_config.data_path = safeGet<std::string>(node, "data-path", "ducklake.data-path");
-        ducklake_config.override_data_path = safeGet<bool>(node, "override-data-path", "ducklake.override-data-path", false);
-        ducklake_config.read_only = safeGet<bool>(node, "read-only", "ducklake.read-only", false);
-        if (node["warmup"]) {
-            ducklake_config.warmup = parseWarmupNode(node["warmup"], "ducklake.warmup");
+    for (const auto& entry : node) {
+        const auto key = entry.first.Scalar();
+        if (known.count(key) > 0) {
+            continue;
         }
-
-        if (node["retention"]) {
-            auto retention = node["retention"];
-            if (retention["keep-last-snapshots"]) {
-                ducklake_config.retention.keep_last_snapshots = safeGet<std::size_t>(retention, "keep-last-snapshots", "ducklake.retention.keep-last-snapshots");
-            }
-            if (retention["max-snapshot-age"]) {
-                ducklake_config.retention.max_snapshot_age = safeGet<std::string>(retention, "max-snapshot-age", "ducklake.retention.max-snapshot-age");
-            }
-        }
-
-        if (node["compaction"]) {
-            auto compaction = node["compaction"];
-            ducklake_config.compaction.enabled = safeGet<bool>(compaction, "enabled", "ducklake.compaction.enabled", false);
-            if (compaction["schedule"]) {
-                ducklake_config.compaction.schedule = safeGet<std::string>(compaction, "schedule", "ducklake.compaction.schedule");
-                // Refused at load, like cache.schedule: it used to be checked only for
-                // presence, and compaction ran every 24 h whatever it said.
-                if (!TimeInterval::parseSchedule(*ducklake_config.compaction.schedule)) {
-                    throw ConfigurationError("Invalid compaction schedule '" + *ducklake_config.compaction.schedule +
-                                             "': expected <positive number>[s|m|h|d] or @hourly, @daily, @midnight, @weekly",
-                                             "ducklake.compaction.schedule");
-                }
-                if (!ducklake_config.compaction.enabled) {
-                    CROW_LOG_WARNING << "ducklake.compaction.schedule has no effect unless compaction.enabled: true";
-                }
-            }
-            if (compaction["delete-threshold"]) {
-                const double threshold = safeGet<double>(compaction, "delete-threshold", "ducklake.compaction.delete-threshold");
-                if (!(threshold > 0.0 && threshold <= 1.0)) {
-                    throw ConfigurationError("Invalid compaction delete-threshold " + std::to_string(threshold) +
-                                             ": expected a fraction of deleted rows, 0 < x <= 1 (e.g. 0.2)",
-                                             "ducklake.compaction.delete-threshold");
-                }
-                ducklake_config.compaction.delete_threshold = threshold;
-            }
-        }
-
-        if (node["scheduler"]) {
-            auto scheduler = node["scheduler"];
-            if (scheduler["enabled"]) {
-                ducklake_config.scheduler.enabled = safeGet<bool>(scheduler, "enabled", "ducklake.scheduler.enabled", true);
-                ducklake_config.scheduler.enabled_explicit = true;
-            }
-            if (scheduler["scan-interval"]) {
-                ducklake_config.scheduler.scan_interval = safeGet<std::string>(scheduler, "scan-interval", "ducklake.scheduler.scan-interval");
-                if (!TimeInterval::parseInterval(*ducklake_config.scheduler.scan_interval)) {
-                    throw ConfigurationError("Invalid scheduler scan-interval '" + *ducklake_config.scheduler.scan_interval +
-                                             "': expected <positive number>[s|m|h|d], e.g. 1s, 30s, 5m",
-                                             "ducklake.scheduler.scan-interval");
-                }
-            }
-        }
-
-        // Parse data inlining configuration
-        if (node["data-inlining-row-limit"]) {
-            ducklake_config.data_inlining_row_limit = safeGet<std::size_t>(node, "data-inlining-row-limit", "ducklake.data-inlining-row-limit");
-        }
-
-        // Resolve relative paths against base path
-        ducklake_config.metadata_path = makePathRelativeToBasePathIfNecessary(ducklake_config.metadata_path);
-        ducklake_config.data_path = makePathRelativeToBasePathIfNecessary(ducklake_config.data_path);
+        const bool misplaced = path == "cache" && endpoint_keys.count(key) > 0;
+        CROW_LOG_WARNING << "Configuration key `" << path << "." << key << "` is ignored; nothing reads it"
+                         << (misplaced ? ": it belongs in the `cache:` block of an endpoint file" : "") << ".";
     }
+}
+
+} // namespace
+
+// The top-level `ducklake:` block until v26.12. Refused rather than translated: read as "no cache
+// settings" it would silently move every cache to the native backend. Names keys, never values: a
+// metadata-path is often a DSN with a password in it.
+void ConfigManager::refuseRemovedDuckLakeBlock() const {
+    const auto node = config["ducklake"];
+    if (!node) {
+        return;
+    }
+    std::ostringstream message;
+    message << "the top-level `ducklake:` block was replaced by `cache:`. ";
+    // `enabled` was off by default: a block without it configured nothing.
+    if (!node.IsMap() || !node["enabled"] || !node["enabled"].as<bool>(false)) {
+        message << "Remove the block: without `enabled: true` it configured nothing. To keep caches in DuckLake, set "
+                   "`cache.backend: ducklake` and `cache.ducklake`.";
+    } else {
+        // One line: the log escapes line breaks.
+        message << "Set `cache.backend: ducklake` and move the settings";
+        const char* separator = ": ";
+        for (const auto& entry : node) {
+            const auto key = entry.first.Scalar();
+            if (key != "enabled") {
+                const bool shared = key == "warmup" || key == "scheduler";
+                message << separator << "ducklake." << key << " -> " << (shared ? "cache." : "cache.ducklake.") << key;
+                separator = ", ";
+            }
+        }
+        message << ".";
+    }
+    message << " See section 2.5 of https://github.com/DataZooDE/flapi/blob/main/docs/CONFIG_REFERENCE.md";
+    throw ConfigurationError(message.str(), "ducklake");
+}
+
+void ConfigManager::parseCacheConfig() {
+    cache_config = GlobalCacheConfig{};
+
+    const auto node = config["cache"];
+    if (!node || node.IsNull()) {
+        return;
+    }
+    if (!node.IsMap()) {
+        throw ConfigurationError("`cache` must be a block, e.g. `cache: {backend: ducklake}`", "cache");
+    }
+    warnOnUnknownCacheKeys(node, "cache", {"backend", "warmup", "scheduler", "ducklake"});
+
+    const auto backend = safeGet<std::string>(node, "backend", "cache.backend", std::string("native"));
+    if (backend == "ducklake") {
+        cache_config.backend = CacheBackend::DuckLake;
+    } else if (backend != "native") {
+        throw ConfigurationError("Invalid cache backend '" + backend + "'. Expected native or ducklake", "cache.backend");
+    }
+
+    if (node["warmup"]) {
+        cache_config.warmup = parseWarmupNode(node["warmup"], "cache.warmup");
+    }
+
+    if (node["scheduler"]) {
+        const auto scheduler = node["scheduler"];
+        warnOnUnknownCacheKeys(scheduler, "cache.scheduler", {"enabled", "scan-interval"});
+        if (scheduler["enabled"]) {
+            cache_config.scheduler.enabled = safeGet<bool>(scheduler, "enabled", "cache.scheduler.enabled", true);
+            cache_config.scheduler.enabled_explicit = true;
+        }
+        if (scheduler["scan-interval"]) {
+            cache_config.scheduler.scan_interval =
+                safeGet<std::string>(scheduler, "scan-interval", "cache.scheduler.scan-interval");
+            if (!TimeInterval::parseInterval(*cache_config.scheduler.scan_interval)) {
+                throw ConfigurationError("Invalid scheduler scan-interval '" + *cache_config.scheduler.scan_interval +
+                                         "': expected <positive number>[s|m|h|d], e.g. 1s, 30s, 5m",
+                                         "cache.scheduler.scan-interval");
+            }
+        }
+    }
+
+    if (cache_config.usesDuckLake()) {
+        if (!node["ducklake"] || !node["ducklake"].IsMap()) {
+            throw ConfigurationError("`cache.backend: ducklake` needs a `cache.ducklake` block with at least "
+                                     "`metadata-path` and `data-path`", "cache.ducklake");
+        }
+        parseCacheDuckLakeConfig(node["ducklake"]);
+    } else if (node["ducklake"]) {
+        // Not a warning: a migration that forgot `backend` would start on the native backend, and
+        // instances that shared one cache would each build their own.
+        throw ConfigurationError("`cache.ducklake` is only used with `backend: ducklake`. Add that line under "
+                                 "`cache:`, or remove the block to use the native backend", "cache.ducklake");
+    }
+}
+
+void ConfigManager::parseCacheDuckLakeConfig(const YAML::Node& node) {
+    auto& ducklake = cache_config.ducklake;
+    warnOnUnknownCacheKeys(node, "cache.ducklake",
+                           {"alias", "metadata-path", "data-path", "override-data-path", "read-only", "retention",
+                            "compaction", "data-inlining-row-limit"});
+
+    ducklake.alias = safeGet<std::string>(node, "alias", "cache.ducklake.alias", std::string("cache"));
+    ducklake.metadata_path = safeGet<std::string>(node, "metadata-path", "cache.ducklake.metadata-path");
+    ducklake.data_path = safeGet<std::string>(node, "data-path", "cache.ducklake.data-path");
+    ducklake.override_data_path = safeGet<bool>(node, "override-data-path", "cache.ducklake.override-data-path", false);
+    ducklake.read_only = safeGet<bool>(node, "read-only", "cache.ducklake.read-only", false);
+
+    if (node["retention"]) {
+        const auto retention = node["retention"];
+        warnOnUnknownCacheKeys(retention, "cache.ducklake.retention", {"keep-last-snapshots", "max-snapshot-age"});
+        if (retention["keep-last-snapshots"]) {
+            ducklake.retention.keep_last_snapshots = safeGet<std::size_t>(
+                retention, "keep-last-snapshots", "cache.ducklake.retention.keep-last-snapshots");
+        }
+        if (retention["max-snapshot-age"]) {
+            ducklake.retention.max_snapshot_age = safeGet<std::string>(
+                retention, "max-snapshot-age", "cache.ducklake.retention.max-snapshot-age");
+        }
+    }
+
+    if (node["compaction"]) {
+        const auto compaction = node["compaction"];
+        warnOnUnknownCacheKeys(compaction, "cache.ducklake.compaction", {"enabled", "schedule", "delete-threshold"});
+        ducklake.compaction.enabled = safeGet<bool>(compaction, "enabled", "cache.ducklake.compaction.enabled", false);
+        if (compaction["schedule"]) {
+            ducklake.compaction.schedule =
+                safeGet<std::string>(compaction, "schedule", "cache.ducklake.compaction.schedule");
+            // Refused at load, like cache.schedule: it used to be checked only for
+            // presence, and compaction ran every 24 h whatever it said.
+            if (!TimeInterval::parseSchedule(*ducklake.compaction.schedule)) {
+                throw ConfigurationError("Invalid compaction schedule '" + *ducklake.compaction.schedule +
+                                         "': expected <positive number>[s|m|h|d] or @hourly, @daily, @midnight, @weekly",
+                                         "cache.ducklake.compaction.schedule");
+            }
+            if (!ducklake.compaction.enabled) {
+                CROW_LOG_WARNING << "cache.ducklake.compaction.schedule has no effect unless compaction.enabled: true";
+            }
+        }
+        if (compaction["delete-threshold"]) {
+            const double threshold =
+                safeGet<double>(compaction, "delete-threshold", "cache.ducklake.compaction.delete-threshold");
+            if (!(threshold > 0.0 && threshold <= 1.0)) {
+                throw ConfigurationError("Invalid compaction delete-threshold " + std::to_string(threshold) +
+                                         ": expected a fraction of deleted rows, 0 < x <= 1 (e.g. 0.2)",
+                                         "cache.ducklake.compaction.delete-threshold");
+            }
+            ducklake.compaction.delete_threshold = threshold;
+        }
+    }
+
+    if (node["data-inlining-row-limit"]) {
+        ducklake.data_inlining_row_limit =
+            safeGet<std::size_t>(node, "data-inlining-row-limit", "cache.ducklake.data-inlining-row-limit");
+    }
+
+    // Resolve relative paths against base path
+    ducklake.metadata_path = makePathRelativeToBasePathIfNecessary(ducklake.metadata_path);
+    ducklake.data_path = makePathRelativeToBasePathIfNecessary(ducklake.data_path);
 }
 
 // Storage configuration methods
@@ -3336,71 +3431,67 @@ crow::json::wvalue ConfigManager::getFlapiConfig() const {
     }
     result["connections"] = std::move(connectionsJson);
 
-    // Add DuckLake configuration
-    crow::json::wvalue ducklakeJson;
-    ducklakeJson["enabled"] = ducklake_config.enabled;
-    ducklakeJson["alias"] = ducklake_config.alias;
-    // A Postgres/MySQL metadata-path is a DSN with `password=...`, and both paths
-    // may be RESOLVED {{env.X}} values - this answered the secret in clear.
-    ducklakeJson["metadata-path"] = RedactConnectionSecrets(ducklake_config.metadata_path);
-    ducklakeJson["data-path"] = RedactConnectionSecrets(ducklake_config.data_path);
-    ducklakeJson["override-data-path"] = ducklake_config.override_data_path;
-    ducklakeJson["read-only"] = ducklake_config.read_only;
-    ducklakeJson["warmup"] = CacheWarmupModeToString(ducklake_config.warmup);
+    // Add cache configuration
+    crow::json::wvalue cacheJson;
+    cacheJson["backend"] = cache_config.usesDuckLake() ? "ducklake" : "native";
+    cacheJson["warmup"] = CacheWarmupModeToString(cache_config.warmup);
     // What actually happens: a read-only replica never warms (it cannot build),
     // and --cache-warmup / FLAPI_CACHE_WARMUP override the file. `warmup` alone
     // showed "always" on a replica that warms nothing.
     {
-        CacheWarmupMode effective = ducklake_config.warmup;
-        if (ducklake_config.read_only) {
+        CacheWarmupMode effective = cache_config.warmup;
+        if (cache_config.ducklake.read_only) {
             effective = CacheWarmupMode::Never;
         } else if (cache_warmup_override) {
             effective = *cache_warmup_override;
         }
-        ducklakeJson["warmup_effective"] = CacheWarmupModeToString(effective);
+        cacheJson["warmup_effective"] = CacheWarmupModeToString(effective);
     }
-
-    // Add data inlining configuration
-    if (ducklake_config.data_inlining_row_limit) {
-        ducklakeJson["data-inlining-row-limit"] = static_cast<int64_t>(ducklake_config.data_inlining_row_limit.value());
-    }
-
-    // Add retention configuration
-    if (ducklake_config.retention.keep_last_snapshots || ducklake_config.retention.max_snapshot_age) {
-        crow::json::wvalue retentionJson;
-        if (ducklake_config.retention.keep_last_snapshots) {
-            retentionJson["keep-last-snapshots"] = static_cast<int64_t>(ducklake_config.retention.keep_last_snapshots.value());
-        }
-        if (ducklake_config.retention.max_snapshot_age) {
-            retentionJson["max-snapshot-age"] = ducklake_config.retention.max_snapshot_age.value();
-        }
-        ducklakeJson["retention"] = std::move(retentionJson);
-    }
-
-    // Add compaction configuration
-    if (ducklake_config.compaction.enabled || ducklake_config.compaction.schedule) {
-        crow::json::wvalue compactionJson;
-        compactionJson["enabled"] = ducklake_config.compaction.enabled;
-        if (ducklake_config.compaction.schedule) {
-            compactionJson["schedule"] = ducklake_config.compaction.schedule.value();
-        }
-        if (ducklake_config.compaction.delete_threshold) {
-            compactionJson["delete-threshold"] = ducklake_config.compaction.delete_threshold.value();
-        }
-        ducklakeJson["compaction"] = std::move(compactionJson);
-    }
-
-    // Add scheduler configuration
-    if (ducklake_config.scheduler.enabled_explicit || ducklake_config.scheduler.scan_interval) {
+    if (cache_config.scheduler.enabled_explicit || cache_config.scheduler.scan_interval) {
         crow::json::wvalue schedulerJson;
-        schedulerJson["enabled"] = ducklake_config.scheduler.enabled;
-        if (ducklake_config.scheduler.scan_interval) {
-            schedulerJson["scan-interval"] = ducklake_config.scheduler.scan_interval.value();
+        schedulerJson["enabled"] = cache_config.scheduler.enabled;
+        if (cache_config.scheduler.scan_interval) {
+            schedulerJson["scan-interval"] = cache_config.scheduler.scan_interval.value();
         }
-        ducklakeJson["scheduler"] = std::move(schedulerJson);
+        cacheJson["scheduler"] = std::move(schedulerJson);
     }
-
-    result["ducklake"] = std::move(ducklakeJson);
+    if (cache_config.usesDuckLake()) {
+        const auto& ducklake = cache_config.ducklake;
+        crow::json::wvalue ducklakeJson;
+        ducklakeJson["alias"] = ducklake.alias;
+        // A Postgres/MySQL metadata-path is a DSN with `password=...`, and both paths
+        // may be RESOLVED {{env.X}} values - this answered the secret in clear.
+        ducklakeJson["metadata-path"] = RedactConnectionSecrets(ducklake.metadata_path);
+        ducklakeJson["data-path"] = RedactConnectionSecrets(ducklake.data_path);
+        ducklakeJson["override-data-path"] = ducklake.override_data_path;
+        ducklakeJson["read-only"] = ducklake.read_only;
+        if (ducklake.data_inlining_row_limit) {
+            ducklakeJson["data-inlining-row-limit"] = static_cast<int64_t>(*ducklake.data_inlining_row_limit);
+        }
+        if (ducklake.retention.keep_last_snapshots || ducklake.retention.max_snapshot_age) {
+            crow::json::wvalue retentionJson;
+            if (ducklake.retention.keep_last_snapshots) {
+                retentionJson["keep-last-snapshots"] = static_cast<int64_t>(*ducklake.retention.keep_last_snapshots);
+            }
+            if (ducklake.retention.max_snapshot_age) {
+                retentionJson["max-snapshot-age"] = *ducklake.retention.max_snapshot_age;
+            }
+            ducklakeJson["retention"] = std::move(retentionJson);
+        }
+        if (ducklake.compaction.enabled || ducklake.compaction.schedule) {
+            crow::json::wvalue compactionJson;
+            compactionJson["enabled"] = ducklake.compaction.enabled;
+            if (ducklake.compaction.schedule) {
+                compactionJson["schedule"] = *ducklake.compaction.schedule;
+            }
+            if (ducklake.compaction.delete_threshold) {
+                compactionJson["delete-threshold"] = *ducklake.compaction.delete_threshold;
+            }
+            ducklakeJson["compaction"] = std::move(compactionJson);
+        }
+        cacheJson["ducklake"] = std::move(ducklakeJson);
+    }
+    result["cache"] = std::move(cacheJson);
     
     // Add other configurations
     result["auth"]["enabled"] = auth_enabled;

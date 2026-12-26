@@ -105,11 +105,12 @@ template:
 duckdb:
   db_path: )" << (temp_dir / "wm.db").string() << R"(
 
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: )" << (temp_dir / "metadata.ducklake").string() << R"(
-  data-path: )" << (temp_dir / "data").string() << R"(
+cache:
+  backend: ducklake
+  ducklake:
+    alias: cache
+    metadata-path: )" << (temp_dir / "metadata.ducklake").string() << R"(
+    data-path: )" << (temp_dir / "data").string() << R"(
 
 connections:
   default:
@@ -253,11 +254,12 @@ template:
 duckdb:
   db_path: )" << (temp_dir / "rt.db").string() << R"(
 
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: )" << (temp_dir / "metadata.ducklake").string() << R"(
-  data-path: )" << (temp_dir / "data").string() << R"(
+cache:
+  backend: ducklake
+  ducklake:
+    alias: cache
+    metadata-path: )" << (temp_dir / "metadata.ducklake").string() << R"(
+    data-path: )" << (temp_dir / "data").string() << R"(
 
 connections:
   default:
@@ -349,11 +351,12 @@ template:
 duckdb:
   db_path: )" << (temp_dir / "rt.db").string() << R"(
 
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: )" << (temp_dir / "metadata.ducklake").string() << R"(
-  data-path: )" << (temp_dir / "data").string() << R"(
+cache:
+  backend: ducklake
+  ducklake:
+    alias: cache
+    metadata-path: )" << (temp_dir / "metadata.ducklake").string() << R"(
+    data-path: )" << (temp_dir / "data").string() << R"(
 
 connections:
   default:
@@ -480,11 +483,12 @@ template:
 duckdb:
   db_path: )" << (temp_dir / "wr.db").string() << R"(
 
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: )" << (temp_dir / "metadata.ducklake").string() << R"(
-  data-path: )" << (temp_dir / "data").string() << R"(
+cache:
+  backend: ducklake
+  ducklake:
+    alias: cache
+    metadata-path: )" << (temp_dir / "metadata.ducklake").string() << R"(
+    data-path: )" << (temp_dir / "data").string() << R"(
 
 connections:
   default:
@@ -573,7 +577,7 @@ struct TwoTableCatalog {
     std::shared_ptr<DatabaseManager> db;
     std::shared_ptr<CapturingRealAdapter> adapter;
 
-    // `ducklake_extra`: more lines of the ducklake: block, each indented two spaces.
+    // `ducklake_extra`: more lines of the cache.ducklake: block, each indented four spaces.
     explicit TwoTableCatalog(const std::string& name, const std::string& ducklake_extra = "") {
         dir = fs::temp_directory_path() / name;
         fs::remove_all(dir);
@@ -584,9 +588,9 @@ struct TwoTableCatalog {
                 << "\nproject-description: retention must stay per endpoint\n\n"
                 << "template:\n  path: " << dir.string() << "\n\n"
                 << "duckdb:\n  db_path: " << (dir / "t.db").string() << "\n\n"
-                << "ducklake:\n  enabled: true\n  alias: cache\n"
-                << "  metadata-path: " << (dir / "metadata.ducklake").string() << "\n"
-                << "  data-path: " << (dir / "data").string() << "\n"
+                << "cache:\n  backend: ducklake\n  ducklake:\n    alias: cache\n"
+                << "    metadata-path: " << (dir / "metadata.ducklake").string() << "\n"
+                << "    data-path: " << (dir / "data").string() << "\n"
                 << ducklake_extra << "\n"
                 << "connections:\n  default:\n    init: \"SELECT 1;\"\n";
         }
@@ -1087,7 +1091,7 @@ TEST_CASE("retention expires CTAS full refreshes of a cache in the default `cach
     // disk grew forever. Measured with the file and the Postgres catalog.
     for (const std::string table : {"full_cache", "order"}) {   // `order`: a keyword table name
         DYNAMIC_SECTION("table " << table) {
-            TwoTableCatalog cat("flapi_retention_default_schema", "  data-inlining-row-limit: 0\n");
+            TwoTableCatalog cat("flapi_retention_default_schema", "    data-inlining-row-limit: 0\n");
             CacheManager cache_manager(cat.adapter);
             const std::string qualified = "cache.cache.\"" + table + "\"";
             cat.sql("CREATE SCHEMA IF NOT EXISTS cache.cache");
@@ -1121,7 +1125,7 @@ TEST_CASE("retention expires the previous incarnation after a --full rebuild",
     // The old incarnation's snapshots (`tables_inserted_into=[old id]`, nothing
     // else) matched neither the name nor the live id, so they were never expired
     // and every rebuild leaked the previous base files.
-    TwoTableCatalog cat("flapi_retention_rebuild", "  data-inlining-row-limit: 0\n");
+    TwoTableCatalog cat("flapi_retention_rebuild", "    data-inlining-row-limit: 0\n");
     CacheManager cache_manager(cat.adapter);
     cat.sql("CREATE SCHEMA IF NOT EXISTS cache.s");
     cat.sql("CREATE TABLE cache.s.m AS SELECT range AS i FROM range(100)");
@@ -1151,7 +1155,7 @@ TEST_CASE("an obsolete cache table can be dropped and its files reclaimed",
           "[cache][ducklake][retention][f1]") {
     // Changing `schema:` leaves the old table behind; no endpoint's retention
     // matches it, so its snapshots and files stayed forever.
-    TwoTableCatalog cat("flapi_drop_obsolete", "  data-inlining-row-limit: 0\n");
+    TwoTableCatalog cat("flapi_drop_obsolete", "    data-inlining-row-limit: 0\n");
     CacheManager cache_manager(cat.adapter);
     cat.sql("CREATE SCHEMA IF NOT EXISTS cache.old");
     cat.sql("CREATE SCHEMA IF NOT EXISTS cache.s");
@@ -1178,7 +1182,7 @@ TEST_CASE("an obsolete cache table can be dropped and its files reclaimed",
 }
 
 TEST_CASE("garbage collection says what it did", "[cache][ducklake][retention][f1]") {
-    TwoTableCatalog cat("flapi_gc_result", "  data-inlining-row-limit: 0\n");
+    TwoTableCatalog cat("flapi_gc_result", "    data-inlining-row-limit: 0\n");
     CacheManager cache_manager(cat.adapter);
     cat.sql("CREATE SCHEMA IF NOT EXISTS cache.s");
     cat.sql("CREATE TABLE cache.s.g AS SELECT 1 AS i");
@@ -1222,7 +1226,7 @@ TEST_CASE("compaction passes ducklake.compaction.delete-threshold to the rewrite
     // merge cache's delete files did not get there: compaction left 52 files and
     // 24 delete files as it found them while refreshes slowed down.
     TwoTableCatalog cat("flapi_compaction_threshold",
-                        "  data-inlining-row-limit: 0\n  compaction:\n    enabled: true\n    delete-threshold: 0.2\n");
+                        "    data-inlining-row-limit: 0\n    compaction:\n      enabled: true\n      delete-threshold: 0.2\n");
     REQUIRE(cat.config->getDuckLakeConfig().compaction.delete_threshold == 0.2);
     CacheManager cache_manager(cat.adapter);
     cat.sql("CREATE SCHEMA IF NOT EXISTS cache.s");

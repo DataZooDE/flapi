@@ -132,8 +132,8 @@ def test_extensions_install_skips_built_in_extensions(root):
     assert extension_files(ext_dir) == []
 
 
-DUCKLAKE = ("ducklake:\n  enabled: true\n  alias: cache\n  metadata-path: ./cache.ducklake\n"
-            "  data-path: ./cache_data\n  warmup: {warmup}\n")
+DUCKLAKE = ("cache:\n  backend: ducklake\n  ducklake:\n    alias: cache\n    metadata-path: ./cache.ducklake\n"
+            "    data-path: ./cache_data\n  warmup: {warmup}\n")
 
 
 def write_cached(root, warmup):

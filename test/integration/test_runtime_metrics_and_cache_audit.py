@@ -38,12 +38,13 @@ connections:
     properties:
       path: ./source.csv
       fail_at: '1'
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: ./cache.ducklake
-  data-path: ./cache_data
+cache:
+  backend: ducklake
   warmup: never
+  ducklake:
+    alias: cache
+    metadata-path: ./cache.ducklake
+    data-path: ./cache_data
 rate_limit:
   enabled: false
 """

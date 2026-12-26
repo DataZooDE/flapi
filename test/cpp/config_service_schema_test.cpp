@@ -49,9 +49,6 @@ template:
 duckdb:
   db_path: )" << db_path.string() << R"(
 
-ducklake:
-  enabled: false
-
 connections:
   default:
     init: "SELECT 1;"

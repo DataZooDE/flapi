@@ -827,7 +827,7 @@ CacheManager::RetentionOutcome CacheManager::applyRetention(const std::string& c
                                                             const std::string& table,
                                                             const CacheConfig::RetentionConfig& retention,
                                                             const std::function<void(const std::string&)>& before_expiry) {
-    // The endpoint's own policy, else ducklake.retention.
+    // The endpoint's own policy, else cache.ducklake.retention.
     //
     // BOTH policies go through buildExpireSql, which expires explicit per-table
     // version ids. The age branch used to emit
@@ -1560,7 +1560,7 @@ CacheManager::GarbageCollectionResult CacheManager::performGarbageCollection(std
         // nothing: GC obeys the retention policy, and there is none.
         result.status = "no_policy";
         result.message = "no retention policy configured; nothing expired "
-                         "(set cache.retention or ducklake.retention)";
+                         "(set the endpoint's cache.retention or cache.ducklake.retention in flapi.yaml)";
         return result;
     }
 
@@ -1628,7 +1628,7 @@ std::string CacheManager::describePinHolder(std::shared_ptr<ConfigManager> confi
     } else if (retention.max_snapshot_age) {
         holder << "retention max-snapshot-age " << *retention.max_snapshot_age;
     } else {
-        holder << "no retention policy; set cache.retention or ducklake.retention";
+        holder << "no retention policy; set the endpoint's cache.retention or cache.ducklake.retention in flapi.yaml";
     }
     holder << ")";
     return holder.str();
@@ -1914,7 +1914,7 @@ CacheManager::GarbageCollectionResult CacheManager::dropObsoleteCacheTable(
 
 void CacheManager::initializeAuditTables(std::shared_ptr<ConfigManager> config_manager) {
     const auto& ducklakeConfig = config_manager->getDuckLakeConfig();
-    if (!ducklakeConfig.enabled) {
+    if (!config_manager->usesDuckLake()) {
         return;
     }
 
@@ -2107,7 +2107,7 @@ void CacheManager::recordSyncEvent(std::shared_ptr<ConfigManager> config_manager
     updateRefreshStats(cacheKeyForEndpoint(config_manager, endpoint), endpoint.urlPath, sync_type, status, details);
 
     const auto& ducklakeConfig = config_manager->getDuckLakeConfig();
-    if (!ducklakeConfig.enabled) {
+    if (!config_manager->usesDuckLake()) {
         return;
     }
 
@@ -2134,7 +2134,7 @@ void CacheManager::recordSyncEvent(std::shared_ptr<ConfigManager> config_manager
 
 void CacheManager::pruneAuditLog(std::shared_ptr<ConfigManager> config_manager) {
     const auto& ducklake = config_manager->getDuckLakeConfig();
-    if (!ducklake.enabled || ducklake.read_only) {
+    if (!config_manager->usesDuckLake() || ducklake.read_only) {
         return;
     }
     const std::string catalog = ducklake.alias;
@@ -2326,9 +2326,9 @@ CacheManager::CompactionResult CacheManager::performCompaction(std::shared_ptr<C
                                                                const std::string& table) {
     CompactionResult out;
     const auto& ducklake = config_manager->getDuckLakeConfig();
-    if (!ducklake.enabled || ducklake.read_only) {
+    if (!config_manager->usesDuckLake() || ducklake.read_only) {
         out.status = "skipped";
-        out.message = !ducklake.enabled ? "DuckLake is not enabled" : "the catalog is attached read-only";
+        out.message = !config_manager->usesDuckLake() ? "DuckLake is not enabled" : "the catalog is attached read-only";
         return out;
     }
     const std::string catalog = escapeSqlLiteral(ducklake.alias);
@@ -2427,7 +2427,7 @@ std::optional<std::chrono::system_clock::time_point> CacheManager::lastCompactio
     // `flapi cache refresh` (a fresh process every time) can tell whether
     // compaction is due.
     const auto& ducklake = config_manager->getDuckLakeConfig();
-    if (!ducklake.enabled) {
+    if (!config_manager->usesDuckLake()) {
         return std::nullopt;
     }
     try {

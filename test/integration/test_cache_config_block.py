@@ -37,6 +37,7 @@ cache:
     alias: lake
     metadata-path: ./meta.ducklake
     data-path: ./lake_files
+    data-inlining-row-limit: 0   # DuckLake keeps small tables in the catalog file otherwise
 """
 
 OLD = """\

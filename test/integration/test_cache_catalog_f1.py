@@ -50,13 +50,14 @@ connections:
   src:
     properties:
       path: ./source.csv
-ducklake:
-  enabled: true
-  alias: cache
-  metadata-path: {metadata}
-  data-path: ./cache_data
-  data-inlining-row-limit: 0
+cache:
+  backend: ducklake
   warmup: never
+  ducklake:
+    alias: cache
+    metadata-path: {metadata}
+    data-path: ./cache_data
+    data-inlining-row-limit: 0
 {ducklake_extra}
 rate_limit:
   enabled: false
@@ -362,11 +363,11 @@ class TestReadOnlyReplica:
         w.stop()
 
         with open(os.path.join(root, "flapi.yaml"), "w") as f:
-            f.write(base_config("  read-only: true").replace("warmup: never", "warmup: always"))
+            f.write(base_config("    read-only: true").replace("warmup: never", "warmup: always"))
         r = servers(root)
         project = requests.get(f"{r.base}/api/v1/_config/project", headers=AUTH, timeout=10).json()
-        assert project["ducklake"]["warmup"] == "always"
-        assert project["ducklake"]["warmup_effective"] == "never"
+        assert project["cache"]["warmup"] == "always"
+        assert project["cache"]["warmup_effective"] == "never"
 
         template_url = f"{r.base}/api/v1/_config/endpoints/-full/cache/template"
         before = open(os.path.join(root, "sqls", "full_cache.sql")).read()
@@ -400,7 +401,7 @@ class TestReplicaNeverBuilt:
         w.stop()
 
         with open(os.path.join(root, "flapi.yaml"), "w") as f:
-            f.write(base_config("  read-only: true"))
+            f.write(base_config("    read-only: true"))
         for _ in range(3):
             r = Server(root)
             try:
@@ -446,7 +447,7 @@ class TestCatalogSafety:
         assert "Failed to detach" not in done.stderr, done.stderr
 
         with open(os.path.join(root, "replica.yaml"), "w") as f:
-            f.write(base_config("  read-only: true"))
+            f.write(base_config("    read-only: true"))
         port = free_port()
         replica = subprocess.run([flapi_binary(), "-c", "replica.yaml", "-p", str(port)], cwd=root, env=ENV,
                                  capture_output=True, text=True, timeout=60)
@@ -480,7 +481,7 @@ class TestMetricsAndAudit:
         assert all(c.get("endpoint") for c in everything["caches"]), everything["caches"]
 
     def test_compaction_history_is_filterable(self, root, servers):
-        write_tree(root, base_config("  compaction:\n    enabled: true\n    schedule: 1d\n    delete-threshold: 0.3"),
+        write_tree(root, base_config("    compaction:\n      enabled: true\n      schedule: 1d\n      delete-threshold: 0.3"),
                    {"full.yaml": FULL_ENDPOINT, "full_cache.sql": FULL_POPULATE, "serve.sql": SERVE})
         write_source(root, [(1, "a", 1)])
         done = one_shot(flapi_binary(), root, "--all")   # compaction never ran: due

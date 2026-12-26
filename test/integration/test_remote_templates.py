@@ -577,8 +577,8 @@ class TestConfigServiceWithRemoteTemplates:
 def test_relative_ducklake_paths_in_a_remote_config_resolve_against_the_cwd(store, workdir):
     root, base = store
     put(root, "flapi.yaml", main_config("./sqls") + (
-        "ducklake:\n  enabled: true\n  alias: lake\n  metadata-path: ./meta.ducklake\n"
-        "  data-path: ./lake_data\n  warmup: never\n"))
+        "cache:\n  backend: ducklake\n  ducklake:\n    alias: lake\n    metadata-path: ./meta.ducklake\n"
+        "    data-path: ./lake_data\n  warmup: never\n"))
     put(root, "sqls/hello.yaml", ENDPOINT)
     put(root, "sqls/hello.sql", SQL)
     put(root, "sqls/manifest.txt", "hello.yaml\n")

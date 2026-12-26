@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <mutex>
@@ -221,7 +222,9 @@ TEST_CASE("The removed top-level ducklake block stops the load", "[config_manage
         REQUIRE_THAT(error, !ContainsSubstring("ducklake.compaction"));
     }
     SECTION("also when it was switched off") {
-        const auto error = loadError("ducklake:\n  enabled: false\n");
+        // `enabled` was off by default, so a block without it never did anything either.
+        const std::string off = GENERATE("  enabled: false\n", "  enabled: no\n", "  alias: cache\n");
+        const auto error = loadError("ducklake:\n" + off);
         REQUIRE_THAT(error, ContainsSubstring("Remove the block"));
         REQUIRE_THAT(error, ContainsSubstring("cache.ducklake"));
     }
