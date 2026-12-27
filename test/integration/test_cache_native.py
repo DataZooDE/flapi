@@ -484,6 +484,49 @@ def test_drop_table_only_drops_what_flapi_built(project):
         assert ids(server, "/admin") == [43]
 
 
+def test_drop_table_names_the_schema_the_table_is_in(project):
+    """`schema` defaults to `main`, caches live in `cache`."""
+    p = project().endpoint(cache="  table: old\n")
+    with p.start() as server:
+        server.wait_for()
+        server.stop()
+    (p.root / "sqls/orders.yaml").unlink()
+    p.endpoint("other", cache="  table: other\n")
+    with p.start() as server:
+        server.wait_for()
+        missing = server.config("POST", "/cache/drop-table", 404, json={"table": "old"}).json()
+        assert missing["error"] == "table_not_found"
+        assert missing["message"].startswith("no table main.old in database"), missing
+        assert "there is cache.old" in missing["message"] and '"schema": "cache"' in missing["message"], missing
+        nowhere = server.config("POST", "/cache/drop-table", 404, json={"table": "nothing"}).json()
+        assert "there is" not in nowhere["message"], nowhere
+        server.stop()
+
+
+def test_a_cache_with_a_new_table_says_how_to_build_it(project):
+    p = project().endpoint()
+    with p.start() as server:
+        server.wait_for()
+        file = p.root / "sqls/orders.yaml"
+        file.write_text(file.read_text().replace("table: orders", "table: orders_v2"))
+        server.config("POST", "/endpoints/reload-file", 200, json={"file": "sqls/orders.yaml"})
+        body = server.request("GET", "/orders", expect=503).json()
+        assert body["error"] == "cache_not_built"
+        assert "a reload named a new table" in body["message"] and "refresh the cache" in body["message"], body
+        refresh(server)
+        assert ids(server) == [1, 2, 3]
+        server.stop()
+
+
+def test_a_db_path_in_a_missing_directory_says_so(project):
+    """Without cached endpoints flAPI does not create the directory."""
+    p = project(main="duckdb:\n  db_path: ./missing/main.db\n").endpoint(cached=False, serve="SELECT 1 AS id")
+    done = p.run()
+    out = done.stdout + done.stderr
+    assert done.returncode == 1, out
+    assert f"the directory {p.root / 'missing'} does not exist" in out, out
+
+
 @pytest.mark.parametrize("cache", ["", "  template-file: null\n"], ids=["template", "serving-template"])
 def test_a_table_of_the_users_own_is_not_overwritten(project, cache):
     """The cache is given the name of a table that was there before it."""
