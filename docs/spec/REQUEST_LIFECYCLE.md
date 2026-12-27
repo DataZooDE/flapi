@@ -228,7 +228,7 @@ this endpoint is not ready, `RequestHandler::handleRequest` short-circuits
 with a 503 and `Retry-After: 5` rather than serving an empty table. The body's
 `error` says why: `cache_warming` (first build running), `cache_build_failed`
 (the first build failed; detail in the server log) or `cache_not_built`
-(warm-up skipped and no table yet). A cache that was built once keeps serving
+(no table yet: warm-up skipped, or a reload named a new table). A cache that was built once keeps serving
 its previous data when a later refresh fails.
 
 See [components/caching.md](./components/caching.md) for the refresh lifecycle.

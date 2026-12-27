@@ -11,6 +11,7 @@ import { handleError } from '../../src/lib/errors';
 import { ProjectGenerator } from '../../src/commands/project/generators';
 import { Console } from '../../src/lib/console';
 import packageJson from '../../package.json';
+import packageLock from '../../package-lock.json';
 
 describe('Wave 3 #280 flapii CLI unit RED/GREEN checks', () => {
   it('renderCacheTable reads schedule, table, and templateFile from server payload', () => {
@@ -79,9 +80,13 @@ describe('Wave 3 #280 flapii CLI unit RED/GREEN checks', () => {
     expect(combined).toContain('ECONNREFUSED');
   });
 
-  it('reports current version instead of stale 26.6.13', () => {
-    expect(packageJson.version).not.toBe('26.6.13');
-    expect(packageJson.version).toBe('26.11.26');
+  it('has the version of the newest release in CHANGELOG.md', () => {
+    const changelog = fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../CHANGELOG.md'), 'utf8');
+    const released = changelog.match(/^## v(\d+\.\d+\.\d+)\b/m)?.[1];
+    expect(released).toBeDefined();
+    expect(packageJson.version).toBe(released);
+    expect(packageLock.version).toBe(released);
+    expect(packageLock.packages[''].version).toBe(released);
   });
 
   it('project init --help omits unimplemented --ai and --advanced and invalid project name exits with code 3', async () => {

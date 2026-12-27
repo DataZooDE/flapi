@@ -4,6 +4,7 @@
 #include <crow/logging.h>
 #include <algorithm>
 #include <cctype>
+#include <numeric>
 #include <stdexcept>
 #include <optional>
 
@@ -140,6 +141,48 @@ std::vector<std::string> unknownKeys(const YAML::Node& node, const std::vector<s
     return unknown;
 }
 
+// Spellings of a block's keys that are still read. Accepted, but not offered as known keys.
+const std::vector<std::string>& OldSpellings(const std::string& block) {
+    static const std::vector<std::string> none;
+    static const std::vector<std::string> cache = {
+        "delete-handling", "deleteHandling", "primaryKey", "rollback-window", "rollbackWindow"};
+    static const std::vector<std::string> operation = {"returnsData"};
+    return block == "cache" ? cache : block == "operation" ? operation : none;
+}
+
+// Single-character edits between two keys; case and `_` for `-` don't count.
+std::size_t editDistance(const std::string& typed, const std::string& known) {
+    const auto normal = [](char c) {
+        return c == '_' ? '-' : static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    };
+    std::vector<std::size_t> row(known.size() + 1);
+    std::iota(row.begin(), row.end(), std::size_t{0});
+    for (std::size_t i = 1; i <= typed.size(); ++i) {
+        std::size_t diagonal = row[0];
+        row[0] = i;
+        for (std::size_t j = 1; j <= known.size(); ++j) {
+            const std::size_t replaced = diagonal + (normal(typed[i - 1]) == normal(known[j - 1]) ? 0 : 1);
+            diagonal = row[j];
+            row[j] = std::min({replaced, row[j] + 1, row[j - 1] + 1});
+        }
+    }
+    return row[known.size()];
+}
+
+// The known key that `typed` most likely stands for, or "".
+std::string closestKey(const std::string& typed, const std::vector<std::string>& known) {
+    std::string closest;
+    std::size_t best = 3;   // at most two edits
+    for (const auto& key : known) {
+        const std::size_t distance = editDistance(typed, key);
+        if (distance < best && 2 * distance < key.size()) {
+            best = distance;
+            closest = key;
+        }
+    }
+    return closest;
+}
+
 // The node at a dotted block path ("mcp-tool.response"), or nullopt.
 // Recursion instead of reassigning a YAML::Node: assignment writes through to
 // the node it refers to.
@@ -182,6 +225,12 @@ const std::vector<std::pair<std::string, std::vector<std::string>>>& EndpointCon
                           "uri-template"}},
         {"mcp-resource.response", {"max-rows", "redact-columns"}},
         {"mcp-prompt", {"allowed-roles", "arguments", "description", "name", "template"}},
+        {"cache", {"cursor", "enabled", "invalidate-on-write", "primary-key", "refresh-on-write",
+                   "retention", "schedule", "schema", "table", "template-file", "warmup"}},
+        {"cache.cursor", {"column", "type"}},
+        {"cache.retention", {"keep-last-snapshots", "max-snapshot-age"}},
+        {"heartbeat", {"enabled", "params"}},
+        {"operation", {"returns-data", "transaction", "type", "validate-before-write"}},
     };
     return blocks;
 }
@@ -211,15 +260,23 @@ EndpointConfigParser::UnknownKeys EndpointConfigParser::findUnknownKeys(
 
     UnknownKeys out;
     std::vector<std::string> problems;
-    auto report = [&](const std::vector<std::string>& unknown, const std::string& known_label,
+    // `prefix` is the dotted block path with its last dot, or "" for the top level.
+    auto report = [&](const std::vector<std::string>& typed, const std::string& prefix, const std::string& known_label,
                       std::vector<std::string> known, const std::string& hint) {
-        if (unknown.empty()) {
+        if (typed.empty()) {
             return;
         }
+        std::vector<std::string> unknown;
+        std::vector<std::string> suggestions;   // one per key, "" for none
+        for (const auto& key : typed) {
+            const std::string closest = closestKey(key, known);
+            unknown.push_back(prefix + key);
+            suggestions.push_back(closest.empty() ? "" : " Did you mean '" + prefix + closest + "'?");
+        }
         if (!strict) {
-            for (const auto& key : unknown) {
-                out.warnings.push_back(subject + " has an unknown key '" + key + "'; nothing reads it. " +
-                                       "Set template.strict-endpoint-keys: true to make this an error" +
+            for (std::size_t i = 0; i < unknown.size(); ++i) {
+                out.warnings.push_back(subject + " has an unknown key '" + unknown[i] + "'; nothing reads it." +
+                                       suggestions[i] + " Set template.strict-endpoint-keys: true to make this an error" +
                                        (hint.empty() ? "" : ", or " + hint) + ".");
             }
             return;
@@ -228,12 +285,13 @@ EndpointConfigParser::UnknownKeys EndpointConfigParser::findUnknownKeys(
         problems.push_back(std::string(unknown.size() == 1 ? "unknown key " : "unknown keys ") +
                            joinKeys(unknown, "'") + " in " + where +
                            " (template.strict-endpoint-keys is true). " + known_label + ": " +
-                           joinKeys(known) + "." + (hint.empty() ? "" : " " + hint));
+                           joinKeys(known) + "." + (hint.empty() ? "" : " " + hint) +
+                           std::accumulate(suggestions.begin(), suggestions.end(), std::string()));
     };
 
     std::vector<std::string> top_known = KnownTopLevelKeys();
     top_known.insert(top_known.end(), extension_keys.begin(), extension_keys.end());
-    report(unknownKeys(yaml_node, KnownTopLevelKeys(), extension_keys), "Known keys", top_known,
+    report(unknownKeys(yaml_node, KnownTopLevelKeys(), extension_keys), "", "Known keys", top_known,
            strict ? "A key another tool reads belongs in template.endpoint-extension-keys."
                   : "list a key another tool reads in template.endpoint-extension-keys");
 
@@ -244,11 +302,7 @@ EndpointConfigParser::UnknownKeys EndpointConfigParser::findUnknownKeys(
         if (!node) {
             continue;
         }
-        std::vector<std::string> unknown = unknownKeys(*node, known);
-        for (auto& key : unknown) {
-            key = block + "." + key;
-        }
-        report(unknown, "Known keys in " + block, known, "");
+        report(unknownKeys(*node, known, OldSpellings(block)), block + ".", "Known keys in " + block, known, "");
     }
 
     for (const auto& p : problems) {

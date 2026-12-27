@@ -526,7 +526,8 @@ crow::json::wvalue CacheManager::readinessBlockJson(const CacheReadiness& readin
         errorResponse["message"] = "Cache for this endpoint has not been built yet: this is a read-only replica, "
                                    "and the writer has not built it yet";
     } else if (readiness.state == ReadinessState::Unbuilt) {
-        errorResponse["message"] = "Cache for this endpoint has not been built (warm-up skipped)";
+        errorResponse["message"] = "Cache for this endpoint has not been built yet (warm-up skipped, or a reload named a "
+                                   "new table): refresh the cache to build it";
     } else if (readiness.state == ReadinessState::Failed) {
         // No `detail`: it carried the raw DuckDB error (SQL, file paths, connection
         // strings) to anonymous callers. The error is in the server log.
@@ -1819,6 +1820,11 @@ CacheManager::GarbageCollectionResult CacheManager::dropObsoleteCacheTable(
         result.status = "not_found";
         result.message = "no table " + schema + "." + table + " in " +
                          (ducklake ? "DuckLake catalog" : "database") + " '" + catalog + "'";
+        // `schema` defaults to `main`, while caches live in `cache` unless configured otherwise.
+        const auto elsewhere = schemaWithTable(catalog, table);
+        if (elsewhere) {
+            result.message += "; there is " + *elsewhere + "." + table + " (send \"schema\": \"" + *elsewhere + "\")";
+        }
         return result;
     }
     const std::string drop_sql = "DROP TABLE " + quoteIdentifier(catalog) + "." + quoteIdentifier(schema) + "." +
@@ -2410,6 +2416,12 @@ std::optional<std::string> singleValue(const QueryResult& result) {
     return std::nullopt;
 }
 } // namespace
+
+std::optional<std::string> CacheManager::schemaWithTable(const std::string& catalog, const std::string& table) {
+    return singleValue(db_adapter_->executeDuckLakeQueryWithResult(
+        "SELECT min(schema_name) AS value FROM duckdb_tables() WHERE database_name = '" + escapeSqlLiteral(catalog) +
+        "' AND schema_name <> 'audit' AND " + sameName("table_name", escapeSqlLiteral(table))));
+}
 
 bool CacheManager::nativeTableExists(const CacheKey& key) {
     return singleValue(db_adapter_->executeDuckLakeQueryWithResult(

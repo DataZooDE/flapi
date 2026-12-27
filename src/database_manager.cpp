@@ -360,7 +360,7 @@ namespace {
 std::string OpenDatabaseErrorMessage(const ConfigManager& config_manager, const std::string& db_path,
                                      const std::string& raw) {
     std::error_code ec;
-    const auto absolute = std::filesystem::absolute(db_path, ec);
+    const auto absolute = std::filesystem::absolute(db_path, ec).lexically_normal();
     std::string message = "Failed to open database " + (ec ? db_path : absolute.string()) + ": " + raw + ". ";
     if (IsCatalogLockError(raw)) {
         message += "A DuckDB file serves one process at a time: stop the other one, or give this one a file of its "
@@ -370,7 +370,14 @@ std::string OpenDatabaseErrorMessage(const ConfigManager& config_manager, const 
         }
         return message;
     }
-    return message + "Set `duckdb.db_path` to a file flapi can write, or to ':memory:'" +
+    const auto directory = absolute.parent_path();
+    if (!ec && db_path.find("://") == std::string::npos && !std::filesystem::exists(directory, ec) && !ec) {
+        message = "Failed to open database " + absolute.string() + ": the directory " + directory.string() +
+                  " does not exist. Create it, or set";
+    } else {
+        message += "Set";
+    }
+    return message + " `duckdb.db_path` to a file flapi can write, or to ':memory:'" +
            (config_manager.hasNativeCaches() ? " (caches are then rebuilt on every start)" : "");
 }
 

@@ -510,6 +510,8 @@ private:
     /// "no record" and "could not look" must not be confused.
     std::optional<std::string> lastNativeRefresh(const CacheKey& key, const std::string& expression);
     bool isNativeCacheTable(const CacheKey& key);
+    // The schema that holds a table of this name, when a caller named the wrong one.
+    std::optional<std::string> schemaWithTable(const std::string& catalog, const std::string& table);
     bool nativeTableExists(const CacheKey& key);
     /// Whether there is a table to serve that a refresh built. The native backend shares its database with
     /// the user's own tables, and one of those must not pass for a cache. A failed lookup reads as "no".

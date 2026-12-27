@@ -2,6 +2,20 @@
 
 All notable changes to flAPI are documented here. Versions follow `vYY.MM.DD` (the date the binary set was cut). Earlier history is in the git log.
 
+## Unreleased
+
+### Fixed
+
+- **A typo in an endpoint's `cache:` block is reported (`#333`).** `curser:` for `cursor:` was ignored
+  without a word, and an incremental refresh then missed rows that arrived late. Unknown keys under
+  `cache`, `cache.cursor`, `cache.retention`, `heartbeat` and `operation` now warn like those under
+  `mcp-tool`. With `template.strict-endpoint-keys: true` they stop the load, so a project that uses it may
+  have to correct a file. The message names the key that was probably meant.
+- **Clearer messages about caches (`#333`).** `cache_not_built` says to refresh the cache, `drop-table` names
+  the schema the table is in, and a `duckdb.db_path` in a missing directory says that the directory is
+  missing.
+- **`flapii --version` prints the version of the release (`#337`).** It printed `26.11.26`.
+
 ## v26.12.26 — endpoint caches without DuckLake, and one `cache:` block for everything about caching
 
 ### Breaking

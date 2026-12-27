@@ -69,4 +69,29 @@ for spec in parseMcpToolFields:response_node:mcp-tool.response \
         fi
     done
 done
+# Blocks read by ConfigManager and parseOperation, with the old spellings that are still accepted.
+# file:function:variable:block
+for spec in $src:ConfigManager::parseEndpointCache:cache_node:cache \
+            $src:ConfigManager::parseEndpointCache:cursor_node:cache.cursor \
+            $src:ConfigManager::parseEndpointCache:retention_node:cache.retention \
+            $src:ConfigManager::parseEndpointHeartbeat:heartbeat_node:heartbeat \
+            $parser:EndpointConfigParser::parseOperationConfig:operation_node:operation; do
+    file=${spec%%:*}; rest=${spec#*:}; block=${rest##*:}; rest=${rest%:*}; var=${rest##*:}; fn=${rest%:*}
+    body=$(sed -n "/^void $fn(/,/^}/p" "$file")
+    row=$(sed -n "/{\"$block\"/,/}}/p" <<<"$block_table")
+    old=$(sed -n '/OldSpellings(const std::string& block) {/,/^}/p' "$parser")
+    keys=$( { grep -o "$var\[\"[A-Za-z_-]*\"\]" <<<"$body" | sed "s/$var\[\"//; s/\"\]//"
+              grep -o "safeGet<[^(]*>($var, \"[A-Za-z_-]*\"" <<<"$body" | sed "s/.*($var, \"//; s/\"$//"
+            } | sort -u || true)
+    if [[ -z "$keys" ]]; then
+        echo "found no reads of '$var' in $fn; update the $block entry of this check" >&2
+        missing=1
+    fi
+    for key in $keys; do
+        if ! grep -q "\"$key\"" <<<"$row$old"; then
+            echo "$block key '$key' is read but not in EndpointConfigParser::KnownBlockKeys()" >&2
+            missing=1
+        fi
+    done
+done
 exit $missing

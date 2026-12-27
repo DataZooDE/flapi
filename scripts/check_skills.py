@@ -308,6 +308,16 @@ REFERENCE_DOCS = [REPO / "docs" / n for n in ("CONFIG_REFERENCE.md", "CLI_REFERE
                                                "CONFIG_SERVICE_API_REFERENCE.md", "MCP_REFERENCE.md")]
 
 
+CLI_MANIFESTS = [REPO / "cli" / n for n in ("package.json", "package-lock.json")]   # `flapii --version`
+DEPLOY_README = REPO / "deploy" / "README.md"
+IMAGE_TAG = re.compile(r"(ghcr\.io/datazoode/flapi:v)(\d+\.\d+\.\d+)")
+
+
+def cli_versions(manifest: dict) -> list[dict]:
+    """The objects of a package.json or package-lock.json that hold flapii's own version."""
+    return [manifest] + ([manifest["packages"][""]] if "packages" in manifest else [])
+
+
 def check_versions(rep: Report, plugin_version: str | None):
     expected = released_version()
     if not expected:
@@ -316,6 +326,13 @@ def check_versions(rep: Report, plugin_version: str | None):
     for doc in REFERENCE_DOCS:
         if f"**flAPI Version:** v{expected}" not in doc.read_text(encoding="utf-8"):
             rep.fail(rel(doc), f"header '**flAPI Version:** v{expected}' missing (--set-version stamps it)")
+    for path in CLI_MANIFESTS:
+        found = {entry.get("version") for entry in cli_versions(json.loads(path.read_text(encoding="utf-8")))}
+        if found != {expected}:
+            rep.fail(rel(path), f"version {', '.join(map(str, found))} != v{expected} (--set-version stamps it)")
+    for _, version in IMAGE_TAG.findall(DEPLOY_README.read_text(encoding="utf-8")):
+        if version != expected:
+            rep.fail(rel(DEPLOY_README), f"image tag v{version} != v{expected} (--set-version stamps it)")
     if plugin_version != expected:
         rep.fail("plugin.json", f"version {plugin_version} != latest release v{expected} in CHANGELOG.md")
     for skill_dir in sorted((PLUGIN / "skills").iterdir()):
@@ -1026,6 +1043,13 @@ def set_version(version: str) -> int:
         text = doc.read_text(encoding="utf-8")
         doc.write_text(re.sub(r"\*\*flAPI Version:\*\* v[0-9.]+", f"**flAPI Version:** v{version}", text),
                        encoding="utf-8")
+    for path in CLI_MANIFESTS:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        for entry in cli_versions(data):
+            entry["version"] = version
+        path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    text = DEPLOY_README.read_text(encoding="utf-8")
+    DEPLOY_README.write_text(IMAGE_TAG.sub(rf"\g<1>{version}", text), encoding="utf-8")
     print(f"stamped plugin version {version}")
     return 0
 

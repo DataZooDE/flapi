@@ -1101,7 +1101,7 @@ Content-Type: application/json
 | Status | When |
 |--------|------|
 | `400` | `invalid_request` (no `table`) |
-| `404` | `table_not_found` |
+| `404` | `table_not_found`. If another schema has a table of that name, the message names it |
 | `409` | `cache_table_in_use` (a configured endpoint caches into it), `not_a_cache_table` (native: flAPI did not build it), `protected_table` (schema `audit`), `read_only_cache` |
 
 Snapshots in the dropped table's window that touched a live table belong to that table's history. Its

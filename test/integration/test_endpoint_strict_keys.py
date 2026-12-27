@@ -279,6 +279,84 @@ class TestNestedBlocks:
         assert f"Known keys in {known[0]}: {known[1]}." in out, out[-2000:]
 
 
+class TestCacheHeartbeatAndOperation:
+    """A typo here used to be silent, and `curser:` for `cursor:` loses rows: the watermark is
+    then the time of the last refresh, and a row that arrives late is never read (#333)."""
+
+    CASES = [
+        ("cache", "curser: {column: updated_at, type: timestamp}", "cache.curser", "cache.cursor"),
+        ("cache", "shedule: 1h", "cache.shedule", "cache.schedule"),
+        ("cache", "primary_key: [id]", "cache.primary_key", "cache.primary-key"),
+        ("cache", "enable: true", "cache.enable", "cache.enabled"),
+        ("cache", "cursor: {column: id, type: integer, typ: x}", "cache.cursor.typ", "cache.cursor.type"),
+        ("cache", "retention: {keep_last_snapshots: 3}", "cache.retention.keep_last_snapshots",
+         "cache.retention.keep-last-snapshots"),
+        ("heartbeat", "enable: true", "heartbeat.enable", "heartbeat.enabled"),
+        ("operation", "validate-before-writes: true", "operation.validate-before-writes",
+         "operation.validate-before-write"),
+    ]
+
+    @staticmethod
+    def _project(block, line, strict):
+        base = {"cache": "  enabled: true\n  table: t\n  template-file: pack.sql\n",
+                "heartbeat": "  params: {anything: goes}\n", "operation": "  type: read\n"}[block]
+        if line.startswith("enable:"):
+            base = base.replace("  enabled: true\n", "")
+        return make_project(ENDPOINT + f"{block}:\n{base}  {line}\n", strict=strict)[0]
+
+    @pytest.mark.parametrize("block, line, key, meant", CASES, ids=[c[2] for c in CASES])
+    def test_a_typo_warns_and_names_the_key_that_was_meant(self, block, line, key, meant):
+        project = self._project(block, line, strict=False)
+        r = run_flapi(project, "--validate-config", "--log-level", "error")
+        out = r.stdout + r.stderr
+        assert r.returncode == 0, out[-2000:]
+        assert (f"Endpoint file '{endpoint_file(project)}' has an unknown key '{key}'; nothing reads it. "
+                f"Did you mean '{meant}'?") in out, out[-2000:]
+
+    @pytest.mark.parametrize("block, line, key, meant", CASES, ids=[c[2] for c in CASES])
+    def test_a_typo_is_refused_in_strict_mode(self, block, line, key, meant):
+        project = self._project(block, line, strict=True)
+        r = run_flapi(project, "--validate-config", "--log-level", "error")
+        out = r.stdout + r.stderr
+        assert r.returncode == 1, out[-2000:]
+        assert f"unknown key '{key}' in endpoint file '{endpoint_file(project)}'" in out, out[-2000:]
+        assert f"Did you mean '{meant}'?" in out, out[-2000:]
+
+    def test_a_key_that_resembles_nothing_gets_no_suggestion(self):
+        project = self._project("cache", "ttl: 300", strict=False)
+        r = run_flapi(project, "--validate-config", "--log-level", "error")
+        out = r.stdout + r.stderr
+        assert "has an unknown key 'cache.ttl'; nothing reads it. Set " in out, out[-2000:]
+
+    def test_every_key_flapi_reads_is_accepted_in_strict_mode(self):
+        # With the old spellings, which are still read.
+        project, _ = make_project(ENDPOINT + """cache:
+  enabled: true
+  table: t
+  schema: cache
+  warmup: never
+  schedule: 1h
+  primary-key: [id]
+  primaryKey: [id]
+  cursor: {column: id, type: integer}
+  rollback-window: 1d
+  rollbackWindow: 1d
+  retention: {keep-last-snapshots: 3, max-snapshot-age: 1d}
+  delete-handling: soft
+  deleteHandling: soft
+  template-file: pack.sql
+  invalidate-on-write: false
+  refresh-on-write: false
+heartbeat:
+  enabled: false
+  params: {anything: goes}
+operation: {type: read, returns-data: true, returnsData: true, transaction: true, validate-before-write: true}
+""", strict=True)
+        r = run_flapi(project, "--validate-config", "--log-level", "error")
+        out = r.stdout + r.stderr
+        assert r.returncode == 0 and "unknown key" not in out, out[-2000:]
+
+
 class TestValidateConfigListsUnknownKeys:
     def test_warnings_are_printed_at_log_level_error(self):
         # A CI gate runs --validate-config quietly; the unknown key must still show.
