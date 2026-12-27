@@ -1300,6 +1300,9 @@ jobs:
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: |
+        # actions/checkout makes the tag point at the commit, without the annotation: the
+        # release notes were then the commit message (#337).
+        git fetch --force origin "refs/tags/${{ steps.get_version.outputs.VERSION }}:refs/tags/${{ steps.get_version.outputs.VERSION }}"
         TAG_MSG=$(git tag -l --format='%(contents)' ${{ steps.get_version.outputs.VERSION }})
         if [ -z "$TAG_MSG" ]; then
           TAG_MSG="Release ${{ steps.get_version.outputs.VERSION }}"

@@ -486,12 +486,12 @@ def test_drop_table_only_drops_what_flapi_built(project):
 
 def test_drop_table_names_the_schema_the_table_is_in(project):
     """`schema` defaults to `main`, caches live in `cache`."""
-    p = project().endpoint(cache="  table: old\n")
+    p = project().endpoint("old")
     with p.start() as server:
         server.wait_for()
         server.stop()
-    (p.root / "sqls/orders.yaml").unlink()
-    p.endpoint("other", cache="  table: other\n")
+    (p.root / "sqls/old.yaml").unlink()
+    p.endpoint("other")
     with p.start() as server:
         server.wait_for()
         missing = server.config("POST", "/cache/drop-table", 404, json={"table": "old"}).json()

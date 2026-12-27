@@ -109,7 +109,7 @@ warm-ups) on `/health`. Health probes produce no trace span and no audit line.
 |---|---|---|---|
 | `{"error":"cache_warming","message":"Cache for this endpoint is still being built"}` | 5 | Warm-up running | Wait; `/health` turns `ready` |
 | `{"error":"cache_build_failed","message":"Cache for this endpoint failed to build"}` | 5 | First populate failed (SQL error, bare `SELECT`, table not written) | `flapii cache audit <path>`, fix SQL, `flapii cache refresh <path>` |
-| `{"error":"cache_not_built","message":"...(warm-up skipped)"}` | 5 | `--no-cache-warmup`, `warmup: never`, or a reload that named a new `cache.table` | `flapii cache refresh <path>` |
+| `{"error":"cache_not_built","message":"...refresh the cache to build it"}` | 5 | `--no-cache-warmup`, `warmup: never`, or a reload that named a new `cache.table` | `flapii cache refresh <path>` |
 | `{"error":"cache_not_built","message":"...the writer has not built it yet"}` | 5 | Read-only replica; the writer has not built the table | Refresh on the writer |
 | `{"error":"database_invalidated",...}` | 30 | An internal DuckDB error invalidated the database (`/health` 503 `fatal`) | Restart flapi; report the `reason` |
 | `{"error":"The database is busy; retry shortly."}` | 1 | Lock contention outlived 5 retries | Retry; find the writer holding the lock |

@@ -290,16 +290,17 @@ template:
 
 **Unknown endpoint keys.** A key in an endpoint file that flAPI does not read does nothing. A
 typo such as `redact-column:` for `redact-columns:` under `mcp-tool.response:` switches
-redaction off and returns the column. (`allowed-role:` for `allowed-roles:` fails closed
+redaction off and returns the column, and `curser:` for `cursor:` under `cache:` makes an incremental
+refresh miss rows that arrive late. (`allowed-role:` for `allowed-roles:` fails closed
 instead: with MCP auth on, the tool then answers 403 to everyone.) flAPI checks the top level and
 these blocks: `mcp-tool`, `mcp-tool.response`, `mcp-tool.tracing`, `mcp-tool.rate-limit`,
-`mcp-resource`, `mcp-resource.response` and `mcp-prompt`. Other blocks (`request`, `auth`,
-`cache`, `heartbeat`, `operation`, prompt `arguments`) are not checked. By default each unknown
+`mcp-resource`, `mcp-resource.response`, `mcp-prompt`, `cache`, `cache.cursor`, `cache.retention`,
+`heartbeat` and `operation`. `request`, `auth` and prompt `arguments` are not checked. By default each unknown
 key is logged as a warning when the file loads, and `--validate-config` lists it as a warning
-whatever the log level:
+whatever the log level. When a known key is spelled almost the same, the message names it:
 
 ```
-Endpoint file '/srv/flapi/sqls/orders.yaml' has an unknown key 'mcp-tool.response.redact-column'; nothing reads it. Set template.strict-endpoint-keys: true to make this an error.
+Endpoint file '/srv/flapi/sqls/orders.yaml' has an unknown key 'mcp-tool.response.redact-column'; nothing reads it. Did you mean 'mcp-tool.response.redact-columns'? Set template.strict-endpoint-keys: true to make this an error.
 ```
 
 With `template.strict-endpoint-keys: true` it is a load error instead: startup,

@@ -288,7 +288,7 @@ class TestCacheHeartbeatAndOperation:
         ("cache", "shedule: 1h", "cache.shedule", "cache.schedule"),
         ("cache", "primary_key: [id]", "cache.primary_key", "cache.primary-key"),
         ("cache", "enable: true", "cache.enable", "cache.enabled"),
-        ("cache", "cursor: {colum: id, type: integer}", "cache.cursor.colum", "cache.cursor.column"),
+        ("cache", "cursor: {column: id, type: integer, typ: x}", "cache.cursor.typ", "cache.cursor.type"),
         ("cache", "retention: {keep_last_snapshots: 3}", "cache.retention.keep_last_snapshots",
          "cache.retention.keep-last-snapshots"),
         ("heartbeat", "enable: true", "heartbeat.enable", "heartbeat.enabled"),
