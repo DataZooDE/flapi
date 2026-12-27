@@ -1,7 +1,7 @@
 {
   "name": "flapi",
   "description": "Build, cache, secure, deploy and operate SQL-to-API services with flAPI: REST endpoints and MCP tools from SQL + YAML, caching (full / append / merge; native or DuckLake) and refresh-time tuning, auth, single-binary deploys, metrics and diagnosis.",
-  "version": "26.12.26",
+  "version": "26.12.27",
   "author": {
     "name": "DataZoo GmbH",
     "url": "https://github.com/DataZooDE"
