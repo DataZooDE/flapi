@@ -173,29 +173,81 @@ bool CacheManager::shouldRefreshCache(std::shared_ptr<ConfigManager> config_mana
         return false;
     }
 
+void CacheManager::setRefreshHook(CacheRefreshHook hook) {
+    std::lock_guard<std::mutex> lock(refresh_hook_mutex_);
+    refresh_hook_ = std::move(hook);
+}
+
+void CacheManager::setCatalogWriteMutex(std::shared_ptr<std::mutex> mutex) {
+    if (!mutex) {
+        return;
+    }
+    std::lock_guard<std::mutex> guard(catalog_write_mutex_guard_);
+    catalog_write_mutex_ = std::move(mutex);
+}
+
 bool CacheManager::refreshCache(std::shared_ptr<ConfigManager> config_manager, const EndpointConfig& endpoint, std::map<std::string, std::string>& params, const RefreshOptions& options) {
     const CacheKey key = cacheKeyForEndpoint(config_manager, endpoint);
     if (!enterRefresh(key)) {
         CROW_LOG_INFO << "Skipping duplicate in-flight cache refresh for " << key.schema << "." << key.table;
         return false;
     }
+    struct InflightGuard {
+        CacheManager& self;
+        const CacheKey& key;
+        ~InflightGuard() { self.leaveRefresh(key); }
+    } inflight_guard{*this, key};
 
     try {
-        // After the duplicate check, so a second request for the SAME table is
-        // coalesced rather than queued; a refresh of another table waits here.
-        auto catalog_lock = lockCatalogWrites();
-        refreshDuckLakeCache(config_manager, endpoint, params, options);
-        catalog_lock.unlock();
+        CacheRefreshHook hook;
+        {
+            std::lock_guard<std::mutex> lock(refresh_hook_mutex_);
+            hook = refresh_hook_;
+        }
+
+        bool ran_populate = false;
+        std::exception_ptr populate_error;
+        auto run_populate = [&]() {
+            if (ran_populate) {
+                return;
+            }
+            ran_populate = true;
+            try {
+                // After the duplicate check, so a second request for the SAME table is
+                // coalesced rather than queued; a refresh of another table waits here.
+                auto catalog_lock = lockCatalogWrites();
+                refreshDuckLakeCache(config_manager, endpoint, params, options);
+            } catch (...) {
+                populate_error = std::current_exception();
+                throw;
+            }
+        };
+
+        if (hook) {
+            const CacheRefreshContext ctx{endpoint, key.catalog, key.schema, key.table, options.full};
+            const auto refusal = hook(ctx, run_populate);
+            if (populate_error) {
+                std::rethrow_exception(populate_error);
+            }
+            if (refusal) {
+                const std::string msg = refusal->reason.empty()
+                                            ? "cache refresh refused by host"
+                                            : "cache refresh refused by host: " + refusal->reason;
+                throw std::runtime_error(msg);
+            }
+            if (!ran_populate) {
+                throw std::runtime_error("cache refresh refused by host: refresh hook did not invoke run()");
+            }
+        } else {
+            run_populate();
+        }
         markCacheReady(config_manager, endpoint);
-        leaveRefresh(key);
         return true;
     } catch (const std::exception& ex) {
         markCacheFailed(config_manager, endpoint, ex.what());
-        leaveRefresh(key);
         throw;
     } catch (...) {
         markCacheFailed(config_manager, endpoint, "unknown error");
-        leaveRefresh(key);
         throw;
     }
 }
@@ -366,8 +418,8 @@ std::set<std::pair<std::string, std::string>> CacheManager::listCatalogTables(co
     std::set<std::pair<std::string, std::string>> tables;
     try {
         auto result = db_adapter_->executeDuckLakeQueryWithResult(
-            "SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = '" +
-            escapeSqlLiteral(catalog) + "'");
+            "SELECT schema_name, table_name FROM duckdb_tables() WHERE lower(database_name) = lower('" +
+            escapeSqlLiteral(catalog) + "')");
         auto rows = crow::json::load(result.data.dump());
         if (rows && rows.t() == crow::json::type::List) {
             for (const auto& row : rows) {
@@ -387,8 +439,8 @@ bool CacheManager::cacheTableExists(const std::string& catalog, const std::strin
         // Filtered here rather than in SQL: the listing is small, and the same
         // shape is what the retention code already reads from duckdb_tables().
         auto result = db_adapter_->executeDuckLakeQueryWithResult(
-            "SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = '" +
-            escapeSqlLiteral(catalog) + "'");
+            "SELECT schema_name, table_name FROM duckdb_tables() WHERE lower(database_name) = lower('" +
+            escapeSqlLiteral(catalog) + "')");
         auto rows = crow::json::load(result.data.dump());
         if (!rows || rows.t() != crow::json::type::List) {
             return false;
@@ -571,8 +623,13 @@ CacheManager::CacheReadinessSummary CacheManager::getReadinessSummary() const {
     return summary;
 }
 
-std::unique_lock<std::mutex> CacheManager::lockCatalogWrites() {
-    std::unique_lock<std::mutex> lock(catalog_write_mutex_, std::try_to_lock);
+CacheManager::CatalogWriteLock CacheManager::lockCatalogWrites() {
+    std::shared_ptr<std::mutex> mu;
+    {
+        std::lock_guard<std::mutex> guard(catalog_write_mutex_guard_);
+        mu = catalog_write_mutex_;
+    }
+    std::unique_lock<std::mutex> lock(*mu, std::try_to_lock);
     if (!lock.owns_lock()) {
         const auto waited_from = std::chrono::steady_clock::now();
         lock.lock();
@@ -581,7 +638,7 @@ std::unique_lock<std::mutex> CacheManager::lockCatalogWrites() {
                               std::chrono::steady_clock::now() - waited_from).count()
                        << " ms for another cache refresh/maintenance task on the catalog";
     }
-    return lock;
+    return CatalogWriteLock{std::move(mu), std::move(lock)};
 }
 
 bool CacheManager::enterRefresh(const CacheKey& key) {
@@ -1844,9 +1901,9 @@ CacheManager::GarbageCollectionResult CacheManager::dropObsoleteCacheTable(
         result.message = "Dropped " + schema + "." + table;
         // One script, so one transaction. Filed under the table: from here on, a table of this name is
         // somebody else's, and a drop without that record would let a later drop take theirs.
-        db_adapter_->executeDuckLakeQueryCountingRows(
+        db_adapter_->executeInternalMaintenanceScript(
             drop_sql + ";\n" + buildSyncEventInsert(catalog, newEventId(), maintenance, "drop_table", "success",
-                                                    result.message, dropped), {});
+                                                    result.message, dropped));
         auditEventAdded(config_manager);
         CROW_LOG_INFO << "Dropped obsolete cache table " << schema << "." << table;
         result.status = "dropped";
@@ -2003,6 +2060,7 @@ CacheManager::GarbageCollectionResult CacheManager::dropObsoleteCacheTable(
 }
 
 void CacheManager::initializeAuditTables(std::shared_ptr<ConfigManager> config_manager) {
+    auto catalog_lock = lockCatalogWrites();
     if (ensureAuditTables(config_manager)) {
         // Bound whatever a previous run accumulated: the FIRST event this process
         // records prunes. Not here - it would delay warm-up on every start.

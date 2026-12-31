@@ -114,6 +114,12 @@ APIServer::APIServer(std::shared_ptr<ConfigManager> cm,
         // Never skip flAPI's role checks without a host authorizer to replace them.
         throw std::invalid_argument("host_authorizes_mcp_calls requires an MCP call authorizer");
     }
+    if (host.host_authorizes_rest_calls && !host.authorize_rest_call) {
+        // Never skip flAPI's role checks without a host authorizer to replace them.
+        throw std::invalid_argument("host_authorizes_rest_calls requires a REST call authorizer");
+    }
+    authorizeRestCall_ = std::move(host.authorize_rest_call);
+    restCallFinished_ = std::move(host.rest_call_finished);
     if (mcpRouteHandlers) {
         mcpRouteHandlers->setCallAuthorizer(std::move(host.authorize_mcp_call), host.host_authorizes_mcp_calls);
         mcpRouteHandlers->setCallFinished(std::move(host.mcp_call_finished));
@@ -138,8 +144,15 @@ APIServer::APIServer(std::shared_ptr<ConfigManager> cm,
 
     // Initialize ConfigService with token authentication
     configService = std::make_shared<ConfigService>(configManager, dbManager, config_service_enabled, config_service_token);
-    
+
+    if (host.cache_refresh_hook && dbManager) {
+        if (auto cache_manager = dbManager->getCacheManager()) {
+            cache_manager->setRefreshHook(std::move(host.cache_refresh_hook));
+        }
+    }
+
     createApp();
+    app.get_middleware<AuthMiddleware>().setSkipRoleChecks(host.host_authorizes_rest_calls);
     setupRoutes(host.routes, host.service_routes);
     setupCORS(host.cors_allow_origins);
     setupHeartbeat();
@@ -735,9 +748,75 @@ void APIServer::handleDynamicRequest(const crow::request& req, crow::response& r
         return;
     }
 
-    requestHandler.handleRequest(req, res, *endpoint, pathParams, auth_params);
-    if (res.code >= 500 && DatabaseHealth::IsFatal()) {
-        fatal_response();
+    RestPrincipal rest_principal;
+    rest_principal.authenticated = auth_ctx.authenticated;
+    rest_principal.subject = auth_ctx.username;
+    rest_principal.email = auth_ctx.email;
+    rest_principal.roles = auth_ctx.roles;
+    rest_principal.auth_type = auth_ctx.auth_type;
+    const RestCall rest_call{method, path, endpoint->urlPath, req, rest_principal, pathParams, endpoint.get(), false};
+
+    if (authorizeRestCall_) {
+        std::optional<RestCallRefusal> refusal;
+        try {
+            refusal = authorizeRestCall_(rest_call);
+        } catch (const std::exception& e) {
+            CROW_LOG_ERROR << "REST authorizer threw for " << method << " " << endpoint->urlPath << ": " << e.what();
+            res.code = 500;
+            res.set_header("Content-Type", "application/json");
+            res.body = R"({"error":"Internal Server Error","message":"The host could not authorize this request."})";
+            res.end();
+            emit_telemetry(endpoint->urlPath, false);
+            return;
+        } catch (...) {
+            CROW_LOG_ERROR << "REST authorizer threw a non-standard exception for " << method << " " << endpoint->urlPath;
+            res.code = 500;
+            res.set_header("Content-Type", "application/json");
+            res.body = R"({"error":"Internal Server Error","message":"The host could not authorize this request."})";
+            res.end();
+            emit_telemetry(endpoint->urlPath, false);
+            return;
+        }
+        if (refusal) {
+            res.code = refusal->status_code > 0 ? refusal->status_code : 403;
+            res.set_header("Content-Type", refusal->content_type.empty() ? "application/json" : refusal->content_type);
+            res.body = refusal->body;
+            res.end();
+            emit_telemetry(endpoint->urlPath, false);
+            return;
+        }
+    }
+
+    {
+        const auto rest_started = std::chrono::steady_clock::now();
+        struct RestFinishedGuard {
+            const RestCallFinished& cb;
+            const RestCall& call;
+            const crow::response& res;
+            std::chrono::steady_clock::time_point started;
+            ~RestFinishedGuard() {
+                if (!cb) {
+                    return;
+                }
+                const auto* rc = RequestContextScope::current();
+                const std::int64_t rows = (rc && rc->row_count >= 0) ? rc->row_count : 0;
+                const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - started).count();
+                const std::int64_t duration_ms = elapsed >= 0 ? elapsed : 0;
+                try {
+                    cb(call, res.code, rows, duration_ms);
+                } catch (const std::exception& e) {
+                    CROW_LOG_ERROR << "rest_call_finished callback threw: " << e.what();
+                } catch (...) {
+                    CROW_LOG_ERROR << "rest_call_finished callback threw a non-standard exception";
+                }
+            }
+        } finished_guard{restCallFinished_, rest_call, res, rest_started};
+
+        requestHandler.handleRequest(req, res, *endpoint, pathParams, auth_params);
+        if (res.code >= 500 && DatabaseHealth::IsFatal()) {
+            fatal_response();
+        }
     }
 
     // flapi has no per-request cache hit/miss signal (the "cache" is a
@@ -906,6 +985,13 @@ crow::response APIServer::generateOpenAPIDoc() {
     ss << doc;
     
     return crow::response(200, ss.str());
+}
+
+std::string APIServer::generateOpenAPIDocYaml(bool describe_sql) const {
+    YAML::Node doc = openAPIDocGenerator->generateDoc(app, describe_sql);
+    std::stringstream ss;
+    ss << doc;
+    return ss.str();
 }
 
 std::uint16_t APIServer::serverThreadCount(unsigned hardware_concurrency) {
@@ -1215,6 +1301,46 @@ void APIServer::warmEndpoint(const EndpointConfig& endpoint)
     // construction, so the empty auth context is the CORRECT one, not merely
     // the available one - the same conclusion the deleted guard had reached.
     crow::response res;
+    RestPrincipal rest_principal;
+    const RestCall rest_call{"GET", endpoint.urlPath, endpoint.urlPath, req, rest_principal, params, &endpoint, true};
+    if (authorizeRestCall_) {
+        std::optional<RestCallRefusal> refusal;
+        try {
+            refusal = authorizeRestCall_(rest_call);
+        } catch (const std::exception& e) {
+            CROW_LOG_ERROR << "REST authorizer threw during heartbeat warm-up of " << endpoint.urlPath << ": " << e.what();
+            return;
+        } catch (...) {
+            CROW_LOG_ERROR << "REST authorizer threw a non-standard exception during heartbeat warm-up of " << endpoint.urlPath;
+            return;
+        }
+        if (refusal) {
+            CROW_LOG_DEBUG << "heartbeat warm-up of " << endpoint.urlPath << " refused by host authorizer";
+            return;
+        }
+    }
+    const auto rest_started = std::chrono::steady_clock::now();
+    struct HeartbeatFinishedGuard {
+        const RestCallFinished& cb;
+        const RestCall& call;
+        const crow::response& res;
+        std::chrono::steady_clock::time_point started;
+        ~HeartbeatFinishedGuard() {
+            if (!cb) {
+                return;
+            }
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - started).count();
+            const std::int64_t duration_ms = elapsed >= 0 ? elapsed : 0;
+            try {
+                cb(call, res.code, 0, duration_ms);
+            } catch (const std::exception& e) {
+                CROW_LOG_ERROR << "rest_call_finished callback threw during heartbeat: " << e.what();
+            } catch (...) {
+                CROW_LOG_ERROR << "rest_call_finished callback threw a non-standard exception during heartbeat";
+            }
+        }
+    } finished_guard{restCallFinished_, rest_call, res, rest_started};
     requestHandler.handleRequest(req, res, endpoint, params);
 
     // Nothing consumes the response, so a failure would otherwise be silent.

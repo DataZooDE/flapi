@@ -22,6 +22,7 @@
 #include "mcp_route_handlers.hpp"
 #include "mcp_session_manager.hpp"
 #include "mcp_client_capabilities.hpp"
+#include "rest_call_authorizer.hpp"
 
 namespace flapi {
 
@@ -60,6 +61,11 @@ struct APIServerHostOptions {
     McpUiAppsProvider mcp_ui_apps;
     McpUiResourceProvider mcp_ui_resource_provider;
     McpToolUiUriResolver mcp_tool_ui_uri;
+    /// REST call authorization, completion notification, and cache refresh hook.
+    RestCallAuthorizer authorize_rest_call;
+    RestCallFinished rest_call_finished;
+    bool host_authorizes_rest_calls = false;
+    CacheRefreshHook cache_refresh_hook;
 };
 
 class ConfigService;   // forward declaration
@@ -107,6 +113,9 @@ public:
     std::shared_ptr<CacheManager> getCacheManager() const;
     std::shared_ptr<DatabaseManager> getDatabaseManager() const;
 
+    // Render OpenAPI YAML regardless of service_routes.
+    std::string generateOpenAPIDocYaml(bool describe_sql = false) const;
+
 private:
     // warmEndpoint() is the heartbeat's, and nothing else's. Keeping it private
     // with a single friend is the structural half of #141: the public surface
@@ -134,7 +143,7 @@ private:
     void handleDynamicRequest(const crow::request& req, crow::response& res);
     crow::response generateOpenAPIDoc();
     
-    FlapiApp app;
+    mutable FlapiApp app;
 
     // Worker threads that run request handlers off Crow's io threads (#120).
     // Null when the offload is disabled, in which case handlers run inline.
@@ -164,6 +173,8 @@ private:
     std::chrono::steady_clock::time_point startedAt;
     /// Handed to Crow in run(): a larger request body is refused with 413. 0: no limit.
     std::size_t maxRequestBodyBytes = 0;
+    RestCallAuthorizer authorizeRestCall_;
+    RestCallFinished restCallFinished_;
 };
 
 } // namespace flapi

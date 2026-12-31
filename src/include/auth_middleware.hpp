@@ -135,6 +135,7 @@ public:
     void stop();
     SecretsRefreshReport refreshSecretsNow();
     void setRateLimiter(RateLimitMiddleware* rate_limiter) { rate_limiter_ = rate_limiter; }
+    void setSkipRoleChecks(bool skip) { skip_role_checks_ = skip; }
     void before_handle(crow::request& req, crow::response& res, context& ctx);
     void after_handle(crow::request& req, crow::response& res, context& ctx);
 
@@ -148,6 +149,7 @@ private:
     std::shared_ptr<ConfigManager> config_manager;
     std::shared_ptr<DatabaseManager> db_manager;
     RateLimitMiddleware* rate_limiter_ = nullptr;
+    bool skip_role_checks_ = false;
     std::shared_ptr<AwsHelper> aws_helper;
     OIDCHandlerRegistry oidc_handlers;  // one handler per issuer, shared by request threads
 

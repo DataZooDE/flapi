@@ -9,7 +9,7 @@ namespace flapi {
 OpenAPIDocGenerator::OpenAPIDocGenerator(std::shared_ptr<ConfigManager> cm, std::shared_ptr<DatabaseManager> dm)
     : configManager(cm), dbManager(dm) {}
 
-YAML::Node OpenAPIDocGenerator::generateDoc(flapi::FlapiApp& app) 
+YAML::Node OpenAPIDocGenerator::generateDoc(flapi::FlapiApp& app, bool describe_sql)
 {
     YAML::Node doc;
     
@@ -55,7 +55,7 @@ YAML::Node OpenAPIDocGenerator::generateDoc(flapi::FlapiApp& app)
         for (const auto& endpoint : endpoints) {
             std::string method = endpoint.method.empty() ? "get" : endpoint.method;
             std::transform(method.begin(), method.end(), method.begin(), ::tolower);
-            pathItem[method] = generateOperation(endpoint, method);
+            pathItem[method] = generateOperation(endpoint, method, describe_sql);
         }
 
         // Add DELETE endpoint documentation for cache invalidation if any endpoint has cache enabled
@@ -114,7 +114,7 @@ void OpenAPIDocGenerator::addSecurity(YAML::Node& operation, const std::string& 
     operation["security"].push_back(requirement);
 }
 
-YAML::Node OpenAPIDocGenerator::generateOperation(const EndpointConfig& endpoint, const std::string& method) {
+YAML::Node OpenAPIDocGenerator::generateOperation(const EndpointConfig& endpoint, const std::string& method, bool describe_sql) {
     YAML::Node operation;
     operation["summary"] = "Endpoint for " + endpoint.urlPath;
     // The endpoint's own `description:`, else its MCP tool's. Neither: no key,
@@ -136,7 +136,7 @@ YAML::Node OpenAPIDocGenerator::generateOperation(const EndpointConfig& endpoint
 
         operation["responses"]["200"]["description"] = "Successful response";
     if (is_read) {
-        operation["responses"]["200"]["content"]["application/json"]["schema"] = generateResponseSchema(endpoint);
+        operation["responses"]["200"]["content"]["application/json"]["schema"] = generateResponseSchema(endpoint, describe_sql);
         operation["responses"]["200"]["content"]["text/csv"]["schema"]["type"] = "string";
         // What every read answers with, whatever its format (request_handler.cpp).
         const std::vector<std::pair<std::string, std::string>> headers = {
@@ -293,18 +293,19 @@ void OpenAPIDocGenerator::addReadParameters(YAML::Node& parameters, const Endpoi
     add("format", "Response format; overrides the Accept header", format);
 }
 
-YAML::Node OpenAPIDocGenerator::generateResponseSchema(const EndpointConfig& endpoint)
+YAML::Node OpenAPIDocGenerator::generateResponseSchema(const EndpointConfig& endpoint, bool describe_sql)
 {
     YAML::Node schema;
 
-    YAML::Node properties = dbManager->describeSelectQuery(endpoint);
-
     YAML::Node items;
     items["type"] = "object";
-    // Only when the template could be described: a null here was emitted as
-    // `properties: ~`, which is not a valid schema.
-    if (properties.IsMap() && properties.size() > 0) {
-        items["properties"] = properties;
+    if (describe_sql) {
+        YAML::Node properties = dbManager->describeSelectQuery(endpoint);
+        // Only when the template could be described: a null here was emitted as
+        // `properties: ~`, which is not a valid schema.
+        if (properties.IsMap() && properties.size() > 0) {
+            items["properties"] = properties;
+        }
     }
 
     if (endpoint.with_pagination) {

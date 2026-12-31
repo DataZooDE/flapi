@@ -98,6 +98,15 @@ public:
     }
 
     /**
+     * Execute a flAPI-authored internal maintenance script (e.g., native
+     * dropObsoleteCacheTable + audit row) under DatabaseManager's internal SQL
+     * scope. Default delegates to executeDuckLakeQueryCountingRows.
+     */
+    virtual std::optional<int64_t> executeInternalMaintenanceScript(const std::string& script) {
+        return executeDuckLakeQueryCountingRows(script, {});
+    }
+
+    /**
      * Hold the serialised-access locks of `endpoint`'s source connections
      * (a SQLite attachment tolerates no concurrent reader and writer, #116)
      * until the returned guard is destroyed. A populate reads that source, so

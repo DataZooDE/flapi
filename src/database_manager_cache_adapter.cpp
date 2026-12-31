@@ -36,6 +36,10 @@ std::optional<int64_t> DatabaseManagerCacheAdapter::executePopulateScript(
     return db_manager_->executeDuckLakeScript(script, &target, rebuild);
 }
 
+std::optional<int64_t> DatabaseManagerCacheAdapter::executeInternalMaintenanceScript(const std::string& script) {
+    return db_manager_->executeInternalMaintenanceScript(script);
+}
+
 std::shared_ptr<void> DatabaseManagerCacheAdapter::lockSourceAccess(const EndpointConfig& endpoint) {
     return db_manager_->holdSerialisedAccess(endpoint);
 }

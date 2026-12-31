@@ -20,6 +20,7 @@ class DuckDB;
 #include "sql_template_processor.hpp"
 #include "query_executor.hpp"
 #include "count_cache.hpp"
+#include "rest_call_authorizer.hpp"
 #include <atomic>
 #include <cstdint>
 #include <optional>
@@ -75,6 +76,11 @@ public:
     /// flAPI shares the DatabaseInstance, so it stays valid while flAPI uses it.
     void initializeDBManagerFromHostDatabase(std::shared_ptr<ConfigManager> config_manager,
                                              duckdb::DuckDB& host_db);
+
+    /// Sets the hook that wraps ONLY flAPI-authored internal bookkeeping and
+    /// maintenance SQL on the host DuckDB instance. Must be set before
+    /// initializeDBManagerFromHostDatabase().
+    void setInternalSqlScopeHook(InternalSqlScopeHook hook);
 
     /// duckdb-hardening (#253). Called once, at the very end of startup - after the
     /// DuckLake ATTACH, credential setup and the APIServer's own init statements are
@@ -166,6 +172,10 @@ public:
     std::optional<int64_t> executeDuckLakeScript(const std::string& script,
                                                  const PopulateTarget* target = nullptr,
                                                  bool rebuild = false);
+    /// Executes a flAPI-authored internal maintenance script inside
+    /// `internal_sql_scope_hook_` (e.g., native drop_table + audit insert).
+    /// NEVER used for endpoint or cache populate templates.
+    std::optional<int64_t> executeInternalMaintenanceScript(const std::string& script);
     /// 1-based index of the first SELECT statement in `script`, or nullopt
     /// (also when the script does not parse - execution reports that). Pure.
     /// `statement_count`, when given, receives the number of statements parsed.
@@ -328,6 +338,12 @@ private:
     bool initialized = false;
     // The DuckLake catalog was attached (so shutdown detaches it).
     bool ducklake_attached_ = false;
+    // The host pre-attached the DuckLake catalog (reused, never detached by flAPI).
+    bool ducklake_reused_ = false;
+    // Scopes flAPI-authored internal SQL only (never endpoint or populate templates).
+    void runWithInternalSqlScope(const std::function<void()>& fn) const;
+    mutable std::mutex internal_sql_scope_mutex_;
+    InternalSqlScopeHook internal_sql_scope_hook_;
     // total_count of DuckLake-cached reads (#242); null without DuckLake.
     std::unique_ptr<CountCacheState> count_cache_;
     std::mutex db_mutex; // Mutex for thread safety

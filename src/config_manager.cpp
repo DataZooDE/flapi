@@ -1041,10 +1041,15 @@ void ConfigManager::parseCacheConfig() {
 
     if (cache_config.usesDuckLake()) {
         if (!node["ducklake"] || !node["ducklake"].IsMap()) {
-            throw ConfigurationError("`cache.backend: ducklake` needs a `cache.ducklake` block with at least "
-                                     "`metadata-path` and `data-path`", "cache.ducklake");
+            if (!host_ducklake_alias_.empty()) {
+                cache_config.ducklake.alias = host_ducklake_alias_;
+            } else {
+                throw ConfigurationError("`cache.backend: ducklake` needs a `cache.ducklake` block with at least "
+                                         "`metadata-path` and `data-path`", "cache.ducklake");
+            }
+        } else {
+            parseCacheDuckLakeConfig(node["ducklake"]);
         }
-        parseCacheDuckLakeConfig(node["ducklake"]);
     } else if (node["ducklake"]) {
         // Not a warning: a migration that forgot `backend` would start on the native backend, and
         // instances that shared one cache would each build their own.
@@ -1074,9 +1079,15 @@ void ConfigManager::parseCacheDuckLakeConfig(const YAML::Node& node) {
         }
     }
 
-    ducklake.alias = safeGet<std::string>(node, "alias", "cache.ducklake.alias", std::string("cache"));
-    ducklake.metadata_path = safeGet<std::string>(node, "metadata-path", "cache.ducklake.metadata-path");
-    ducklake.data_path = safeGet<std::string>(node, "data-path", "cache.ducklake.data-path");
+    const std::string default_alias = host_ducklake_alias_.empty() ? std::string("cache") : host_ducklake_alias_;
+    ducklake.alias = safeGet<std::string>(node, "alias", "cache.ducklake.alias", default_alias);
+    if (host_ducklake_alias_.empty()) {
+        ducklake.metadata_path = safeGet<std::string>(node, "metadata-path", "cache.ducklake.metadata-path");
+        ducklake.data_path = safeGet<std::string>(node, "data-path", "cache.ducklake.data-path");
+    } else {
+        ducklake.metadata_path = safeGet<std::string>(node, "metadata-path", "cache.ducklake.metadata-path", std::string());
+        ducklake.data_path = safeGet<std::string>(node, "data-path", "cache.ducklake.data-path", std::string());
+    }
     ducklake.override_data_path = safeGet<bool>(node, "override-data-path", "cache.ducklake.override-data-path", false);
     ducklake.read_only = safeGet<bool>(node, "read-only", "cache.ducklake.read-only", false);
 
