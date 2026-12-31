@@ -172,6 +172,10 @@ public:
     std::optional<int64_t> executeDuckLakeScript(const std::string& script,
                                                  const PopulateTarget* target = nullptr,
                                                  bool rebuild = false);
+    /// Executes a flAPI-authored internal maintenance script inside
+    /// `internal_sql_scope_hook_` (e.g., native drop_table + audit insert).
+    /// NEVER used for endpoint or cache populate templates.
+    std::optional<int64_t> executeInternalMaintenanceScript(const std::string& script);
     /// 1-based index of the first SELECT statement in `script`, or nullopt
     /// (also when the script does not parse - execution reports that). Pure.
     /// `statement_count`, when given, receives the number of statements parsed.

@@ -137,7 +137,7 @@ void Embedder::Impl::build(duckdb::DuckDB& db, const Options& options) {
             host.authorize_rest_call = options.authorize_rest_call;
             host.rest_call_finished = options.rest_call_finished;
             host.host_authorizes_rest_calls = options.host_authorizes_rest_calls;
-            host.cache_refresh_hook = options.cache_refresh_hook;
+            // cache_refresh_hook was already installed on CacheManager above (before APIServer ctor).
             server = std::make_shared<APIServer>(config, database, false, "", std::move(host));
         } catch (const std::exception& e) {
             throw std::runtime_error("Error while setting up the server, Details: " + std::string(e.what()));
@@ -247,8 +247,8 @@ EndpointsReloadResult Embedder::reloadEndpoints() {
     return impl_->config_manager->reloadEndpoints(impl_->admission);
 }
 
-std::string Embedder::generateOpenAPIDoc() const {
-    return impl_->server->generateOpenAPIDocYaml();
+std::string Embedder::generateOpenAPIDoc(bool describe_sql) const {
+    return impl_->server->generateOpenAPIDocYaml(describe_sql);
 }
 
 }  // namespace flapi

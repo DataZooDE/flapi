@@ -321,10 +321,29 @@ TEST_CASE("REST endpoint allowed with host_authorizes_rest_calls fires rest_call
     const std::string base = "http://127.0.0.1:" + std::to_string(opts.port);
     auto emb = std::make_unique<Embedder>(db, opts);
 
-    // generateOpenAPIDoc() works even with service_routes = false
-    const std::string yaml = emb->generateOpenAPIDoc();
-    CHECK_THAT(yaml, ContainsSubstring("openapi:"));
-    CHECK_THAT(yaml, ContainsSubstring("/api/v1/items/:group"));
+    // generateOpenAPIDoc(false) (default) works with service_routes = false and skips DESCRIBE SQL
+    const std::string yaml_no_desc = emb->generateOpenAPIDoc();
+    CHECK_THAT(yaml_no_desc, ContainsSubstring("openapi:"));
+    CHECK_THAT(yaml_no_desc, ContainsSubstring("/api/v1/items/:group"));
+    {
+        YAML::Node parsed = YAML::Load(yaml_no_desc);
+        auto items_node =
+            parsed["paths"]["/api/v1/items/:group"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
+                  ["items"];
+        CHECK_FALSE(items_node["properties"].IsDefined());
+    }
+
+    // generateOpenAPIDoc(true) runs DESCRIBE and includes inferred column properties
+    const std::string yaml_desc = emb->generateOpenAPIDoc(true);
+    {
+        YAML::Node parsed = YAML::Load(yaml_desc);
+        auto props =
+            parsed["paths"]["/api/v1/items/:group"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
+                  ["items"]["properties"];
+        CHECK(props.IsMap());
+        CHECK(props["id"].IsDefined());
+        CHECK(props["name"].IsDefined());
+    }
 
     std::thread server([&emb] { emb->serve(); });
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
@@ -621,10 +640,10 @@ cache:
         REQUIRE_THROWS_AS(Embedder(host_db, missing_opts), std::runtime_error);
     }
 
-    // Matching pre-attached alias succeeds, serves data, and stays attached after teardown
+    // Matching pre-attached alias (case-insensitive) succeeds, serves data, and stays attached after teardown
     {
         Embedder::Options opts;
-        opts.host_ducklake_alias = "host_lake";
+        opts.host_ducklake_alias = "HOST_LAKE";
         ExternalDbServed srv(host_db, config_path.string(), std::move(opts));
         auto res = HTTPClient::get(srv.base + "/api/v1/seeded");
         REQUIRE(res);
@@ -660,6 +679,34 @@ cache:
         bad_type_opts.host_ducklake_alias = "not_a_lake";
         REQUIRE_THROWS_AS(Embedder(host_db, bad_type_opts), std::runtime_error);
     }
+
+    // Empty host_ducklake_alias must NOT silently hijack an existing host catalog named 'cache'
+    auto explicit_path_cfg = tmp.writeFile("flapi_no_reuse.yaml",
+                                           "project-name: no-hijack-test\n"
+                                           "template:\n  path: ./sqls\n"
+                                           "connections:\n  host:\n    properties: {}\n"
+                                           "duckdb:\n  default-extensions: []\n"
+                                           "cache:\n  backend: ducklake\n  warmup: never\n"
+                                           "  scheduler:\n    enabled: false\n"
+                                           "  ducklake:\n    alias: host_lake\n"
+                                           "    metadata-path: " + (tmp.fsPath() / "other.ducklake").string() + "\n"
+                                           "    data-path: " + tmp.createSubdir("other_data").string() + "\n");
+    {
+        Embedder::Options no_opt_in_opts;
+        no_opt_in_opts.config_file = explicit_path_cfg.string();
+        no_opt_in_opts.port = freePort();
+        no_opt_in_opts.host = "127.0.0.1";
+        no_opt_in_opts.persist_mcp_tasks = false;
+        no_opt_in_opts.load_cloud_credentials = false;
+        // host_ducklake_alias intentionally empty -> must attempt ATTACH and fail on alias collision
+        REQUIRE_THROWS_AS(Embedder(host_db, no_opt_in_opts), std::runtime_error);
+    }
+    // Original host_lake stays attached and intact after failed construction
+    auto still_there = host_conn.Query("SELECT v FROM host_lake.main.seeded");
+    REQUIRE_FALSE(still_there->HasError());
+    auto still_chunk = still_there->Fetch();
+    REQUIRE(still_chunk);
+    CHECK(still_chunk->GetValue(0, 0).ToString() == "from-host");
 }
 
 // Addendum #1050: host_catalog_write_mutex replaces CacheManager's internal catalog write mutex
@@ -852,12 +899,31 @@ TEST_CASE("internal_sql_scope_hook wraps executeDuckLakeQuery, compaction, and C
     (void)dm->executeDuckLakeQuery("SELECT 1 AS ok", params);
     CHECK(scope_calls.load() == before_dl + 1);
 
-    // executeDuckLakeScript MUST NOT enter internal scope (seed 3 rows so limit=1 triggers CountGeneration)
+    // executeDuckLakeScript without target MUST NOT enter internal scope at all
+    const int before_bare_script = scope_calls.load();
+    (void)dm->executeDuckLakeScript(
+        "CREATE OR REPLACE TABLE s_lake.main.items AS SELECT * FROM (VALUES (1), (2), (3)) AS t(n)");
+    CHECK(scope_calls.load() == before_bare_script);
+
+    // executeDuckLakeScript WITH target wraps ONLY require_target() (+1), NOT populate template SQL
     const int before_pop = scope_calls.load();
     PopulateTarget target{"s_lake", "main", "items"};
     (void)dm->executeDuckLakeScript(
         "CREATE OR REPLACE TABLE s_lake.main.items AS SELECT * FROM (VALUES (1), (2), (3)) AS t(n)", &target, false);
-    CHECK(scope_calls.load() == before_pop);
+    CHECK(scope_calls.load() == before_pop + 1);
+
+    // executeDuckLakeScript WITH target + record wraps require_target() AND record() (+2)
+    const int before_pop_rec = scope_calls.load();
+    PopulateTarget target_rec{"s_lake", "main", "items"};
+    target_rec.record = [](std::optional<int64_t>) { return "SELECT 1"; };
+    (void)dm->executeDuckLakeScript(
+        "CREATE OR REPLACE TABLE s_lake.main.items AS SELECT * FROM (VALUES (1), (2), (3)) AS t(n)", &target_rec, false);
+    CHECK(scope_calls.load() == before_pop_rec + 2);
+
+    // executeInternalMaintenanceScript MUST enter internal scope (+1)
+    const int before_maint = scope_calls.load();
+    (void)dm->executeInternalMaintenanceScript("SELECT 1");
+    CHECK(scope_calls.load() == before_maint + 1);
 
     // performCompaction MUST enter internal scope (via executeDuckLakeQuery)
     const int before_cmp = scope_calls.load();
@@ -905,5 +971,17 @@ TEST_CASE("internal_sql_scope_hook wraps executeDuckLakeQuery, compaction, and C
     // Ensure scope was cleanly unwound
     CHECK(scope_depth.load() == 0);
 
-    dm->reset();
+    // Failing closed: hook that returns without invoking run() MUST throw std::runtime_error
+    dm->setInternalSqlScopeHook([](const std::function<void()>& /*run*/) {
+        // intentionally skip invoking run()
+    });
+    std::map<std::string, std::string> fail_params;
+    REQUIRE_THROWS_WITH(dm->executeDuckLakeQuery("SELECT 1", fail_params),
+                        ContainsSubstring("without invoking run()"));
+
+    // Teardown with a broken/throwing hook MUST NOT terminate the process
+    dm->setInternalSqlScopeHook([](const std::function<void()>& /*run*/) {
+        throw std::runtime_error("teardown hook error");
+    });
+    REQUIRE_NOTHROW(dm->reset());
 }

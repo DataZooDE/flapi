@@ -38,6 +38,8 @@ public:
                                                  const PopulateTarget& target,
                                                  bool rebuild) override;
 
+    std::optional<int64_t> executeInternalMaintenanceScript(const std::string& script) override;
+
     std::shared_ptr<void> lockSourceAccess(const EndpointConfig& endpoint) override;
 
     void checkpointGrownFile(std::chrono::milliseconds wait) override;

@@ -18,19 +18,19 @@ namespace flapi {
 class OpenAPIDocGenerator {
 public:
     OpenAPIDocGenerator(std::shared_ptr<ConfigManager> cm, std::shared_ptr<DatabaseManager> dm);
-    YAML::Node generateDoc(flapi::FlapiApp& app);
+    YAML::Node generateDoc(flapi::FlapiApp& app, bool describe_sql = true);
     YAML::Node generateConfigServiceDoc(flapi::FlapiApp& app);
 
 private:
     std::shared_ptr<ConfigManager> configManager;
     std::shared_ptr<DatabaseManager> dbManager;
     
-    YAML::Node generateOperation(const EndpointConfig& endpoint, const std::string& method);
+    YAML::Node generateOperation(const EndpointConfig& endpoint, const std::string& method, bool describe_sql = true);
     YAML::Node generateParameters(const std::vector<RequestFieldConfig>& requestFields);
     // limit/offset (paginated reads) and format, unless the endpoint declares them.
     void addReadParameters(YAML::Node& parameters, const EndpointConfig& endpoint);
     void addSecurity(YAML::Node& operation, const std::string& auth_type);
-    YAML::Node generateResponseSchema(const EndpointConfig& endpoint);
+    YAML::Node generateResponseSchema(const EndpointConfig& endpoint, bool describe_sql = true);
     
     // Config service specific documentation
     void addConfigServicePaths(YAML::Node& paths);

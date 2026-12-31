@@ -221,6 +221,7 @@ public:
         bool host_authorizes_rest_calls = false;
         /// Around-style hook gating every CacheManager::refreshCache execution
         /// (warm-up, scheduled heartbeat, manual refresh, refresh-on-write).
+        /// MUST NOT lock `host_catalog_write_mutex` (run() acquires it).
         CacheRefreshHook cache_refresh_hook;
         /// Optional alias of a DuckLake catalog the host already attached on
         /// `db`. When non-empty, ConfigManager allows `cache.backend: ducklake`
@@ -232,7 +233,8 @@ public:
         /// Optional mutex shared with the host's own DuckLake catalog writer.
         /// When non-null, replaces CacheManager's internal catalog write mutex
         /// before APIServer starts HeartbeatWorker so flAPI's cache refreshes,
-        /// compaction, GC, and table drops serialize against host writes.
+        /// compaction, GC, audit init, and table drops serialize against host
+        /// writes. `cache_refresh_hook` MUST NOT lock this mutex itself.
         std::shared_ptr<std::mutex> host_catalog_write_mutex;
         /// Scopes ONLY flAPI-authored internal bookkeeping/maintenance SQL on
         /// the host DuckDB instance (executeDuckLakeQuery, CountGeneration,
@@ -316,7 +318,9 @@ public:
 
     /// Returns the OpenAPI YAML document even when `service_routes = false`,
     /// so the host can serve it under its own authorization policy.
-    std::string generateOpenAPIDoc() const;
+    /// When `describe_sql` is false (default), skips DESCRIBE execution on
+    /// endpoint SQL templates so no unauthorized table binds occur.
+    std::string generateOpenAPIDoc(bool describe_sql = false) const;
 
 private:
     struct Impl;

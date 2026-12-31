@@ -208,15 +208,23 @@ void DatabaseManager::closeDatabaseLocked(bool graceful) {
     // The host's instance outlives flAPI, and a host may build flAPI on it again:
     // take back what flAPI added to it - also after a startup that failed part-way.
     if (host_owned_) {
-        runWithInternalSqlScope([&]() {
-            for (auto it = host_attached_.rbegin(); it != host_attached_.rend(); ++it) {
-                std::string error;
-                const std::string detach = "DETACH DATABASE IF EXISTS " + sql::QuoteIdentifier(*it) + ";";
-                if (!run(detach.c_str(), error)) {
-                    CROW_LOG_WARNING << "Failed to detach '" << *it << "' from the host's DuckDB instance: " << error;
-                }
+        if (!host_attached_.empty()) {
+            try {
+                runWithInternalSqlScope([&]() {
+                    for (auto it = host_attached_.rbegin(); it != host_attached_.rend(); ++it) {
+                        std::string error;
+                        const std::string detach = "DETACH DATABASE IF EXISTS " + sql::QuoteIdentifier(*it) + ";";
+                        if (!run(detach.c_str(), error)) {
+                            CROW_LOG_WARNING << "Failed to detach '" << *it << "' from the host's DuckDB instance: " << error;
+                        }
+                    }
+                });
+            } catch (const std::exception& e) {
+                CROW_LOG_WARNING << "Failed to run internal SQL scope while detaching host databases: " << e.what();
+            } catch (...) {
+                CROW_LOG_WARNING << "Failed to run internal SQL scope while detaching host databases: unknown error";
             }
-        });
+        }
         host_attached_.clear();
         UnregisterEmbeddedFileSystems(*reinterpret_cast<duckdb::DatabaseWrapper*>(db)->database->instance);
     }
@@ -442,7 +450,14 @@ void DatabaseManager::runWithInternalSqlScope(const std::function<void()>& fn) c
         hook = internal_sql_scope_hook_;
     }
     if (hook) {
-        hook(fn);
+        bool called = false;
+        hook([&]() {
+            called = true;
+            fn();
+        });
+        if (!called) {
+            throw std::runtime_error("internal_sql_scope_hook returned without invoking run()");
+        }
     } else {
         fn();
     }
@@ -570,16 +585,26 @@ void DatabaseManager::initializeOpenDatabaseLocked(std::shared_ptr<ConfigManager
 
     const auto& ducklake_config = config_manager->getDuckLakeConfig();
     if (config_manager->usesDuckLake()) {
-        std::optional<std::string> existing_type;
-        if (host_owned_) {
+        const auto init_count_cache = [&]() {
+            count_cache_ = std::make_unique<CountCacheState>();
+            count_cache_->alias = ducklake_config.alias;
+            // DuckLake keeps its metadata under this fixed catalog name,
+            // whatever the backend; every committed change adds a snapshot.
+            count_cache_->generation_sql =
+                "SELECT max(snapshot_id) FROM " + sql::QuoteIdentifier("__ducklake_metadata_" + ducklake_config.alias) +
+                ".ducklake_snapshot";
+        };
+        const bool reuse_requested = host_owned_ && !config_manager->getHostDuckLakeAlias().empty();
+        if (reuse_requested) {
+            std::optional<std::string> existing_type;
             runWithInternalSqlScope([&]() {
                 duckdb_connection conn = nullptr;
                 if (duckdb_connect(db, &conn) != DuckDBSuccess) {
                     return;
                 }
                 const std::string sql =
-                    "SELECT type FROM duckdb_databases() WHERE database_name = '" +
-                    sql::EscapeSqlLiteral(ducklake_config.alias) + "'";
+                    "SELECT type FROM duckdb_databases() WHERE lower(database_name) = lower('" +
+                    sql::EscapeSqlLiteral(ducklake_config.alias) + "')";
                 duckdb_result result;
                 if (duckdb_query(conn, sql.c_str(), &result) == DuckDBSuccess && duckdb_row_count(&result) > 0) {
                     if (char* type = duckdb_value_varchar(&result, 0, 0)) {
@@ -590,17 +615,10 @@ void DatabaseManager::initializeOpenDatabaseLocked(std::shared_ptr<ConfigManager
                 duckdb_destroy_result(&result);
                 duckdb_disconnect(&conn);
             });
-        }
-        const auto init_count_cache = [&]() {
-            count_cache_ = std::make_unique<CountCacheState>();
-            count_cache_->alias = ducklake_config.alias;
-            // DuckLake keeps its metadata under this fixed catalog name,
-            // whatever the backend; every committed change adds a snapshot.
-            count_cache_->generation_sql =
-                "SELECT max(snapshot_id) FROM " + sql::QuoteIdentifier("__ducklake_metadata_" + ducklake_config.alias) +
-                ".ducklake_snapshot";
-        };
-        if (existing_type) {
+            if (!existing_type) {
+                throw std::runtime_error("Host pre-attached DuckLake alias '" + ducklake_config.alias +
+                                         "' is not attached on the host DuckDB instance");
+            }
             if (*existing_type != "ducklake") {
                 throw std::runtime_error("Host database alias '" + ducklake_config.alias +
                                          "' is already attached with type '" + *existing_type +
@@ -610,9 +628,6 @@ void DatabaseManager::initializeOpenDatabaseLocked(std::shared_ptr<ConfigManager
             ducklake_attached_ = false;
             ducklake_reused_ = true;
             init_count_cache();
-        } else if (host_owned_ && !config_manager->getHostDuckLakeAlias().empty()) {
-            throw std::runtime_error("Host pre-attached DuckLake alias '" + ducklake_config.alias +
-                                     "' is not attached on the host DuckDB instance");
         } else {
             CROW_LOG_INFO << "Attaching DuckLake catalog at alias '" << ducklake_config.alias << "'";
             std::string attach_stmt = "ATTACH 'ducklake:" + sql::EscapeSqlLiteral(ducklake_config.metadata_path) + "' AS " +
@@ -1805,6 +1820,12 @@ QueryResult DatabaseManager::executeDuckLakeQuery(const std::string& query, cons
     return res;
 }
 
+std::optional<int64_t> DatabaseManager::executeInternalMaintenanceScript(const std::string& script) {
+    std::optional<int64_t> rows;
+    runWithInternalSqlScope([&]() { rows = executeDuckLakeScript(script); });
+    return rows;
+}
+
 namespace {
 
 std::string quotePopulateIdentifier(const std::string& name) {
@@ -2517,9 +2538,11 @@ std::optional<int64_t> DatabaseManager::executeDuckLakeScript(const std::string&
                                 "dropped first; only the watermark is cleared.";
         }
         run();
-        require_target();
-        if (target && target->record) {
-            executor.execute(target->record(total), "cache refresh");
+        if (target) {
+            runWithInternalSqlScope([&]() { require_target(); });
+            if (target->record) {
+                runWithInternalSqlScope([&]() { executor.execute(target->record(total), "cache refresh"); });
+            }
         }
         if (!own_transaction) {
             executor.execute("COMMIT", "cache refresh");
@@ -2672,7 +2695,8 @@ namespace {
 // server) pass - except those CountableQuery already refused by name
 // (UnstableFunctionName: age reads the transaction start in a CONSISTENT
 // overload). A macro or an unknown name fails.
-bool FunctionsAreStable(QueryExecutor& executor, const std::vector<std::string>& functions) {
+bool FunctionsAreStable(QueryExecutor& executor, const std::vector<std::string>& functions,
+                        const std::function<void(const std::function<void()>&)>& run_internal_sql) {
     std::set<std::string> names(functions.begin(), functions.end());
     if (names.empty()) {
         return true;
@@ -2681,12 +2705,19 @@ bool FunctionsAreStable(QueryExecutor& executor, const std::vector<std::string>&
     for (const auto& name : names) {
         in += (in.empty() ? "" : ", ") + std::string("'") + sql::EscapeSqlLiteral(name) + "'";
     }
-    executor.execute(
-        "SELECT lower(function_name) AS name, bool_and(function_type IN ('scalar', 'aggregate', 'window') "
-        "AND stability IS NOT NULL AND stability <> 'VOLATILE') AND NOT bool_and(stability = "
-        "'CONSISTENT_WITHIN_QUERY') AS ok FROM duckdb_functions() WHERE lower(function_name) IN (" + in +
-            ") GROUP BY 1",
-        "count cache check");
+    const auto query = [&]() {
+        executor.execute(
+            "SELECT lower(function_name) AS name, bool_and(function_type IN ('scalar', 'aggregate', 'window') "
+            "AND stability IS NOT NULL AND stability <> 'VOLATILE') AND NOT bool_and(stability = "
+            "'CONSISTENT_WITHIN_QUERY') AS ok FROM duckdb_functions() WHERE lower(function_name) IN (" + in +
+                ") GROUP BY 1",
+            "count cache check");
+    };
+    if (run_internal_sql) {
+        run_internal_sql(query);
+    } else {
+        query();
+    }
     const idx_t rows = executor.rowCount();
     std::set<std::string> stable;
     for (idx_t row = 0; row < rows; ++row) {
@@ -2705,7 +2736,8 @@ bool FunctionsAreStable(QueryExecutor& executor, const std::vector<std::string>&
 // Whether every three-part name is a base TABLE of its catalog (#242). The
 // caller memoises the answer per rendered SQL and generation, so this runs
 // (and the SQL is re-parsed for its names) only when the catalog changed.
-bool TablesAreDuckLakeTables(QueryExecutor& executor, const std::vector<TableName>& tables) {
+bool TablesAreDuckLakeTables(QueryExecutor& executor, const std::vector<TableName>& tables,
+                             const std::function<void(const std::function<void()>&)>& run_internal_sql) {
     if (tables.empty()) {
         return true;
     }
@@ -2719,9 +2751,16 @@ bool TablesAreDuckLakeTables(QueryExecutor& executor, const std::vector<TableNam
     }
     // duckdb_tables() lists base tables only: a VIEW (whose body may read
     // anything) or a name that does not resolve is not counted.
-    executor.execute("SELECT count(DISTINCT (lower(database_name), lower(schema_name), lower(table_name))) "
-                     "FROM duckdb_tables() WHERE " + where,
-                     "count cache tables");
+    const auto query = [&]() {
+        executor.execute("SELECT count(DISTINCT (lower(database_name), lower(schema_name), lower(table_name))) "
+                         "FROM duckdb_tables() WHERE " + where,
+                         "count cache tables");
+    };
+    if (run_internal_sql) {
+        run_internal_sql(query);
+    } else {
+        query();
+    }
     return executor.rowCount() > 0 &&
            duckdb_value_int64(&executor.result, 0, 0) == static_cast<std::int64_t>(distinct.size());
 }
@@ -2729,7 +2768,8 @@ bool TablesAreDuckLakeTables(QueryExecutor& executor, const std::vector<TableNam
 // Whether `sql`'s count may be cached at `generation`: the parse and function
 // rule once per rendered SQL, the catalog check once per generation.
 bool CountCacheTablesOk(QueryExecutor& executor, const std::string& sql, CountCacheState& state,
-                        std::int64_t generation) {
+                        std::int64_t generation,
+                        const std::function<void(const std::function<void()>&)>& run_internal_sql) {
     if (const auto known = state.cache.tablesVerdict(sql, generation)) {
         return *known;
     }
@@ -2737,7 +2777,7 @@ bool CountCacheTablesOk(QueryExecutor& executor, const std::string& sql, CountCa
     std::vector<TableName> tables;
     bool ok = CountableQuery(sql, state.alias, functions, tables);
     try {
-        ok = ok && TablesAreDuckLakeTables(executor, tables);
+        ok = ok && TablesAreDuckLakeTables(executor, tables, run_internal_sql);
     } catch (const std::exception&) {
         return false;   // not stored: judged again next time
     }
@@ -2746,7 +2786,8 @@ bool CountCacheTablesOk(QueryExecutor& executor, const std::string& sql, CountCa
 }
 
 // Whether `sql`'s count may be cached, judged once per rendered SQL.
-CountCache::Verdict CountCacheEligible(QueryExecutor& executor, const std::string& sql, CountCacheState& state) {
+CountCache::Verdict CountCacheEligible(QueryExecutor& executor, const std::string& sql, CountCacheState& state,
+                                       const std::function<void(const std::function<void()>&)>& run_internal_sql) {
     if (const auto known = state.cache.verdict(sql)) {
         return *known;
     }
@@ -2754,7 +2795,7 @@ CountCache::Verdict CountCacheEligible(QueryExecutor& executor, const std::strin
     bool eligible = CountableQuery(sql, state.alias, functions);
     if (eligible) {
         try {
-            eligible = FunctionsAreStable(executor, functions);
+            eligible = FunctionsAreStable(executor, functions, run_internal_sql);
         } catch (const std::exception&) {
             eligible = false;
         }
@@ -2943,11 +2984,11 @@ static QueryResult RunPaginated(QueryExecutor& executor, const std::string& sql,
         std::string key;
         std::optional<std::int64_t> known;
         if (count_cache != nullptr && count_cache->state->power.usable(SteadyNowMs())) {
-            const auto verdict = CountCacheEligible(executor, sql, *count_cache->state);
+            const auto verdict = CountCacheEligible(executor, sql, *count_cache->state, run_internal_sql);
             if (verdict.eligible) {
                 generation = CountGeneration(executor, *count_cache->state, run_internal_sql);
             }
-            if (generation && !CountCacheTablesOk(executor, sql, *count_cache->state, *generation)) {
+            if (generation && !CountCacheTablesOk(executor, sql, *count_cache->state, *generation, run_internal_sql)) {
                 generation.reset();
             }
             if (generation) {

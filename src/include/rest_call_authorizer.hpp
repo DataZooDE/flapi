@@ -85,6 +85,8 @@ struct CacheRefreshRefusal {
 /// - To allow: call `run()` at most once on this thread and return std::nullopt.
 /// - Returning std::nullopt without calling `run()` or throwing before `run()`
 ///   fails closed (refused).
+/// - The hook MUST NOT lock `Embedder::Options::host_catalog_write_mutex`:
+///   `run()` acquires it itself (locking it in the hook would self-deadlock).
 using CacheRefreshHook = std::function<std::optional<CacheRefreshRefusal>(
     const CacheRefreshContext& ctx, const std::function<void()>& run)>;
 

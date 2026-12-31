@@ -113,7 +113,15 @@ public:
     // which INVALIDATES the database: every later query failed until restart.
     // Same-table duplicates are still coalesced before this lock is taken
     // (refreshCache answers false), so they do not queue up behind it.
-    std::unique_lock<std::mutex> lockCatalogWrites();
+    struct CatalogWriteLock {
+        std::shared_ptr<std::mutex> owner;
+        std::unique_lock<std::mutex> lock;
+        void unlock() { lock.unlock(); }
+        bool owns_lock() const noexcept { return lock.owns_lock(); }
+        std::mutex* mutex() const noexcept { return lock.mutex(); }
+    };
+
+    CatalogWriteLock lockCatalogWrites();
 
     void interruptRefreshesForShutdown(std::chrono::milliseconds budget = std::chrono::milliseconds(5000));
     bool shutdownRequested() const;

@@ -987,8 +987,8 @@ crow::response APIServer::generateOpenAPIDoc() {
     return crow::response(200, ss.str());
 }
 
-std::string APIServer::generateOpenAPIDocYaml() const {
-    YAML::Node doc = openAPIDocGenerator->generateDoc(app);
+std::string APIServer::generateOpenAPIDocYaml(bool describe_sql) const {
+    YAML::Node doc = openAPIDocGenerator->generateDoc(app, describe_sql);
     std::stringstream ss;
     ss << doc;
     return ss.str();

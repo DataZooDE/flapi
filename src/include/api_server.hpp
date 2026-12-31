@@ -114,7 +114,7 @@ public:
     std::shared_ptr<DatabaseManager> getDatabaseManager() const;
 
     // Render OpenAPI YAML regardless of service_routes.
-    std::string generateOpenAPIDocYaml() const;
+    std::string generateOpenAPIDocYaml(bool describe_sql = false) const;
 
 private:
     // warmEndpoint() is the heartbeat's, and nothing else's. Keeping it private

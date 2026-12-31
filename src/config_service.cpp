@@ -3276,7 +3276,7 @@ crow::response TemplateHandler::expandTemplate(const crow::request& req, const s
                 // READ_ONLY ATTACH/DETACH, and attach names are instance-wide -
                 // run beside a refresh attaching the same alias, it would hit
                 // the collision that invalidates the database.
-                std::unique_lock<std::mutex> catalog_lock;
+                CacheManager::CatalogWriteLock catalog_lock;
                 if (auto cache_manager = db_manager_->getCacheManager()) {
                     catalog_lock = cache_manager->lockCatalogWrites();
                 }
