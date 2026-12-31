@@ -58,6 +58,9 @@ void Embedder::Impl::build(duckdb::DuckDB& db, const Options& options) {
     for (const auto& key : options.endpoint_extension_keys) {
         config->registerEndpointExtensionKey(key);
     }
+    if (!options.host_ducklake_alias.empty()) {
+        config->setHostDuckLakeAlias(options.host_ducklake_alias);
+    }
     try {
         config->loadConfig();
     } catch (const std::exception& e) {
@@ -89,10 +92,22 @@ void Embedder::Impl::build(duckdb::DuckDB& db, const Options& options) {
 
     // The same database startup as the `flapi` server, on the host's instance.
     auto database = std::make_shared<DatabaseManager>();
+    if (options.internal_sql_scope_hook) {
+        database->setInternalSqlScopeHook(options.internal_sql_scope_hook);
+    }
     try {
         database->initializeDBManagerFromHostDatabase(config, db);
     } catch (const std::exception& e) {
         throw std::runtime_error("Error creating database, Details: " + std::string(e.what()));
+    }
+    if (auto cache_manager = database->getCacheManager()) {
+        // Install BEFORE APIServer starts HeartbeatWorker (addendum #1050).
+        if (options.host_catalog_write_mutex) {
+            cache_manager->setCatalogWriteMutex(options.host_catalog_write_mutex);
+        }
+        if (options.cache_refresh_hook) {
+            cache_manager->setRefreshHook(options.cache_refresh_hook);
+        }
     }
     try {
         PrepareDatabaseForServing(config, *database, options.load_cloud_credentials);
@@ -119,6 +134,10 @@ void Embedder::Impl::build(duckdb::DuckDB& db, const Options& options) {
             host.mcp_ui_apps = options.mcp_ui_apps;
             host.mcp_ui_resource_provider = options.mcp_ui_resource_provider;
             host.mcp_tool_ui_uri = options.mcp_tool_ui_uri;
+            host.authorize_rest_call = options.authorize_rest_call;
+            host.rest_call_finished = options.rest_call_finished;
+            host.host_authorizes_rest_calls = options.host_authorizes_rest_calls;
+            host.cache_refresh_hook = options.cache_refresh_hook;
             server = std::make_shared<APIServer>(config, database, false, "", std::move(host));
         } catch (const std::exception& e) {
             throw std::runtime_error("Error while setting up the server, Details: " + std::string(e.what()));
@@ -141,6 +160,11 @@ Embedder::Embedder(duckdb::DuckDB& db, Options options) {
         throw std::invalid_argument(
             "flapi::Embedder::Options::host_authorizes_mcp_calls is set but authorize_mcp_call is empty: "
             "set an authorizer, or leave host_authorizes_mcp_calls false to keep flAPI's role checks");
+    }
+    if (options.host_authorizes_rest_calls && !options.authorize_rest_call) {
+        throw std::invalid_argument(
+            "flapi::Embedder::Options::host_authorizes_rest_calls is set but authorize_rest_call is empty: "
+            "set an authorizer, or leave host_authorizes_rest_calls false to keep flAPI's role checks");
     }
     bool expected = false;
     if (!g_embedder_live.compare_exchange_strong(expected, true)) {
@@ -221,6 +245,10 @@ void Embedder::stop() {
 
 EndpointsReloadResult Embedder::reloadEndpoints() {
     return impl_->config_manager->reloadEndpoints(impl_->admission);
+}
+
+std::string Embedder::generateOpenAPIDoc() const {
+    return impl_->server->generateOpenAPIDocYaml();
 }
 
 }  // namespace flapi

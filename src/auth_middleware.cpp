@@ -1118,7 +1118,7 @@ void AuthMiddleware::before_handle(crow::request& req, crow::response& res, cont
         // and never parsed nor checked, so a principal lacking every listed
         // role got 200. Any one listed role suffices. 403, not 401: the
         // credentials are valid, retrying with them cannot help.
-        if (!hasRequiredRole(endpoint->auth.roles, ctx.roles)) {
+        if (!skip_role_checks_ && !hasRequiredRole(endpoint->auth.roles, ctx.roles)) {
             CROW_LOG_INFO << "Authorization denied for user '" << ctx.username << "' on "
                           << endpoint->getIdentifier() << ": requires one of the endpoint's roles";
             res.code = 403;

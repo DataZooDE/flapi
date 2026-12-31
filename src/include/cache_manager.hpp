@@ -12,6 +12,7 @@
 #include <vector>
 #include "config_manager.hpp"
 #include "cache_database_adapter.hpp"
+#include "rest_call_authorizer.hpp"
 #include <duckdb.h>
 
 namespace flapi {
@@ -40,6 +41,9 @@ public:
     bool shouldRefreshCache(std::shared_ptr<ConfigManager> config_manager, const CacheConfig& cacheConfig);
 
     using RefreshOptions = CacheRefreshRequest;
+
+    void setRefreshHook(CacheRefreshHook hook);
+    void setCatalogWriteMutex(std::shared_ptr<std::mutex> mutex);
 
     bool refreshCache(std::shared_ptr<ConfigManager> config_manager, const EndpointConfig& endpoint, std::map<std::string, std::string>& params, const RefreshOptions& options = {});
     void refreshDuckLakeCache(std::shared_ptr<ConfigManager> config_manager, const EndpointConfig& endpoint, std::map<std::string, std::string> params, const RefreshOptions& options = {});
@@ -525,7 +529,11 @@ private:
     std::set<CacheKey> inflight_refreshes_;
 
     // See lockCatalogWrites().
-    std::mutex catalog_write_mutex_;
+    mutable std::mutex catalog_write_mutex_guard_;
+    std::shared_ptr<std::mutex> catalog_write_mutex_ = std::make_shared<std::mutex>();
+
+    mutable std::mutex refresh_hook_mutex_;
+    CacheRefreshHook refresh_hook_;
 };
 
 } // namespace flapi

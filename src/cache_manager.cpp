@@ -173,6 +173,19 @@ bool CacheManager::shouldRefreshCache(std::shared_ptr<ConfigManager> config_mana
         return false;
     }
 
+void CacheManager::setRefreshHook(CacheRefreshHook hook) {
+    std::lock_guard<std::mutex> lock(refresh_hook_mutex_);
+    refresh_hook_ = std::move(hook);
+}
+
+void CacheManager::setCatalogWriteMutex(std::shared_ptr<std::mutex> mutex) {
+    if (!mutex) {
+        return;
+    }
+    std::lock_guard<std::mutex> guard(catalog_write_mutex_guard_);
+    catalog_write_mutex_ = std::move(mutex);
+}
+
 bool CacheManager::refreshCache(std::shared_ptr<ConfigManager> config_manager, const EndpointConfig& endpoint, std::map<std::string, std::string>& params, const RefreshOptions& options) {
     const CacheKey key = cacheKeyForEndpoint(config_manager, endpoint);
     if (!enterRefresh(key)) {
@@ -180,12 +193,49 @@ bool CacheManager::refreshCache(std::shared_ptr<ConfigManager> config_manager, c
         return false;
     }
 
+    CacheRefreshHook hook;
+    {
+        std::lock_guard<std::mutex> lock(refresh_hook_mutex_);
+        hook = refresh_hook_;
+    }
+
+    bool ran_populate = false;
+    std::exception_ptr populate_error;
+    auto run_populate = [&]() {
+        if (ran_populate) {
+            return;
+        }
+        ran_populate = true;
+        try {
+            // After the duplicate check, so a second request for the SAME table is
+            // coalesced rather than queued; a refresh of another table waits here.
+            auto catalog_lock = lockCatalogWrites();
+            refreshDuckLakeCache(config_manager, endpoint, params, options);
+        } catch (...) {
+            populate_error = std::current_exception();
+            throw;
+        }
+    };
+
     try {
-        // After the duplicate check, so a second request for the SAME table is
-        // coalesced rather than queued; a refresh of another table waits here.
-        auto catalog_lock = lockCatalogWrites();
-        refreshDuckLakeCache(config_manager, endpoint, params, options);
-        catalog_lock.unlock();
+        if (hook) {
+            const CacheRefreshContext ctx{endpoint, key.catalog, key.schema, key.table, options.full};
+            const auto refusal = hook(ctx, run_populate);
+            if (populate_error) {
+                std::rethrow_exception(populate_error);
+            }
+            if (refusal) {
+                const std::string msg = refusal->reason.empty()
+                                            ? "cache refresh refused by host"
+                                            : "cache refresh refused by host: " + refusal->reason;
+                throw std::runtime_error(msg);
+            }
+            if (!ran_populate) {
+                throw std::runtime_error("cache refresh refused by host: refresh hook did not invoke run()");
+            }
+        } else {
+            run_populate();
+        }
         markCacheReady(config_manager, endpoint);
         leaveRefresh(key);
         return true;
@@ -572,7 +622,12 @@ CacheManager::CacheReadinessSummary CacheManager::getReadinessSummary() const {
 }
 
 std::unique_lock<std::mutex> CacheManager::lockCatalogWrites() {
-    std::unique_lock<std::mutex> lock(catalog_write_mutex_, std::try_to_lock);
+    std::shared_ptr<std::mutex> mu;
+    {
+        std::lock_guard<std::mutex> guard(catalog_write_mutex_guard_);
+        mu = catalog_write_mutex_;
+    }
+    std::unique_lock<std::mutex> lock(*mu, std::try_to_lock);
     if (!lock.owns_lock()) {
         const auto waited_from = std::chrono::steady_clock::now();
         lock.lock();

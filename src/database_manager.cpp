@@ -208,13 +208,15 @@ void DatabaseManager::closeDatabaseLocked(bool graceful) {
     // The host's instance outlives flAPI, and a host may build flAPI on it again:
     // take back what flAPI added to it - also after a startup that failed part-way.
     if (host_owned_) {
-        for (auto it = host_attached_.rbegin(); it != host_attached_.rend(); ++it) {
-            std::string error;
-            const std::string detach = "DETACH DATABASE IF EXISTS " + sql::QuoteIdentifier(*it) + ";";
-            if (!run(detach.c_str(), error)) {
-                CROW_LOG_WARNING << "Failed to detach '" << *it << "' from the host's DuckDB instance: " << error;
+        runWithInternalSqlScope([&]() {
+            for (auto it = host_attached_.rbegin(); it != host_attached_.rend(); ++it) {
+                std::string error;
+                const std::string detach = "DETACH DATABASE IF EXISTS " + sql::QuoteIdentifier(*it) + ";";
+                if (!run(detach.c_str(), error)) {
+                    CROW_LOG_WARNING << "Failed to detach '" << *it << "' from the host's DuckDB instance: " << error;
+                }
             }
-        }
+        });
         host_attached_.clear();
         UnregisterEmbeddedFileSystems(*reinterpret_cast<duckdb::DatabaseWrapper*>(db)->database->instance);
     }
@@ -226,6 +228,7 @@ void DatabaseManager::closeDatabaseLocked(bool graceful) {
     db = nullptr;
     initialized = false;
     ducklake_attached_ = false;
+    ducklake_reused_ = false;
     host_owned_ = false;
     CROW_LOG_DEBUG << "DatabaseManager: closed database";
 }
@@ -427,6 +430,24 @@ void DatabaseManager::initializeDBManagerFromConfig(std::shared_ptr<ConfigManage
     }
 }
 
+void DatabaseManager::setInternalSqlScopeHook(InternalSqlScopeHook hook) {
+    std::lock_guard<std::mutex> lock(internal_sql_scope_mutex_);
+    internal_sql_scope_hook_ = std::move(hook);
+}
+
+void DatabaseManager::runWithInternalSqlScope(const std::function<void()>& fn) const {
+    InternalSqlScopeHook hook;
+    {
+        std::lock_guard<std::mutex> lock(internal_sql_scope_mutex_);
+        hook = internal_sql_scope_hook_;
+    }
+    if (hook) {
+        hook(fn);
+    } else {
+        fn();
+    }
+}
+
 void DatabaseManager::initializeDBManagerFromHostDatabase(std::shared_ptr<ConfigManager> config_manager,
                                                           duckdb::DuckDB& host_db) {
     {
@@ -459,10 +480,13 @@ void DatabaseManager::initializeDBManagerFromHostDatabase(std::shared_ptr<Config
         db = reinterpret_cast<duckdb_database>(wrapper);
         host_owned_ = true;
         // What the connection inits and DuckLake ATTACH is DETACHed again on close.
-        const auto before = AttachedDatabaseNames(db);
+        std::vector<std::string> before;
+        runWithInternalSqlScope([&]() { before = AttachedDatabaseNames(db); });
         const auto remember_attached = [&] {
             host_attached_.clear();
-            for (const auto& name : AttachedDatabaseNames(db)) {
+            std::vector<std::string> current;
+            runWithInternalSqlScope([&]() { current = AttachedDatabaseNames(db); });
+            for (const auto& name : current) {
                 if (std::find(before.begin(), before.end(), name) == before.end()) {
                     host_attached_.push_back(name);
                 }
@@ -546,37 +570,28 @@ void DatabaseManager::initializeOpenDatabaseLocked(std::shared_ptr<ConfigManager
 
     const auto& ducklake_config = config_manager->getDuckLakeConfig();
     if (config_manager->usesDuckLake()) {
-        CROW_LOG_INFO << "Attaching DuckLake catalog at alias '" << ducklake_config.alias << "'";
-        std::string attach_stmt = "ATTACH 'ducklake:" + sql::EscapeSqlLiteral(ducklake_config.metadata_path) + "' AS " +
-                                  sql::QuoteIdentifier(ducklake_config.alias) + " (DATA_PATH '" +
-                                  sql::EscapeSqlLiteral(ducklake_config.data_path) + "'";
-
-        // Add data inlining configuration if specified
-        if (ducklake_config.data_inlining_row_limit) {
-            attach_stmt += ", DATA_INLINING_ROW_LIMIT " + std::to_string(ducklake_config.data_inlining_row_limit.value());
-            CROW_LOG_INFO << "DuckLake data inlining enabled with row limit: " << ducklake_config.data_inlining_row_limit.value();
+        std::optional<std::string> existing_type;
+        if (host_owned_) {
+            runWithInternalSqlScope([&]() {
+                duckdb_connection conn = nullptr;
+                if (duckdb_connect(db, &conn) != DuckDBSuccess) {
+                    return;
+                }
+                const std::string sql =
+                    "SELECT type FROM duckdb_databases() WHERE database_name = '" +
+                    sql::EscapeSqlLiteral(ducklake_config.alias) + "'";
+                duckdb_result result;
+                if (duckdb_query(conn, sql.c_str(), &result) == DuckDBSuccess && duckdb_row_count(&result) > 0) {
+                    if (char* type = duckdb_value_varchar(&result, 0, 0)) {
+                        existing_type = std::string(type);
+                        duckdb_free(type);
+                    }
+                }
+                duckdb_destroy_result(&result);
+                duckdb_disconnect(&conn);
+            });
         }
-
-        if (ducklake_config.override_data_path) {
-            attach_stmt += ", OVERRIDE_DATA_PATH TRUE";
-        }
-
-        if (ducklake_config.read_only) {
-            attach_stmt += ", READ_ONLY";
-        }
-
-        attach_stmt += ");";
-
-        // A missing parent directory used to surface as DuckDB's garbled
-        // "...path +" IO error. A writer creates what it needs; a read-only
-        // replica must not create an empty catalog, so it says what is missing.
-        if (const auto problem = PrepareDuckLakeDirectories(ducklake_config)) {
-            throw std::runtime_error("Failed to attach DuckLake catalog: " + *problem);
-        }
-
-        try {
-            executeInitStatement(attach_stmt);
-            ducklake_attached_ = true;
+        const auto init_count_cache = [&]() {
             count_cache_ = std::make_unique<CountCacheState>();
             count_cache_->alias = ducklake_config.alias;
             // DuckLake keeps its metadata under this fixed catalog name,
@@ -584,13 +599,61 @@ void DatabaseManager::initializeOpenDatabaseLocked(std::shared_ptr<ConfigManager
             count_cache_->generation_sql =
                 "SELECT max(snapshot_id) FROM " + sql::QuoteIdentifier("__ducklake_metadata_" + ducklake_config.alias) +
                 ".ducklake_snapshot";
-            // Only once it worked: this used to be logged before the ATTACH,
-            // so a replica that could not attach said "attached" first.
-            if (ducklake_config.read_only) {
-                CROW_LOG_INFO << "DuckLake catalog attached read-only";
+        };
+        if (existing_type) {
+            if (*existing_type != "ducklake") {
+                throw std::runtime_error("Host database alias '" + ducklake_config.alias +
+                                         "' is already attached with type '" + *existing_type +
+                                         "', expected 'ducklake'");
             }
-        } catch (const std::exception& e) {
-            throw std::runtime_error(DuckLakeAttachErrorMessage(ducklake_config, e.what()));
+            CROW_LOG_INFO << "Reusing host pre-attached DuckLake catalog at alias '" << ducklake_config.alias << "'";
+            ducklake_attached_ = false;
+            ducklake_reused_ = true;
+            init_count_cache();
+        } else if (host_owned_ && !config_manager->getHostDuckLakeAlias().empty()) {
+            throw std::runtime_error("Host pre-attached DuckLake alias '" + ducklake_config.alias +
+                                     "' is not attached on the host DuckDB instance");
+        } else {
+            CROW_LOG_INFO << "Attaching DuckLake catalog at alias '" << ducklake_config.alias << "'";
+            std::string attach_stmt = "ATTACH 'ducklake:" + sql::EscapeSqlLiteral(ducklake_config.metadata_path) + "' AS " +
+                                      sql::QuoteIdentifier(ducklake_config.alias) + " (DATA_PATH '" +
+                                      sql::EscapeSqlLiteral(ducklake_config.data_path) + "'";
+
+            // Add data inlining configuration if specified
+            if (ducklake_config.data_inlining_row_limit) {
+                attach_stmt += ", DATA_INLINING_ROW_LIMIT " + std::to_string(ducklake_config.data_inlining_row_limit.value());
+                CROW_LOG_INFO << "DuckLake data inlining enabled with row limit: " << ducklake_config.data_inlining_row_limit.value();
+            }
+
+            if (ducklake_config.override_data_path) {
+                attach_stmt += ", OVERRIDE_DATA_PATH TRUE";
+            }
+
+            if (ducklake_config.read_only) {
+                attach_stmt += ", READ_ONLY";
+            }
+
+            attach_stmt += ");";
+
+            // A missing parent directory used to surface as DuckDB's garbled
+            // "...path +" IO error. A writer creates what it needs; a read-only
+            // replica must not create an empty catalog, so it says what is missing.
+            if (const auto problem = PrepareDuckLakeDirectories(ducklake_config)) {
+                throw std::runtime_error("Failed to attach DuckLake catalog: " + *problem);
+            }
+
+            try {
+                executeInitStatement(attach_stmt);
+                ducklake_attached_ = true;
+                init_count_cache();
+                // Only once it worked: this used to be logged before the ATTACH,
+                // so a replica that could not attach said "attached" first.
+                if (ducklake_config.read_only) {
+                    CROW_LOG_INFO << "DuckLake catalog attached read-only";
+                }
+            } catch (const std::exception& e) {
+                throw std::runtime_error(DuckLakeAttachErrorMessage(ducklake_config, e.what()));
+            }
         }
     }
 
@@ -639,18 +702,20 @@ QueryExecutor DatabaseManager::createQueryExecutor()
 }
 
 std::optional<std::string> DatabaseManager::mainDatabaseName() {
-    duckdb_connection conn = nullptr;
-    if (duckdb_connect(db, &conn) != DuckDBSuccess) {
-        return std::nullopt;
-    }
     std::optional<std::string> name;
-    duckdb_result result;
-    if (duckdb_query(conn, "SELECT current_database()", &result) == DuckDBSuccess) {
-        DuckDBString value(duckdb_value_varchar(&result, 0, 0));
-        name = value.to_string();
-    }
-    duckdb_destroy_result(&result);
-    duckdb_disconnect(&conn);
+    runWithInternalSqlScope([&]() {
+        duckdb_connection conn = nullptr;
+        if (duckdb_connect(db, &conn) != DuckDBSuccess) {
+            return;
+        }
+        duckdb_result result;
+        if (duckdb_query(conn, "SELECT current_database()", &result) == DuckDBSuccess) {
+            DuckDBString value(duckdb_value_varchar(&result, 0, 0));
+            name = value.to_string();
+        }
+        duckdb_destroy_result(&result);
+        duckdb_disconnect(&conn);
+    });
     return name;
 }
 
@@ -692,7 +757,7 @@ void DatabaseManager::logDuckDBVersion() {
     CROW_LOG_DEBUG << "DuckDB Library Version: " << duckdb_library_version();
 
     auto executor = createQueryExecutor();
-    executor.execute("SELECT version()");
+    runWithInternalSqlScope([&]() { executor.execute("SELECT version()"); });
 
     if (executor.rowCount() != 1 || executor.columnCount() != 1) {
         throw std::runtime_error("Unexpected result format for DuckDB version");
@@ -983,10 +1048,13 @@ void DatabaseManager::applyExternalAccessPolicy(bool harden_host_database) {
         // The data path the DuckLake catalog actually writes to: the one stored in the
         // catalog, which wins over a differing configured one unless override-data-path.
         const auto& ducklake = config_manager->getDuckLakeConfig();
-        if (ducklake_attached_) {
-            const auto stored = query_one("SELECT value FROM " +
-                                          sql::QuoteIdentifier("__ducklake_metadata_" + ducklake.alias) +
-                                          ".ducklake_metadata WHERE key = 'data_path'");
+        if (ducklake_attached_ || ducklake_reused_) {
+            std::optional<std::string> stored;
+            runWithInternalSqlScope([&]() {
+                stored = query_one("SELECT value FROM " +
+                                   sql::QuoteIdentifier("__ducklake_metadata_" + ducklake.alias) +
+                                   ".ducklake_metadata WHERE key = 'data_path'");
+            });
             if (stored && IsPlainPath(*stored)) {
                 const auto entry = AllowListEntry(*stored, true);
                 if (std::find(allow.directories.begin(), allow.directories.end(), entry) == allow.directories.end()) {
@@ -1732,7 +1800,9 @@ QueryResult DatabaseManager::executeCacheQuery(const EndpointConfig& endpoint, c
 }
 
 QueryResult DatabaseManager::executeDuckLakeQuery(const std::string& query, const std::map<std::string, std::string>& params) {
-    return executeQuery(query, params, false);
+    QueryResult res;
+    runWithInternalSqlScope([&]() { res = executeQuery(query, params, false); });
+    return res;
 }
 
 namespace {
@@ -2695,9 +2765,14 @@ CountCache::Verdict CountCacheEligible(QueryExecutor& executor, const std::strin
 // The DuckLake catalog's newest snapshot id, read BEFORE the count runs: a
 // change committed after this read can only make a stored count look older
 // than it is, never newer.
-std::optional<std::int64_t> CountGeneration(QueryExecutor& executor, CountCacheState& state) {
+std::optional<std::int64_t> CountGeneration(QueryExecutor& executor, CountCacheState& state,
+                                            const std::function<void(const std::function<void()>&)>& run_internal_sql) {
     try {
-        executor.execute(state.generation_sql, "count cache generation");
+        if (run_internal_sql) {
+            run_internal_sql([&]() { executor.execute(state.generation_sql, "count cache generation"); });
+        } else {
+            executor.execute(state.generation_sql, "count cache generation");
+        }
         if (state.power.succeeded()) {
             CROW_LOG_INFO << "total_count caching is back on: the DuckLake snapshot id can be read again";
         }
@@ -2758,7 +2833,8 @@ static QueryResult RunPaginated(QueryExecutor& executor, const std::string& sql,
                                 const std::map<std::string, std::string>& params, bool with_pagination,
                                 DatabaseManager::TotalCount total, const ResultSink* sink,
                                 const CountCacheUse* count_cache, std::optional<idx_t> row_cap,
-                                const EndpointConfig* endpoint, Run&& run) {
+                                const EndpointConfig* endpoint, Run&& run,
+                                const std::function<void(const std::function<void()>&)>& run_internal_sql = {}) {
     const PageWindow window = ReadPageWindow(with_pagination, params);
     const bool skip = total == DatabaseManager::TotalCount::Skip;
     const bool use_window_count =
@@ -2869,7 +2945,7 @@ static QueryResult RunPaginated(QueryExecutor& executor, const std::string& sql,
         if (count_cache != nullptr && count_cache->state->power.usable(SteadyNowMs())) {
             const auto verdict = CountCacheEligible(executor, sql, *count_cache->state);
             if (verdict.eligible) {
-                generation = CountGeneration(executor, *count_cache->state);
+                generation = CountGeneration(executor, *count_cache->state, run_internal_sql);
             }
             if (generation && !CountCacheTablesOk(executor, sql, *count_cache->state, *generation)) {
                 generation.reset();
@@ -2912,7 +2988,8 @@ QueryResult DatabaseManager::executeQueryWithBindings(
                         endpoint,
                         [&](const std::string& query, const char* what, bool streaming) {
                             executor.executeWithBindings(query, bindings, bind_values, what, streaming);
-                        });
+                        },
+                        [this](const std::function<void()>& fn) { runWithInternalSqlScope(fn); });
 }
 
 QueryResult DatabaseManager::executeQuery(const std::string& query,
@@ -2930,7 +3007,8 @@ QueryResult DatabaseManager::executeQueryText(const std::string& query,
     return RunPaginated(executor, query, params, with_pagination, total, sink, count_cache, row_cap, endpoint,
                         [&](const std::string& sql, const char* what, bool streaming) {
                             executor.execute(sql, what, streaming);
-                        });
+                        },
+                        [this](const std::function<void()>& fn) { runWithInternalSqlScope(fn); });
 }
 
 QueryResult DatabaseManager::executeQueryPositional(const std::string& query,

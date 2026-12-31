@@ -128,6 +128,7 @@ add_executable(flapi_tests
     test_endpoint_snapshot.cpp
     endpoints_reload_test.cpp
     embedder_host_authz_test.cpp
+    embedder_host_rest_ducklake_test.cpp
     test_route_translator_perf.cpp
 )
 

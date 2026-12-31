@@ -3,6 +3,7 @@
 #include <functional>
 #include <cstddef>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -10,6 +11,7 @@
 #include "endpoint_reload.hpp"
 #include "flapi_app.hpp"
 #include "mcp_call_authorizer.hpp"
+#include "rest_call_authorizer.hpp"
 
 namespace duckdb {
 class DuckDB;
@@ -202,6 +204,41 @@ public:
         /// `tools/call` when the client declared MCP Apps support. Takes
         /// precedence over `mcp-tool.ui-resource` in endpoint YAML.
         McpToolUiUriResolver mcp_tool_ui_uri;
+        /// Asked about every matched REST request (and APIServer::warmEndpoint
+        /// with is_heartbeat = true), after authentication and DatabaseHealth
+        /// checks, before RequestHandler executes the query. Empty: flAPI
+        /// decides alone.
+        RestCallAuthorizer authorize_rest_call;
+        /// Notified once per REST call (or heartbeat) that authorize_rest_call
+        /// allowed (or when authorize_rest_call is unset), after handling
+        /// completes, on the same worker thread. Does not fire when
+        /// authorize_rest_call refused or threw, or on auth failure.
+        RestCallFinished rest_call_finished;
+        /// Make authorize_rest_call the only authorization of REST calls:
+        /// skips flAPI's per-endpoint `auth.roles` 403 check while keeping
+        /// authentication (401 on missing/bad credentials).
+        /// true without authorize_rest_call throws std::invalid_argument.
+        bool host_authorizes_rest_calls = false;
+        /// Around-style hook gating every CacheManager::refreshCache execution
+        /// (warm-up, scheduled heartbeat, manual refresh, refresh-on-write).
+        CacheRefreshHook cache_refresh_hook;
+        /// Optional alias of a DuckLake catalog the host already attached on
+        /// `db`. When non-empty, ConfigManager allows `cache.backend: ducklake`
+        /// without `metadata-path`/`data-path` (defaulting `ducklake.alias` to
+        /// this value), and DatabaseManager reuses the existing DuckLake
+        /// catalog without re-attaching or detaching it on teardown. Fails fast
+        /// if the alias is missing or is not a DuckLake catalog.
+        std::string host_ducklake_alias;
+        /// Optional mutex shared with the host's own DuckLake catalog writer.
+        /// When non-null, replaces CacheManager's internal catalog write mutex
+        /// before APIServer starts HeartbeatWorker so flAPI's cache refreshes,
+        /// compaction, GC, and table drops serialize against host writes.
+        std::shared_ptr<std::mutex> host_catalog_write_mutex;
+        /// Scopes ONLY flAPI-authored internal bookkeeping/maintenance SQL on
+        /// the host DuckDB instance (executeDuckLakeQuery, CountGeneration,
+        /// startup/teardown probes). NEVER wraps endpoint templates or
+        /// executePopulateScript().
+        InternalSqlScopeHook internal_sql_scope_hook;
     };
 
     /// Loads the configuration and prepares flAPI on `db`: connection inits,
@@ -276,6 +313,10 @@ public:
     /// `auth.from-aws-secretmanager` blocks are synced on reload so new secrets
     /// are fetched off the request path without a restart.
     EndpointsReloadResult reloadEndpoints();
+
+    /// Returns the OpenAPI YAML document even when `service_routes = false`,
+    /// so the host can serve it under its own authorization policy.
+    std::string generateOpenAPIDoc() const;
 
 private:
     struct Impl;

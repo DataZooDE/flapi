@@ -979,6 +979,9 @@ public:
     /// from the next start on. Empty when that question does not come up.
     const std::string& getNextStartCacheDatabase() const { return next_start_cache_database_; }
     void setNextStartCacheDatabase(const std::string& path) { next_start_cache_database_ = path; }
+    /// Host pre-attached DuckLake alias (Embedder::Options::host_ducklake_alias).
+    void setHostDuckLakeAlias(const std::string& alias) { host_ducklake_alias_ = alias; }
+    const std::string& getHostDuckLakeAlias() const { return host_ducklake_alias_; }
     const DuckDBHardeningConfig& getDuckDBHardeningConfig() const { return duckdb_hardening_config; }
     // Whether the main configuration file was loaded from s3://, gs://, az://, http(s)://...
     bool isRemoteConfig() const;
@@ -1314,6 +1317,7 @@ protected:
     std::filesystem::path base_path;
     DuckDBConfig duckdb_config;
     std::string next_start_cache_database_;
+    std::string host_ducklake_alias_;
     std::string main_database_name_;
     TemplateConfig template_config;
     std::vector<std::string> registered_endpoint_extension_keys_;
