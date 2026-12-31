@@ -418,8 +418,8 @@ std::set<std::pair<std::string, std::string>> CacheManager::listCatalogTables(co
     std::set<std::pair<std::string, std::string>> tables;
     try {
         auto result = db_adapter_->executeDuckLakeQueryWithResult(
-            "SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = '" +
-            escapeSqlLiteral(catalog) + "'");
+            "SELECT schema_name, table_name FROM duckdb_tables() WHERE lower(database_name) = lower('" +
+            escapeSqlLiteral(catalog) + "')");
         auto rows = crow::json::load(result.data.dump());
         if (rows && rows.t() == crow::json::type::List) {
             for (const auto& row : rows) {
@@ -439,8 +439,8 @@ bool CacheManager::cacheTableExists(const std::string& catalog, const std::strin
         // Filtered here rather than in SQL: the listing is small, and the same
         // shape is what the retention code already reads from duckdb_tables().
         auto result = db_adapter_->executeDuckLakeQueryWithResult(
-            "SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = '" +
-            escapeSqlLiteral(catalog) + "'");
+            "SELECT schema_name, table_name FROM duckdb_tables() WHERE lower(database_name) = lower('" +
+            escapeSqlLiteral(catalog) + "')");
         auto rows = crow::json::load(result.data.dump());
         if (!rows || rows.t() != crow::json::type::List) {
             return false;

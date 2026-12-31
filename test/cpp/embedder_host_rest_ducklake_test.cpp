@@ -707,6 +707,33 @@ cache:
     auto still_chunk = still_there->Fetch();
     REQUIRE(still_chunk);
     CHECK(still_chunk->GetValue(0, 0).ToString() == "from-host");
+
+    // Mismatched YAML cache.ducklake.alias vs host_ducklake_alias must fail fast
+    {
+        Embedder::Options mismatch_opts;
+        mismatch_opts.config_file = explicit_path_cfg.string();  // alias: host_lake
+        mismatch_opts.port = freePort();
+        mismatch_opts.host = "127.0.0.1";
+        mismatch_opts.persist_mcp_tasks = false;
+        mismatch_opts.load_cloud_credentials = false;
+        mismatch_opts.host_ducklake_alias = "different_alias";
+        REQUIRE_THROWS_WITH(Embedder(host_db, mismatch_opts),
+                            ContainsSubstring("does not match Embedder::Options::host_ducklake_alias"));
+    }
+
+    // Case-insensitive cacheTableExists / listCatalogTables find host_lake when queried as HOST_LAKE
+    {
+        auto cm = std::make_shared<ConfigManager>(config_path);
+        cm->setHostDuckLakeAlias("HOST_LAKE");
+        cm->loadConfig();
+        auto dm = std::make_shared<DatabaseManager>();
+        dm->initializeDBManagerFromHostDatabase(cm, host_db);
+        auto cache_mgr = dm->getCacheManager();
+        REQUIRE(cache_mgr);
+        CHECK(cache_mgr->cacheTableExists("HOST_LAKE", "main", "seeded"));
+        CHECK(cache_mgr->listCatalogTables("HOST_LAKE").count({"main", "seeded"}) == 1);
+        dm->reset();
+    }
 }
 
 // Addendum #1050: host_catalog_write_mutex replaces CacheManager's internal catalog write mutex

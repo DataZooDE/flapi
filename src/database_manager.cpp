@@ -596,6 +596,17 @@ void DatabaseManager::initializeOpenDatabaseLocked(std::shared_ptr<ConfigManager
         };
         const bool reuse_requested = host_owned_ && !config_manager->getHostDuckLakeAlias().empty();
         if (reuse_requested) {
+            const auto lower_ascii = [](std::string s) {
+                std::transform(s.begin(), s.end(), s.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                return s;
+            };
+            const std::string& host_alias = config_manager->getHostDuckLakeAlias();
+            if (lower_ascii(ducklake_config.alias) != lower_ascii(host_alias)) {
+                throw std::runtime_error("Configured cache.ducklake.alias '" + ducklake_config.alias +
+                                         "' does not match Embedder::Options::host_ducklake_alias '" + host_alias +
+                                         "'");
+            }
             std::optional<std::string> existing_type;
             runWithInternalSqlScope([&]() {
                 duckdb_connection conn = nullptr;
@@ -2511,8 +2522,8 @@ std::optional<int64_t> DatabaseManager::executeDuckLakeScript(const std::string&
         if (!target) {
             return;
         }
-        executor.execute("SELECT count(*) FROM duckdb_tables() WHERE database_name = " +
-                             quotePopulateLiteral(target->catalog) + " AND schema_name = " +
+        executor.execute("SELECT count(*) FROM duckdb_tables() WHERE lower(database_name) = lower(" +
+                             quotePopulateLiteral(target->catalog) + ") AND schema_name = " +
                              quotePopulateLiteral(target->schema) + " AND table_name = " +
                              quotePopulateLiteral(target->table),
                          "cache refresh");
