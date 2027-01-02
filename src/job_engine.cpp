@@ -945,6 +945,7 @@ struct JobEngine::Impl : std::enable_shared_from_this<JobEngine::Impl> {
     std::map<std::string, std::size_t> active_by_job;
     std::map<std::string, std::size_t> pending_by_job;
     std::map<std::string, std::string> coalesced_next_by_job;
+    std::map<std::string, std::uint64_t> job_cancel_epoch;
 
     std::map<IdempotencyKey, IdempotencyEntry> idempotency;
     std::map<IdempotencyKey, IdempotencyEntry> pending_idempotency;
@@ -1494,6 +1495,7 @@ struct JobEngine::Impl : std::enable_shared_from_this<JobEngine::Impl> {
         IdempotencyEntry idem_entry;
         bool is_coalesce_new = false;
         bool is_coalesce_merge = false;
+        std::uint64_t admission_cancel_epoch = 0;
 
         {
             std::unique_lock<std::mutex> lock(mu);
@@ -1504,6 +1506,7 @@ struct JobEngine::Impl : std::enable_shared_from_this<JobEngine::Impl> {
             if (admission_closed || stopping) {
                 return {JobTriggerOutcome::RejectedStopping, "", JobRunStatus::Skipped, "job engine stopping"};
             }
+            admission_cancel_epoch = job_cancel_epoch[job_id];
             const auto jit = jobs.find(job_id);
             if (jit == jobs.end()) {
                 return {JobTriggerOutcome::NotFound, "", JobRunStatus::Skipped, "job not found"};
@@ -1710,10 +1713,11 @@ struct JobEngine::Impl : std::enable_shared_from_this<JobEngine::Impl> {
                         coalesced_existing->record.status,
                         "coalesced into pending run"};
             }
-            if (stopping || admission_closed) {
+            const bool removed_during_persist = (job_cancel_epoch[job_id] != admission_cancel_epoch);
+            if (stopping || admission_closed || removed_during_persist) {
                 entry->record.status = JobRunStatus::Cancelled;
                 entry->record.finished_at_ms = nowWallMs();
-                entry->record.error_message = "job engine stopping";
+                entry->record.error_message = removed_during_persist ? "job removed" : "job engine stopping";
                 cancelled_seq = ++entry->state_seq;
                 cancelled_record = entry->record;
                 cancelled_on_stop = true;
@@ -1722,17 +1726,17 @@ struct JobEngine::Impl : std::enable_shared_from_this<JobEngine::Impl> {
             } else {
                 runs[entry->record.run_id] = entry;
                 run_order.push_back(entry->record.run_id);
-                bool has_active_or_retry = (active_by_job[job_id] > 0);
-                if (!has_active_or_retry) {
+                bool has_active_pending_or_retry = (active_by_job[job_id] > 0 || pending_by_job[job_id] > 0);
+                if (!has_active_pending_or_retry) {
                     for (const auto& dr : delayed_retries) {
                         const auto rit = runs.find(dr.run_id);
                         if (rit != runs.end() && rit->second->record.job_id == job_id) {
-                            has_active_or_retry = true;
+                            has_active_pending_or_retry = true;
                             break;
                         }
                     }
                 }
-                if (is_coalesce_new && has_active_or_retry) {
+                if (is_coalesce_new && has_active_pending_or_retry) {
                     coalesced_next_by_job[job_id] = entry->record.run_id;
                 } else {
                     ++pending_by_job[job_id];
@@ -2210,17 +2214,19 @@ struct JobEngine::Impl : std::enable_shared_from_this<JobEngine::Impl> {
                                 }
                                 const auto prev_seen = std::chrono::system_clock::time_point(
                                     std::chrono::minutes(slot.last_seen_minute));
-                                slot.last_seen_minute = cur_min;
                                 if (slot.last_fired_minute == cur_min) {
+                                    slot.last_seen_minute = cur_min;
                                     continue;
                                 }
                                 // Misfire coalescing: fire at most ONCE if any scheduled minute in
                                 // (prev_seen, utc_now] matched (downtime or forward clock jump).
+                                // Only advance last_fired_minute / last_seen_minute after admission succeeds.
                                 const auto next_due = slot.schedule.nextFireAfter(prev_seen);
                                 if (next_due && *next_due <= utc_now) {
-                                    slot.last_fired_minute = cur_min;
                                     to_fire.push_back({job_id, TriggerKind::Schedule, "scheduler", "", 0,
                                                        slot.trigger_index, cur_min});
+                                } else {
+                                    slot.last_seen_minute = cur_min;
                                 }
                             }
                         }
@@ -2245,6 +2251,15 @@ struct JobEngine::Impl : std::enable_shared_from_this<JobEngine::Impl> {
                     {
                         std::lock_guard<std::mutex> lock(mu);
                         persisted_cron_minutes[{pt.job_id, pt.cron_trigger_index}] = pt.cron_utc_min;
+                        if (const auto sit = schedules.find(pt.job_id); sit != schedules.end()) {
+                            for (auto& slot : sit->second.crons) {
+                                if (slot.trigger_index == pt.cron_trigger_index) {
+                                    slot.last_fired_minute = pt.cron_utc_min;
+                                    slot.last_seen_minute = pt.cron_utc_min;
+                                    break;
+                                }
+                            }
+                        }
                     }
                     persistScheduleSlotBestEffort(pt.job_id, pt.cron_trigger_index, pt.cron_utc_min);
                 }
@@ -2351,14 +2366,13 @@ bool JobEngine::stop() {
     for (const auto& [entry, rec, seq] : cancelled_pending) {
         impl_->persistRunOrderedBestEffort(entry, rec, seq);
     }
-    // Fire interrupt hooks on a detached helper if any remain, without letting a
-    // wedged hook stall stop() beyond shutdown_timeout.
+    // Mark all cancelled immediately, then fire each interrupt hook on a detached
+    // thread so a wedged hook can never delay other hooks or block stop() past shutdown_timeout.
     for (auto& ctrl : to_cancel) {
-        if (std::chrono::steady_clock::now() >= deadline) {
-            std::thread([ctrl]() { ctrl->triggerCancel(/*is_timeout=*/false); }).detach();
-        } else {
+        ctrl->cancelled.store(true);
+        std::thread([ctrl]() {
             ctrl->triggerCancel(/*is_timeout=*/false);
-        }
+        }).detach();
     }
 
     bool joined_all = false;
@@ -2419,6 +2433,7 @@ bool JobEngine::removeJob(const std::string& job_id, bool cancel_active) {
         impl_->schedules.erase(job_id);
         impl_->debounce_timers.erase(job_id);
         if (cancel_active) {
+            ++impl_->job_cancel_epoch[job_id];
             for (auto qit = impl_->queue.begin(); qit != impl_->queue.end();) {
                 const auto rit = impl_->runs.find(*qit);
                 if (rit != impl_->runs.end() && rit->second->record.job_id == job_id) {
