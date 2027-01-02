@@ -1036,9 +1036,18 @@ TEST_CASE("JobEngine Review Regressions: B1, B2, B3, M2, M3, M6, M9, M11", "[job
         std::atomic<bool> throw_persist{false};
         std::atomic<int> run_count{0};
         std::atomic<bool> release_first{false};
+        std::mutex id_mu;
+        std::string r1_id;
 
-        JobEngine::SqlExec sql = [&](const std::string& q, const std::vector<JobEngine::SqlParam>&) {
+        JobEngine::SqlExec sql = [&](const std::string& q, const std::vector<JobEngine::SqlParam>& params) {
+            bool is_followup = false;
             if (block_persist.load() && q.find("INSERT OR REPLACE INTO flapi_job_runs") != std::string::npos) {
+                std::lock_guard<std::mutex> lock(id_mu);
+                if (!r1_id.empty() && !params.empty() && params[0].has_value() && *params[0] != r1_id) {
+                    is_followup = true;
+                }
+            }
+            if (is_followup) {
                 persist_entered.store(true);
                 while (!allow_persist.load()) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -1051,9 +1060,11 @@ TEST_CASE("JobEngine Review Regressions: B1, B2, B3, M2, M3, M6, M9, M11", "[job
         };
 
         JobEngine engine(JobEngine::Options{.workers = 2, .tick_interval = std::chrono::milliseconds(20)}, sql);
+        std::atomic<bool> r1_entered_runner{false};
         engine.registerRunner("gate", std::make_shared<LambdaRunner>([&](JobContext&) {
             const int n = ++run_count;
             if (n == 1) {
+                r1_entered_runner.store(true);
                 while (!release_first.load()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
             }
             return JobOutcome{.ok = true, .rows_affected = n, .summary_json = std::string(70000, 'a'), .error_message = ""};
@@ -1067,17 +1078,44 @@ TEST_CASE("JobEngine Review Regressions: B1, B2, B3, M2, M3, M6, M9, M11", "[job
         engine.upsertJob(cfg);
 
         auto r1 = engine.triggerJob("coal_tx", TriggerKind::Manual, "u1");
+        {
+            std::lock_guard<std::mutex> lock(id_mu);
+            r1_id = r1.run_id;
+        }
         REQUIRE(waitForStatus(engine, r1.run_id, JobRunStatus::Running));
+        // Ensure r1 has already finished persisting its Running row and entered runner->run().
+        const auto runner_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!r1_entered_runner.load() && std::chrono::steady_clock::now() < runner_deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        REQUIRE(r1_entered_runner.load());
 
-        // Block Phase 2 of follow-up trigger, finish r1 during Phase 2, then fail Phase 2.
+        // Block Phase 2 of follow-up trigger ONLY, finish r1 during Phase 2, then fail Phase 2.
         block_persist.store(true);
         throw_persist.store(true);
+        std::atomic<bool> t2_ok{false};
         std::thread t2([&] {
             auto r2 = engine.triggerJob("coal_tx", TriggerKind::Manual, "u2");
-            REQUIRE(r2.outcome == JobTriggerOutcome::PersistenceFailed);
+            t2_ok.store(r2.outcome == JobTriggerOutcome::PersistenceFailed);
         });
-        while (!persist_entered.load()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        struct JoinGuard {
+            std::atomic<bool>& allow_persist;
+            std::atomic<bool>& release_first;
+            std::thread& t2;
+            ~JoinGuard() {
+                allow_persist.store(true);
+                release_first.store(true);
+                if (t2.joinable()) t2.join();
+            }
+        } guard{allow_persist, release_first, t2};
+
+        const auto persist_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!persist_entered.load() && std::chrono::steady_clock::now() < persist_deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        REQUIRE(persist_entered.load());
         release_first.store(true);
+        // r1 sets status = Succeeded in memory BEFORE releasing persist_mu wait (which t2 holds).
         REQUIRE(waitForStatus(engine, r1.run_id, JobRunStatus::Succeeded));
         // Oversized summary_json replaced with valid bounded JSON (M11).
         REQUIRE(engine.getRun(r1.run_id)->summary_json == "{\"truncated\":true}");
@@ -1085,6 +1123,7 @@ TEST_CASE("JobEngine Review Regressions: B1, B2, B3, M2, M3, M6, M9, M11", "[job
         REQUIRE(run_count.load() == 1);  // unpersisted follow-up never ran!
         allow_persist.store(true);
         t2.join();
+        REQUIRE(t2_ok.load());
         REQUIRE_FALSE(engine.hasActiveRuns("coal_tx"));
         REQUIRE(engine.stop());
     }
