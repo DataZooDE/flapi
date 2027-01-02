@@ -50,6 +50,8 @@ add_executable(flapi_tests
     cache_native_test.cpp
     cache_warmup_mode_test.cpp
     cache_scheduler_test.cpp
+    cache_introspection_test.cpp
+    job_engine_test.cpp
     extension_installer_test.cpp
     external_access_policy_test.cpp
     ducklake_reader_test.cpp

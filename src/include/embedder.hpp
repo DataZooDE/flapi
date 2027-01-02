@@ -8,8 +8,10 @@
 #include <string>
 #include <vector>
 
+#include "cache_manager.hpp"
 #include "endpoint_reload.hpp"
 #include "flapi_app.hpp"
+#include "job_engine.hpp"
 #include "mcp_call_authorizer.hpp"
 #include "rest_call_authorizer.hpp"
 
@@ -241,6 +243,14 @@ public:
         /// startup/teardown probes). NEVER wraps endpoint templates or
         /// executePopulateScript().
         InternalSqlScopeHook internal_sql_scope_hook;
+        /// Durable job engine configuration, SQL store, optional sql_transform
+        /// executor, pre-attempt guard, host-registered runners, and initial job definitions.
+        JobEngine::Options job_engine_options;
+        JobEngine::SqlExec job_store_sql_exec;
+        SqlTransformExecutor sql_transform_executor;
+        PreAttemptGuard job_pre_attempt_guard;
+        std::map<std::string, std::shared_ptr<IJobRunner>> job_runners;
+        std::vector<JobConfig> initial_jobs;
     };
 
     /// Loads the configuration and prepares flAPI on `db`: connection inits,
@@ -321,6 +331,16 @@ public:
     /// When `describe_sql` is false (default), skips DESCRIBE execution on
     /// endpoint SQL templates so no unauthorized table binds occur.
     std::string generateOpenAPIDoc(bool describe_sql = false) const;
+
+    std::vector<CacheTableStatus> listCacheTablesStatus() const;
+    CacheRefreshTriggerResult triggerCacheRefresh(const std::string& schema,
+                                                  const std::string& table,
+                                                  bool full = false);
+    CacheManager::CompactionResult triggerCompaction(const std::string& schema = "",
+                                                     const std::string& table = "");
+    CacheManager::GarbageCollectionResult triggerGc(const std::string& schema,
+                                                    const std::string& table);
+    std::shared_ptr<JobEngine> jobEngine() const;
 
 private:
     struct Impl;
