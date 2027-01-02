@@ -1016,3 +1016,180 @@ TEST_CASE("JobEngine Rev 3: PreAttemptGuard, sql_transform written event, cancel
 
     REQUIRE(engine.stop());
 }
+
+TEST_CASE("JobEngine Review Regressions: B1, B2, B3, M2, M3, M6, M9, M11", "[job_engine][regressions]") {
+    SECTION("B1: sql_transform rejects unsafe target identifiers") {
+        JobEngine engine(JobEngine::Options{.enabled = false});
+        JobConfig bad;
+        bad.id = "bad_tf";
+        bad.runner = "sql_transform";
+        bad.params = {{"sql", "SELECT 1"}, {"target_schema", "marts; DROP TABLE x"}, {"target_table", "t"}};
+        REQUIRE_THROWS_AS(engine.upsertJob(bad), std::invalid_argument);
+        bad.params = {{"sql", "SELECT 1"}, {"target_schema", "marts"}, {"target_table", "t\"evil"}};
+        REQUIRE_THROWS_AS(engine.upsertJob(bad), std::invalid_argument);
+    }
+
+    SECTION("B2: coalesced follow-up is not runnable before Phase 2 SQL tx commits") {
+        std::atomic<bool> block_persist{false};
+        std::atomic<bool> persist_entered{false};
+        std::atomic<bool> allow_persist{false};
+        std::atomic<bool> throw_persist{false};
+        std::atomic<int> run_count{0};
+        std::atomic<bool> release_first{false};
+
+        JobEngine::SqlExec sql = [&](const std::string& q, const std::vector<JobEngine::SqlParam>&) {
+            if (block_persist.load() && q.find("INSERT OR REPLACE INTO flapi_job_runs") != std::string::npos) {
+                persist_entered.store(true);
+                while (!allow_persist.load()) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                if (throw_persist.load()) {
+                    throw std::runtime_error("disk full");
+                }
+            }
+            return std::vector<JobEngine::SqlRow>{};
+        };
+
+        JobEngine engine(JobEngine::Options{.workers = 2, .tick_interval = std::chrono::milliseconds(20)}, sql);
+        engine.registerRunner("gate", std::make_shared<LambdaRunner>([&](JobContext&) {
+            const int n = ++run_count;
+            if (n == 1) {
+                while (!release_first.load()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            return JobOutcome{.ok = true, .rows_affected = n, .summary_json = std::string(70000, 'a'), .error_message = ""};
+        }));
+        engine.start();
+
+        JobConfig cfg;
+        cfg.id = "coal_tx";
+        cfg.runner = "gate";
+        cfg.concurrency_policy = ConcurrencyPolicy::Coalesce;
+        engine.upsertJob(cfg);
+
+        auto r1 = engine.triggerJob("coal_tx", TriggerKind::Manual, "u1");
+        REQUIRE(waitForStatus(engine, r1.run_id, JobRunStatus::Running));
+
+        // Block Phase 2 of follow-up trigger, finish r1 during Phase 2, then fail Phase 2.
+        block_persist.store(true);
+        throw_persist.store(true);
+        std::thread t2([&] {
+            auto r2 = engine.triggerJob("coal_tx", TriggerKind::Manual, "u2");
+            REQUIRE(r2.outcome == JobTriggerOutcome::PersistenceFailed);
+        });
+        while (!persist_entered.load()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        release_first.store(true);
+        REQUIRE(waitForStatus(engine, r1.run_id, JobRunStatus::Succeeded));
+        // Oversized summary_json replaced with valid bounded JSON (M11).
+        REQUIRE(engine.getRun(r1.run_id)->summary_json == "{\"truncated\":true}");
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        REQUIRE(run_count.load() == 1);  // unpersisted follow-up never ran!
+        allow_persist.store(true);
+        t2.join();
+        REQUIRE_FALSE(engine.hasActiveRuns("coal_tx"));
+        REQUIRE(engine.stop());
+    }
+
+    SECTION("B3 + M3: cancelling a backing-off retry promotes its coalesced follow-up; removeJob cancels delayed") {
+        JobEngine engine(JobEngine::Options{.workers = 1, .tick_interval = std::chrono::milliseconds(20)});
+        std::atomic<int> calls{0};
+        engine.registerRunner("fail_once_then_ok", std::make_shared<LambdaRunner>([&](JobContext&) {
+            const int n = ++calls;
+            if (n == 1) {
+                return JobOutcome{.ok = false, .rows_affected = std::nullopt, .summary_json = "", .error_message = "fail"};
+            }
+            return JobOutcome{.ok = true, .rows_affected = n, .summary_json = "{}", .error_message = ""};
+        }));
+        engine.start();
+
+        JobConfig cfg;
+        cfg.id = "b3_job";
+        cfg.runner = "fail_once_then_ok";
+        cfg.concurrency_policy = ConcurrencyPolicy::Coalesce;
+        cfg.max_retries = 2;
+        cfg.retry_backoff_s = 30;
+        engine.upsertJob(cfg);
+
+        auto r1 = engine.triggerJob("b3_job", TriggerKind::Manual, "ops");
+        const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (std::chrono::steady_clock::now() < dl) {
+            if (auto r = engine.getRun(r1.run_id); r && r->attempt == 2 && r->next_attempt_at_ms > 0) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        auto r2 = engine.triggerJob("b3_job", TriggerKind::Manual, "ops2");
+        REQUIRE(r2.outcome == JobTriggerOutcome::Coalesced);
+        REQUIRE(r2.run_id != r1.run_id);
+        REQUIRE(engine.cancelRun(r1.run_id));
+        REQUIRE(waitForStatus(engine, r1.run_id, JobRunStatus::Cancelled));
+        REQUIRE(waitForStatus(engine, r2.run_id, JobRunStatus::Succeeded));
+
+        // M3: removeJob(id, true) marks delayed retry Cancelled.
+        calls.store(0);
+        auto r3 = engine.triggerJob("b3_job", TriggerKind::Manual, "ops3");
+        const auto dl2 = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (std::chrono::steady_clock::now() < dl2) {
+            if (auto r = engine.getRun(r3.run_id); r && r->attempt == 2 && r->next_attempt_at_ms > 0) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        REQUIRE(engine.removeJob("b3_job", true));
+        REQUIRE(waitForStatus(engine, r3.run_id, JobRunStatus::Cancelled));
+        REQUIRE_FALSE(engine.hasActiveRuns("b3_job"));
+        REQUIRE(engine.stop());
+    }
+
+    SECTION("M2: ConcurrencyPolicy::Queue never runs same job concurrently across multiple workers") {
+        JobEngine engine(JobEngine::Options{.workers = 4, .queue_depth = 8, .tick_interval = std::chrono::milliseconds(20)});
+        std::atomic<int> concurrent{0};
+        std::atomic<int> max_concurrent{0};
+        engine.registerRunner("serial", std::make_shared<LambdaRunner>([&](JobContext&) {
+            const int cur = ++concurrent;
+            int prev = max_concurrent.load();
+            while (cur > prev && !max_concurrent.compare_exchange_weak(prev, cur)) {}
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            --concurrent;
+            return JobOutcome{.ok = true, .rows_affected = 1, .summary_json = "{}", .error_message = ""};
+        }));
+        engine.start();
+
+        JobConfig cfg;
+        cfg.id = "q_serial";
+        cfg.runner = "serial";
+        cfg.concurrency_policy = ConcurrencyPolicy::Queue;
+        engine.upsertJob(cfg);
+
+        auto r1 = engine.triggerJob("q_serial", TriggerKind::Manual, "u1");
+        auto r2 = engine.triggerJob("q_serial", TriggerKind::Manual, "u2");
+        auto r3 = engine.triggerJob("q_serial", TriggerKind::Manual, "u3");
+        REQUIRE(waitForStatus(engine, r1.run_id, JobRunStatus::Succeeded));
+        REQUIRE(waitForStatus(engine, r2.run_id, JobRunStatus::Succeeded));
+        REQUIRE(waitForStatus(engine, r3.run_id, JobRunStatus::Succeeded));
+        REQUIRE(max_concurrent.load() == 1);
+        REQUIRE(engine.stop());
+    }
+
+    SECTION("M6: recovery loads newest runs AND unexpired idempotency-pinned runs") {
+        TempDirectory temp("job_m6");
+        const std::string db_path = (temp.fsPath() / "m6.duckdb").string();
+        DuckDbJobStore store(db_path);
+        // Initialize schema via temporary engine.
+        {
+            JobEngine init(JobEngine::Options{.max_history_runs = 10}, store.callback());
+            init.stop();
+        }
+        const std::int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        std::chrono::system_clock::now().time_since_epoch())
+                                        .count();
+        for (int i = 0; i < 15; ++i) {
+            store.exec(
+                "INSERT INTO flapi_job_runs VALUES (?,?, 'noop','', 'manual','ops','','','',0,'succeeded',1,?,0,?,0,0,NULL,'','')",
+                {"jrun_" + std::to_string(i), "j1", std::to_string(1000 + i), std::to_string(1000 + i)});
+        }
+        store.exec(
+            "INSERT INTO flapi_job_idempotency VALUES ('j1','ops','pinned','fp','jrun_0',?,?)",
+            {std::to_string(now_ms), std::to_string(now_ms + 60000)});
+
+        JobEngine recovered(JobEngine::Options{.max_history_runs = 10}, store.callback());
+        REQUIRE(recovered.getRun("jrun_14").has_value());  // newest kept!
+        REQUIRE(recovered.getRun("jrun_0").has_value());   // pinned kept!
+        REQUIRE(recovered.stop());
+    }
+}

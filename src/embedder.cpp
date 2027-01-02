@@ -143,45 +143,53 @@ void Embedder::Impl::build(duckdb::DuckDB& db, const Options& options) {
         } catch (const std::exception& e) {
             throw std::runtime_error("Error while setting up the server, Details: " + std::string(e.what()));
         }
+        // Build JobEngine inside the rollback guard so invalid initial_jobs or
+        // runner registration errors cleanly detach catalogs via database->reset().
+        job_engine = std::make_shared<JobEngine>(
+            options.job_engine_options,
+            options.job_store_sql_exec,
+            config,
+            database,
+            database->getCacheManager(),
+            options.sql_transform_executor,
+            options.job_pre_attempt_guard);
+        for (const auto& [type, runner] : options.job_runners) {
+            job_engine->registerRunner(type, runner);
+        }
+        for (const auto& job_cfg : options.initial_jobs) {
+            job_engine->upsertJob(job_cfg);
+        }
+        if (auto cache_manager = database->getCacheManager()) {
+            std::weak_ptr<JobEngine> weak_engine = job_engine;
+            cache_manager->setRefreshCompletedCallback(
+                [weak_engine](const std::string& catalog,
+                              const std::string& schema,
+                              const std::string& table,
+                              bool /*full*/,
+                              std::optional<std::int64_t> /*rows_affected*/,
+                              const std::string& chain_id,
+                              int chain_depth) {
+                    if (auto je = weak_engine.lock()) {
+                        je->notifyDataEvent(catalog + "." + schema + "." + table,
+                                            "cache_refreshed",
+                                            chain_id,
+                                            chain_depth + 1);
+                    }
+                });
+        }
     } catch (...) {
         // The host keeps its instance: take back what flAPI attached to it. reset()
         // also drops the CacheManager, whose back-reference keeps the manager alive.
+        if (auto cache_manager = database->getCacheManager()) {
+            cache_manager->setRefreshCompletedCallback(nullptr);
+        }
+        if (job_engine) {
+            job_engine->stop();
+            job_engine.reset();
+        }
         server.reset();
         database->reset();
         throw;
-    }
-    // Build JobEngine before serving, wire host runners/initial jobs and cache completion hook.
-    job_engine = std::make_shared<JobEngine>(
-        options.job_engine_options,
-        options.job_store_sql_exec,
-        config,
-        database,
-        database->getCacheManager(),
-        options.sql_transform_executor,
-        options.job_pre_attempt_guard);
-    for (const auto& [type, runner] : options.job_runners) {
-        job_engine->registerRunner(type, runner);
-    }
-    for (const auto& job_cfg : options.initial_jobs) {
-        job_engine->upsertJob(job_cfg);
-    }
-    if (auto cache_manager = database->getCacheManager()) {
-        std::weak_ptr<JobEngine> weak_engine = job_engine;
-        cache_manager->setRefreshCompletedCallback(
-            [weak_engine](const std::string& catalog,
-                          const std::string& schema,
-                          const std::string& table,
-                          bool /*full*/,
-                          std::optional<std::int64_t> /*rows_affected*/,
-                          const std::string& chain_id,
-                          int chain_depth) {
-                if (auto je = weak_engine.lock()) {
-                    je->notifyDataEvent(catalog + "." + schema + "." + table,
-                                        "cache_refreshed",
-                                        chain_id,
-                                        chain_depth + 1);
-                }
-            });
     }
     config_manager = config;
     db_manager = database;
@@ -246,11 +254,14 @@ Embedder::~Embedder() {
     // the shared DuckDB instance.
     if (all_joined) {
         impl_->db_manager->reset();
+        impl_.reset();
+        g_embedder_live.store(false);
     } else {
+        // Keep g_embedder_live set while detached job worker(s) may still touch
+        // the shared DuckDB instance / process-wide flAPI state.
         CROW_LOG_ERROR << "Embedder: JobEngine worker(s) overran shutdown_timeout; skipping db_manager->reset()";
+        impl_.reset();
     }
-    impl_.reset();
-    g_embedder_live.store(false);
 }
 
 void Embedder::serve() {

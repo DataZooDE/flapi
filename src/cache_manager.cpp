@@ -922,6 +922,9 @@ void CacheManager::refreshDuckLakeCacheImpl(std::shared_ptr<ConfigManager> confi
                     }
                 }
             } clear_guard{options.set_interrupt};
+            if (options.cancelled && options.cancelled->load()) {
+                throw std::runtime_error("cache refresh cancelled");
+            }
             details.rows_affected = db_adapter_->executePopulateScript(rendered, target, options.full);
             if (rows_affected_out) {
                 *rows_affected_out = details.rows_affected;
@@ -3010,6 +3013,10 @@ CacheManager::CompactionResult CacheManager::triggerCompaction(std::shared_ptr<C
             }
         }
     } clear_guard{cancel.set_interrupt};
+    if (cancel.cancelled && cancel.cancelled->load()) {
+        return CompactionResult{.status = "cancelled", .files_rewritten = std::nullopt, .duration_ms = 0,
+                                .message = "compaction cancelled before start"};
+    }
     auto res = performCompaction(std::move(config_manager), schema, table);
     if (cancel.cancelled && cancel.cancelled->load()) {
         res.status = "cancelled";

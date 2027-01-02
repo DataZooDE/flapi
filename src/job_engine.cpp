@@ -3,6 +3,7 @@
 #include "cache_manager.hpp"
 #include "config_manager.hpp"
 #include "database_manager.hpp"
+#include "query_executor.hpp"
 
 #include <algorithm>
 #include <array>
@@ -52,11 +53,40 @@ std::string trimAscii(const std::string& s) {
     return s.substr(b, e - b);
 }
 
-std::string clampBytes(const std::string& s, std::size_t limit) {
+std::string clampUtf8Bytes(const std::string& s, std::size_t limit) {
     if (s.size() <= limit) {
         return s;
     }
-    return s.substr(0, limit);
+    std::size_t end = limit;
+    // Never split a multi-byte UTF-8 character (continuation bytes are 10xxxxxx).
+    while (end > 0 && (static_cast<unsigned char>(s[end]) & 0xC0u) == 0x80u) {
+        --end;
+    }
+    return s.substr(0, end);
+}
+
+std::string clampSummaryJson(const std::string& s, std::size_t limit) {
+    if (s.size() <= limit) {
+        return s;
+    }
+    return "{\"truncated\":true}";
+}
+
+bool isSafeSqlIdentifier(const std::string& s) {
+    static const std::regex kIdentRe("^[A-Za-z_][A-Za-z0-9_]*$");
+    return !s.empty() && s.size() <= 128 && std::regex_match(s, kIdentRe);
+}
+
+std::string quoteSqlIdentifier(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 2);
+    out.push_back('"');
+    for (char c : s) {
+        if (c == '"') out.push_back('"');
+        out.push_back(c);
+    }
+    out.push_back('"');
+    return out;
 }
 
 std::int64_t nowWallMs() {
@@ -220,9 +250,16 @@ bool parseCronField(const std::string& field,
             if (error_out) *error_out = "cron value out of range: " + item;
             return false;
         }
+        const int max_span = max_val - min_val + 1;
+        if (step > max_span) {
+            step = max_span;
+        }
         for (int v = start; v <= end; v += step) {
             const int bit = (is_dow && v == 7) ? 0 : v;
             mask |= (std::uint64_t{1} << bit);
+            if (end - v < step) {
+                break;
+            }
         }
         if (comma == std::string::npos) {
             break;
@@ -375,7 +412,9 @@ struct AttemptControl {
         }
         bool run_now = false;
         {
-            std::lock_guard<std::mutex> lock(mu);
+            std::unique_lock<std::mutex> lock(mu);
+            // Wait for any in-flight invocation of a prior hook before replacing it.
+            cv.wait(lock, [this] { return active_interrupts == 0; });
             if (cancelled.load()) {
                 run_now = true;
                 ++active_interrupts;
@@ -427,6 +466,9 @@ struct AttemptControl {
 struct RunEntry {
     JobRunRecord record;
     std::shared_ptr<const JobConfig> snapshot;
+    std::uint64_t state_seq = 0;
+    std::uint64_t persisted_seq = 0;
+    std::mutex persist_seq_mu;
     bool explicitly_cancelled = false;
     bool is_coalesced_followup = false;
     std::shared_ptr<AttemptControl> attempt_ctrl;
@@ -507,6 +549,12 @@ public:
         req.set_interrupt = ctx.set_interrupt;
         const auto res = cache_mgr_->triggerCacheRefresh(cm_, schema, table, req);
         JobOutcome out;
+        if (res.in_progress) {
+            out.ok = true;
+            out.rows_affected = std::nullopt;
+            out.summary_json = "{\"status\":\"in_progress\",\"skipped\":true}";
+            return out;
+        }
         out.ok = res.ok;
         out.rows_affected = res.rows_affected;
         if (!res.ok) {
@@ -561,8 +609,12 @@ class SqlTransformJobRunner : public IJobRunner {
 public:
     SqlTransformJobRunner(std::shared_ptr<ConfigManager> cm,
                           std::shared_ptr<DatabaseManager> db_mgr,
+                          std::shared_ptr<CacheManager> cache_mgr,
                           SqlTransformExecutor executor)
-        : cm_(std::move(cm)), db_mgr_(std::move(db_mgr)), executor_(std::move(executor)) {}
+        : cm_(std::move(cm)),
+          db_mgr_(std::move(db_mgr)),
+          cache_mgr_(std::move(cache_mgr)),
+          executor_(std::move(executor)) {}
 
     JobOutcome run(JobContext& ctx) override {
         auto get_param = [&](const char* k) -> std::string {
@@ -580,6 +632,11 @@ public:
             return {false, std::nullopt, "",
                     "sql_transform requires params 'sql', 'target_schema', and 'target_table'"};
         }
+        if (!isSafeSqlIdentifier(target_schema) || !isSafeSqlIdentifier(target_table) ||
+            (!target_catalog.empty() && !isSafeSqlIdentifier(target_catalog))) {
+            return {false, std::nullopt, "",
+                    "sql_transform target identifiers must match ^[A-Za-z_][A-Za-z0-9_]*$"};
+        }
         const auto stmts = DatabaseManager::SplitStatements(sql);
         if (stmts.size() != 1) {
             return {false, std::nullopt, "", "sql_transform requires a single SQL SELECT statement"};
@@ -596,9 +653,29 @@ public:
                     "sql_transform requires a host SqlTransformExecutor or DatabaseManager"};
         } else {
             try {
-                const std::string qualified =
-                    (target_catalog.empty() ? "" : target_catalog + ".") + target_schema + "." + target_table;
-                const std::string script = "CREATE OR REPLACE TABLE " + qualified + " AS (" + stmts[0] + ")";
+                std::optional<CacheManager::CatalogWriteLock> cat_lock;
+                if (cache_mgr_) {
+                    cat_lock.emplace(cache_mgr_->lockCatalogWrites());
+                }
+                const auto tid = std::this_thread::get_id();
+                if (ctx.set_interrupt) {
+                    ctx.set_interrupt([tid]() { interruptActiveExecutor(tid); });
+                }
+                struct InterruptClearGuard {
+                    const std::function<void(std::function<void()>)>& set_interrupt;
+                    ~InterruptClearGuard() {
+                        if (set_interrupt) set_interrupt(nullptr);
+                    }
+                } clear_guard{ctx.set_interrupt};
+                if (ctx.cancelled.load()) {
+                    return {false, std::nullopt, "", "sql_transform cancelled before start"};
+                }
+                const std::string qualified_quoted =
+                    (target_catalog.empty() ? "" : quoteSqlIdentifier(target_catalog) + ".") +
+                    quoteSqlIdentifier(target_schema) + "." + quoteSqlIdentifier(target_table);
+                // Trailing newline prevents a '--' line comment in SQL from swallowing ')'.
+                const std::string script =
+                    "CREATE OR REPLACE TABLE " + qualified_quoted + " AS (\n" + stmts[0] + "\n)";
                 const auto rows = db_mgr_->executeDuckLakeScript(script);
                 out = {true, rows, "{\"status\":\"succeeded\"}", ""};
             } catch (const std::exception& e) {
@@ -616,6 +693,7 @@ public:
 private:
     std::shared_ptr<ConfigManager> cm_;
     std::shared_ptr<DatabaseManager> db_mgr_;
+    std::shared_ptr<CacheManager> cache_mgr_;
     SqlTransformExecutor executor_;
 };
 
@@ -848,6 +926,7 @@ struct JobEngine::Impl : std::enable_shared_from_this<JobEngine::Impl> {
     bool started = false;
     bool admission_closed = false;
     bool stopping = false;
+    bool stop_completed = false;
     bool all_threads_joined = true;
     int running_threads = 0;
 
@@ -906,7 +985,7 @@ struct JobEngine::Impl : std::enable_shared_from_this<JobEngine::Impl> {
         runners["cache_refresh"] = std::make_shared<CacheRefreshJobRunner>(config_manager, cache_manager);
         runners["compaction"] = std::make_shared<CompactionJobRunner>(config_manager, cache_manager);
         runners["sql_transform"] =
-            std::make_shared<SqlTransformJobRunner>(config_manager, db_manager, sql_transform_executor);
+            std::make_shared<SqlTransformJobRunner>(config_manager, db_manager, cache_manager, sql_transform_executor);
 
         initAndRecoverStore();
     }
@@ -1005,8 +1084,11 @@ struct JobEngine::Impl : std::enable_shared_from_this<JobEngine::Impl> {
                 "idempotency_key, request_fingerprint, chain_id, chain_depth, status, attempt, "
                 "created_at_ms, started_at_ms, finished_at_ms, next_attempt_at_ms, duration_ms, "
                 "rows_affected, summary_json, error_message "
-                "FROM flapi_job_runs ORDER BY created_at_ms ASC LIMIT ?",
-                {std::to_string(options.max_history_runs)});
+                "FROM flapi_job_runs "
+                "WHERE run_id IN (SELECT run_id FROM flapi_job_runs ORDER BY created_at_ms DESC LIMIT ?) "
+                "   OR run_id IN (SELECT run_id FROM flapi_job_idempotency WHERE expires_at_ms >= ?) "
+                "ORDER BY created_at_ms ASC",
+                {std::to_string(options.max_history_runs), now_s});
 
             step_rows = sql_exec(
                 "SELECT run_id, step_index, step_name, status, started_at_ms, finished_at_ms, log_text "
@@ -1142,8 +1224,8 @@ struct JobEngine::Impl : std::enable_shared_from_this<JobEngine::Impl> {
         params.push_back(std::to_string(r.next_attempt_at_ms));
         params.push_back(std::to_string(r.duration_ms));
         params.push_back(r.rows_affected ? SqlParam(std::to_string(*r.rows_affected)) : SqlParam(std::nullopt));
-        params.push_back(clampBytes(r.summary_json, kMaxSummaryBytes));
-        params.push_back(clampBytes(r.error_message, kMaxErrorBytes));
+        params.push_back(clampSummaryJson(r.summary_json, kMaxSummaryBytes));
+        params.push_back(clampUtf8Bytes(r.error_message, kMaxErrorBytes));
         sql_exec(
             "INSERT OR REPLACE INTO flapi_job_runs ("
             "run_id, job_id, runner, definition_sha256, trigger_kind, triggered_by, "
@@ -1206,6 +1288,23 @@ struct JobEngine::Impl : std::enable_shared_from_this<JobEngine::Impl> {
     void persistRunBestEffort(const JobRunRecord& r) {
         try {
             persistRun(r);
+        } catch (...) {
+        }
+    }
+
+    // Never lets an older snapshot (e.g. delayed retry Queued) overwrite a newer
+    // state (e.g. concurrent cancelRun() Cancelled) in the durable store.
+    void persistRunOrderedBestEffort(const std::shared_ptr<RunEntry>& entry,
+                                     const JobRunRecord& snapshot,
+                                     std::uint64_t seq) {
+        if (!sql_exec || !entry) return;
+        std::lock_guard<std::mutex> seq_lock(entry->persist_seq_mu);
+        if (seq < entry->persisted_seq) {
+            return;
+        }
+        try {
+            persistRun(snapshot);
+            entry->persisted_seq = seq;
         } catch (...) {
         }
     }
@@ -1328,6 +1427,24 @@ struct JobEngine::Impl : std::enable_shared_from_this<JobEngine::Impl> {
         }
         if (cfg.retry_backoff_s < 1 || cfg.retry_backoff_s > 300) {
             throw std::invalid_argument("job '" + cfg.id + "' retry_backoff_s must be in [1, 300]");
+        }
+        if (cfg.runner == "sql_transform") {
+            auto get_p = [&](const char* k) -> std::string {
+                const auto it = cfg.params.find(k);
+                return it == cfg.params.end() ? std::string() : trimAscii(it->second);
+            };
+            const std::string tcat = get_p("target_catalog");
+            const std::string tsch = get_p("target_schema");
+            const std::string ttbl = get_p("target_table");
+            if (!tcat.empty() && !isSafeSqlIdentifier(tcat)) {
+                throw std::invalid_argument("job '" + cfg.id + "' invalid target_catalog identifier");
+            }
+            if (!tsch.empty() && !isSafeSqlIdentifier(tsch)) {
+                throw std::invalid_argument("job '" + cfg.id + "' invalid target_schema identifier");
+            }
+            if (!ttbl.empty() && !isSafeSqlIdentifier(ttbl)) {
+                throw std::invalid_argument("job '" + cfg.id + "' invalid target_table identifier");
+            }
         }
         const auto self_out = selfOutputTable(cfg);
         for (const auto& t : cfg.triggers) {
@@ -1524,10 +1641,8 @@ struct JobEngine::Impl : std::enable_shared_from_this<JobEngine::Impl> {
                 entry->record.created_at_ms = now_ms;
                 job_reserving.insert(job_id);
                 ++pending_reservations;
-                if (is_coalesce_new) {
-                    coalesced_next_by_job[job_id] = entry->record.run_id;
-                    runs[entry->record.run_id] = entry;
-                }
+                // Keep entry private until Phase 3 commit so promoteCoalesced() can
+                // never execute an unpersisted run during Phase 2.
                 if (idem_key_opt) {
                     idem_entry = IdempotencyEntry{request_fingerprint,
                                                   entry->record.run_id,
@@ -1538,6 +1653,8 @@ struct JobEngine::Impl : std::enable_shared_from_this<JobEngine::Impl> {
         }
 
         // Phase 2: persist run + idempotency in a single SQL transaction outside mu_.
+        std::string persist_err;
+        bool persist_failed = false;
         try {
             if (is_coalesce_merge) {
                 if (idem_key_opt) {
@@ -1550,6 +1667,14 @@ struct JobEngine::Impl : std::enable_shared_from_this<JobEngine::Impl> {
                                    now_ms);
             }
         } catch (const std::exception& e) {
+            persist_failed = true;
+            persist_err = e.what();
+        } catch (...) {
+            persist_failed = true;
+            persist_err = "unknown persistence error";
+        }
+
+        if (persist_failed) {
             {
                 std::lock_guard<std::mutex> lock(mu);
                 job_reserving.erase(job_id);
@@ -1557,24 +1682,19 @@ struct JobEngine::Impl : std::enable_shared_from_this<JobEngine::Impl> {
                 if (idem_key_opt) {
                     pending_idempotency.erase(*idem_key_opt);
                 }
-                if (!is_coalesce_merge && is_coalesce_new) {
-                    auto cit = coalesced_next_by_job.find(job_id);
-                    if (cit != coalesced_next_by_job.end() && cit->second == entry->record.run_id) {
-                        coalesced_next_by_job.erase(cit);
-                    }
-                    runs.erase(entry->record.run_id);
-                }
             }
             admission_cv.notify_all();
             return {JobTriggerOutcome::PersistenceFailed,
                     "",
                     JobRunStatus::Skipped,
-                    std::string("failed to persist job run: ") + e.what()};
+                    "failed to persist job run: " + persist_err};
         }
 
         // Phase 3: commit under mu_.
         bool cancelled_on_stop = false;
+        bool enqueued_directly = false;
         JobRunRecord cancelled_record;
+        std::uint64_t cancelled_seq = 0;
         {
             std::lock_guard<std::mutex> lock(mu);
             job_reserving.erase(job_id);
@@ -1594,33 +1714,43 @@ struct JobEngine::Impl : std::enable_shared_from_this<JobEngine::Impl> {
                 entry->record.status = JobRunStatus::Cancelled;
                 entry->record.finished_at_ms = nowWallMs();
                 entry->record.error_message = "job engine stopping";
+                cancelled_seq = ++entry->state_seq;
                 cancelled_record = entry->record;
                 cancelled_on_stop = true;
                 runs[entry->record.run_id] = entry;
                 run_order.push_back(entry->record.run_id);
-                if (is_coalesce_new) {
-                    auto cit = coalesced_next_by_job.find(job_id);
-                    if (cit != coalesced_next_by_job.end() && cit->second == entry->record.run_id) {
-                        coalesced_next_by_job.erase(cit);
-                    }
-                }
             } else {
                 runs[entry->record.run_id] = entry;
                 run_order.push_back(entry->record.run_id);
-                if (!is_coalesce_new) {
+                bool has_active_or_retry = (active_by_job[job_id] > 0);
+                if (!has_active_or_retry) {
+                    for (const auto& dr : delayed_retries) {
+                        const auto rit = runs.find(dr.run_id);
+                        if (rit != runs.end() && rit->second->record.job_id == job_id) {
+                            has_active_or_retry = true;
+                            break;
+                        }
+                    }
+                }
+                if (is_coalesce_new && has_active_or_retry) {
+                    coalesced_next_by_job[job_id] = entry->record.run_id;
+                } else {
                     ++pending_by_job[job_id];
                     queue.push_back(entry->record.run_id);
+                    enqueued_directly = true;
                 }
             }
         }
         admission_cv.notify_all();
 
         if (cancelled_on_stop) {
-            persistRunBestEffort(cancelled_record);
+            persistRunOrderedBestEffort(entry, cancelled_record, cancelled_seq);
             return {JobTriggerOutcome::RejectedStopping, "", JobRunStatus::Cancelled, "job engine stopping"};
         }
+        if (enqueued_directly) {
+            worker_cv.notify_all();
+        }
         if (!is_coalesce_new) {
-            worker_cv.notify_one();
             return {JobTriggerOutcome::Accepted, entry->record.run_id, JobRunStatus::Queued, "accepted"};
         }
         return {JobTriggerOutcome::Coalesced, entry->record.run_id, JobRunStatus::Queued,
@@ -1638,15 +1768,32 @@ struct JobEngine::Impl : std::enable_shared_from_this<JobEngine::Impl> {
             bool skip_as_cancelled = false;
             std::string missing_runner_error;
             JobRunRecord snapshot_record;
+            std::uint64_t snapshot_seq = 0;
 
             {
                 std::unique_lock<std::mutex> lock(mu);
-                worker_cv.wait(lock, [this] { return stopping || !queue.empty(); });
-                if (stopping && queue.empty()) {
-                    return;
+                auto findRunnable = [this]() -> std::optional<std::size_t> {
+                    for (std::size_t i = 0; i < queue.size(); ++i) {
+                        const auto rit = runs.find(queue[i]);
+                        if (rit == runs.end()) return i;
+                        const auto& jid = rit->second->record.job_id;
+                        if (stopping || rit->second->explicitly_cancelled || active_by_job[jid] == 0) {
+                            return i;
+                        }
+                    }
+                    return std::nullopt;
+                };
+                worker_cv.wait(lock, [this, &findRunnable] {
+                    return stopping || findRunnable().has_value();
+                });
+                const auto idx_opt = findRunnable();
+                if (!idx_opt) {
+                    if (stopping) return;
+                    continue;
                 }
-                const std::string rid = queue.front();
-                queue.pop_front();
+                const auto qit = queue.begin() + static_cast<std::ptrdiff_t>(*idx_opt);
+                const std::string rid = *qit;
+                queue.erase(qit);
                 auto rit = runs.find(rid);
                 if (rit == runs.end()) {
                     continue;
@@ -1659,6 +1806,7 @@ struct JobEngine::Impl : std::enable_shared_from_this<JobEngine::Impl> {
                     entry->record.status = JobRunStatus::Cancelled;
                     entry->record.finished_at_ms = nowWallMs();
                     entry->record.error_message = stopping ? "job engine stopped" : "cancelled before start";
+                    snapshot_seq = ++entry->state_seq;
                     snapshot_record = entry->record;
                     skip_as_cancelled = true;
                 } else {
@@ -1668,6 +1816,7 @@ struct JobEngine::Impl : std::enable_shared_from_this<JobEngine::Impl> {
                         entry->record.status = JobRunStatus::Failed;
                         entry->record.finished_at_ms = nowWallMs();
                         entry->record.error_message = missing_runner_error;
+                        snapshot_seq = ++entry->state_seq;
                         snapshot_record = entry->record;
                     } else {
                         runner = runner_it->second;
@@ -1691,18 +1840,20 @@ struct JobEngine::Impl : std::enable_shared_from_this<JobEngine::Impl> {
                         step.started_at_ms = started_ms;
                         entry->steps.push_back(std::move(step));
                         ++active_by_job[entry->record.job_id];
+                        snapshot_seq = ++entry->state_seq;
                         snapshot_record = entry->record;
                     }
                 }
             }
 
             if (skip_as_cancelled || !missing_runner_error.empty()) {
-                persistRunBestEffort(snapshot_record);
+                persistRunOrderedBestEffort(entry, snapshot_record, snapshot_seq);
                 promoteCoalesced(entry->record.job_id);
+                worker_cv.notify_all();
                 continue;
             }
 
-            persistRunBestEffort(snapshot_record);
+            persistRunOrderedBestEffort(entry, snapshot_record, snapshot_seq);
             JobStepLog initial_step;
             {
                 std::lock_guard<std::mutex> lock(mu);
@@ -1710,10 +1861,10 @@ struct JobEngine::Impl : std::enable_shared_from_this<JobEngine::Impl> {
             }
             persistStepBestEffort(initial_step);
 
-            std::atomic<std::int64_t> last_flush_ms{nowWallMs()};
-            std::atomic<std::size_t> bytes_since_flush{0};
+            auto last_flush_ms = std::make_shared<std::atomic<std::int64_t>>(nowWallMs());
+            auto bytes_since_flush = std::make_shared<std::atomic<std::size_t>>(0);
 
-            auto append_log = [this, entry, step_index, &last_flush_ms, &bytes_since_flush](
+            auto append_log = [this, entry, step_index, last_flush_ms, bytes_since_flush](
                                   const std::string& /*s_name*/, const std::string& line) {
                 std::optional<JobStepLog> flush_copy;
                 {
@@ -1727,8 +1878,9 @@ struct JobEngine::Impl : std::enable_shared_from_this<JobEngine::Impl> {
                                                     ? (options.max_log_bytes_per_run - entry->total_log_bytes)
                                                     : 0;
                         if (rem > 0) {
-                            step.log_text.append(chunk, 0, rem);
-                            entry->total_log_bytes += rem;
+                            const std::string safe_prefix = clampUtf8Bytes(chunk, rem);
+                            step.log_text.append(safe_prefix);
+                            entry->total_log_bytes += safe_prefix.size();
                         }
                         step.log_text.append("\n[truncated]");
                         entry->log_truncated = true;
@@ -1736,12 +1888,12 @@ struct JobEngine::Impl : std::enable_shared_from_this<JobEngine::Impl> {
                     } else {
                         step.log_text.append(chunk);
                         entry->total_log_bytes += chunk.size();
-                        bytes_since_flush.fetch_add(chunk.size());
+                        bytes_since_flush->fetch_add(chunk.size());
                         const std::int64_t now = nowWallMs();
-                        if (bytes_since_flush.load() >= kFlushLogBytesThreshold ||
-                            now - last_flush_ms.load() >= kFlushLogInterval.count()) {
-                            last_flush_ms.store(now);
-                            bytes_since_flush.store(0);
+                        if (bytes_since_flush->load() >= kFlushLogBytesThreshold ||
+                            now - last_flush_ms->load() >= kFlushLogInterval.count()) {
+                            last_flush_ms->store(now);
+                            bytes_since_flush->store(0);
                             flush_copy = step;
                         }
                     }
@@ -1805,6 +1957,7 @@ struct JobEngine::Impl : std::enable_shared_from_this<JobEngine::Impl> {
             bool should_retry = false;
             bool should_prune = false;
             JobRunRecord final_record;
+            std::uint64_t final_seq = 0;
             JobStepLog final_step;
             std::string job_id = entry->record.job_id;
             {
@@ -1838,9 +1991,9 @@ struct JobEngine::Impl : std::enable_shared_from_this<JobEngine::Impl> {
                     }
                 } else if (!outcome.ok) {
                     step.status = "failed";
-                    entry->record.error_message = clampBytes(outcome.error_message, kMaxErrorBytes);
+                    entry->record.error_message = clampUtf8Bytes(outcome.error_message, kMaxErrorBytes);
                     entry->record.rows_affected = outcome.rows_affected;
-                    entry->record.summary_json = clampBytes(outcome.summary_json, kMaxSummaryBytes);
+                    entry->record.summary_json = clampSummaryJson(outcome.summary_json, kMaxSummaryBytes);
                     if (entry->record.attempt <= entry->snapshot->max_retries && !stopping) {
                         should_retry = true;
                     } else {
@@ -1854,7 +2007,7 @@ struct JobEngine::Impl : std::enable_shared_from_this<JobEngine::Impl> {
                     entry->record.finished_at_ms = finished_ms;
                     entry->record.duration_ms = std::max<std::int64_t>(0, finished_ms - entry->record.started_at_ms);
                     entry->record.rows_affected = outcome.rows_affected;
-                    entry->record.summary_json = clampBytes(outcome.summary_json, kMaxSummaryBytes);
+                    entry->record.summary_json = clampSummaryJson(outcome.summary_json, kMaxSummaryBytes);
                     entry->record.error_message.clear();
                     step.status = "succeeded";
                 }
@@ -1877,12 +2030,13 @@ struct JobEngine::Impl : std::enable_shared_from_this<JobEngine::Impl> {
                     }
                     pruneMemoryLocked(finished_ms);
                 }
+                final_seq = ++entry->state_seq;
                 final_record = entry->record;
                 final_step = step;
             }
 
             persistStepBestEffort(final_step);
-            persistRunBestEffort(final_record);
+            persistRunOrderedBestEffort(entry, final_record, final_seq);
             if (should_prune && sql_exec) {
                 try {
                     std::lock_guard<std::mutex> lock(persist_mu);
@@ -1893,6 +2047,7 @@ struct JobEngine::Impl : std::enable_shared_from_this<JobEngine::Impl> {
             if (!should_retry) {
                 promoteCoalesced(job_id);
             }
+            worker_cv.notify_all();
         }
     }
 
@@ -1973,11 +2128,12 @@ struct JobEngine::Impl : std::enable_shared_from_this<JobEngine::Impl> {
                 std::string triggered_by;
                 std::string chain_id;
                 int chain_depth = 0;
+                std::size_t cron_trigger_index = 0;
+                std::int64_t cron_utc_min = -1;
             };
             std::vector<PendingTrigger> to_fire;
             std::vector<std::shared_ptr<AttemptControl>> to_timeout;
-            std::vector<JobRunRecord> promoted_retries;
-            std::vector<std::tuple<std::string, std::size_t, std::int64_t>> fired_cron_slots;
+            std::vector<std::tuple<std::shared_ptr<RunEntry>, JobRunRecord, std::uint64_t>> promoted_retries;
             bool woke_workers = false;
 
             {
@@ -2009,7 +2165,8 @@ struct JobEngine::Impl : std::enable_shared_from_this<JobEngine::Impl> {
                             rit->second->record.next_attempt_at_ms = 0;
                             ++pending_by_job[rit->second->record.job_id];
                             queue.push_back(it->run_id);
-                            promoted_retries.push_back(rit->second->record);
+                            const auto seq = ++rit->second->state_seq;
+                            promoted_retries.emplace_back(rit->second, rit->second->record, seq);
                             woke_workers = true;
                         }
                         it = delayed_retries.erase(it);
@@ -2051,15 +2208,19 @@ struct JobEngine::Impl : std::enable_shared_from_this<JobEngine::Impl> {
                                     // Backward wall-clock jump: never re-fire already-seen slot.
                                     continue;
                                 }
+                                const auto prev_seen = std::chrono::system_clock::time_point(
+                                    std::chrono::minutes(slot.last_seen_minute));
                                 slot.last_seen_minute = cur_min;
                                 if (slot.last_fired_minute == cur_min) {
                                     continue;
                                 }
-                                if (slot.schedule.matches(utc_now)) {
+                                // Misfire coalescing: fire at most ONCE if any scheduled minute in
+                                // (prev_seen, utc_now] matched (downtime or forward clock jump).
+                                const auto next_due = slot.schedule.nextFireAfter(prev_seen);
+                                if (next_due && *next_due <= utc_now) {
                                     slot.last_fired_minute = cur_min;
-                                    persisted_cron_minutes[{job_id, slot.trigger_index}] = cur_min;
-                                    fired_cron_slots.emplace_back(job_id, slot.trigger_index, cur_min);
-                                    to_fire.push_back({job_id, TriggerKind::Schedule, "scheduler", "", 0});
+                                    to_fire.push_back({job_id, TriggerKind::Schedule, "scheduler", "", 0,
+                                                       slot.trigger_index, cur_min});
                                 }
                             }
                         }
@@ -2067,12 +2228,8 @@ struct JobEngine::Impl : std::enable_shared_from_this<JobEngine::Impl> {
                 }
             }
 
-            for (const auto& [jid, tidx, utc_min] : fired_cron_slots) {
-                persistScheduleSlotBestEffort(jid, tidx, utc_min);
-            }
-
-            for (const auto& r : promoted_retries) {
-                persistRunBestEffort(r);
+            for (const auto& [entry, r, seq] : promoted_retries) {
+                persistRunOrderedBestEffort(entry, r, seq);
             }
             if (woke_workers) {
                 worker_cv.notify_all();
@@ -2081,7 +2238,16 @@ struct JobEngine::Impl : std::enable_shared_from_this<JobEngine::Impl> {
                 ctrl->triggerCancel(/*is_timeout=*/true);
             }
             for (const auto& pt : to_fire) {
-                triggerJobImpl(pt.job_id, pt.kind, pt.triggered_by, "", "", pt.chain_id, pt.chain_depth);
+                const auto res =
+                    triggerJobImpl(pt.job_id, pt.kind, pt.triggered_by, "", "", pt.chain_id, pt.chain_depth);
+                if (pt.cron_utc_min >= 0 &&
+                    (res.outcome == JobTriggerOutcome::Accepted || res.outcome == JobTriggerOutcome::Coalesced)) {
+                    {
+                        std::lock_guard<std::mutex> lock(mu);
+                        persisted_cron_minutes[{pt.job_id, pt.cron_trigger_index}] = pt.cron_utc_min;
+                    }
+                    persistScheduleSlotBestEffort(pt.job_id, pt.cron_trigger_index, pt.cron_utc_min);
+                }
             }
         }
     }
@@ -2143,13 +2309,15 @@ void JobEngine::closeAdmission() {
 }
 
 bool JobEngine::stop() {
+    const auto deadline = std::chrono::steady_clock::now() + impl_->options.shutdown_timeout;
     std::vector<std::shared_ptr<AttemptControl>> to_cancel;
     std::vector<std::thread> workers;
     std::thread sched;
-    std::vector<JobRunRecord> cancelled_pending;
+    std::vector<std::tuple<std::shared_ptr<RunEntry>, JobRunRecord, std::uint64_t>> cancelled_pending;
     {
-        std::lock_guard<std::mutex> lock(impl_->mu);
+        std::unique_lock<std::mutex> lock(impl_->mu);
         if (impl_->stopping) {
+            impl_->stop_cv.wait(lock, [this] { return impl_->stop_completed; });
             return impl_->all_threads_joined;
         }
         impl_->admission_closed = true;
@@ -2165,7 +2333,8 @@ bool JobEngine::stop() {
                     entry->record.finished_at_ms = nowWallMs();
                     entry->record.next_attempt_at_ms = 0;
                     entry->record.error_message = "job engine stopped";
-                    cancelled_pending.push_back(entry->record);
+                    const auto seq = ++entry->state_seq;
+                    cancelled_pending.emplace_back(entry, entry->record, seq);
                 }
             }
         }
@@ -2177,16 +2346,21 @@ bool JobEngine::stop() {
         workers = std::move(impl_->workers);
         sched = std::move(impl_->scheduler_thread);
     }
-    for (const auto& rec : cancelled_pending) {
-        impl_->persistRunBestEffort(rec);
-    }
-    for (auto& ctrl : to_cancel) {
-        ctrl->triggerCancel(/*is_timeout=*/false);
-    }
     impl_->worker_cv.notify_all();
     impl_->sched_cv.notify_all();
+    for (const auto& [entry, rec, seq] : cancelled_pending) {
+        impl_->persistRunOrderedBestEffort(entry, rec, seq);
+    }
+    // Fire interrupt hooks on a detached helper if any remain, without letting a
+    // wedged hook stall stop() beyond shutdown_timeout.
+    for (auto& ctrl : to_cancel) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            std::thread([ctrl]() { ctrl->triggerCancel(/*is_timeout=*/false); }).detach();
+        } else {
+            ctrl->triggerCancel(/*is_timeout=*/false);
+        }
+    }
 
-    const auto deadline = std::chrono::steady_clock::now() + impl_->options.shutdown_timeout;
     bool joined_all = false;
     {
         std::unique_lock<std::mutex> lock(impl_->mu);
@@ -2194,7 +2368,9 @@ bool JobEngine::stop() {
             return impl_->running_threads == 0;
         });
         impl_->all_threads_joined = joined_all;
+        impl_->stop_completed = true;
     }
+    impl_->stop_cv.notify_all();
     if (joined_all) {
         if (sched.joinable()) sched.join();
         for (auto& w : workers) {
@@ -2226,8 +2402,8 @@ bool JobEngine::hasRunner(const std::string& type) const {
 void JobEngine::upsertJob(JobConfig config) {
     impl_->validateJobConfig(config);
     auto snap = std::make_shared<const JobConfig>(config);
-    auto sched = impl_->buildScheduleState(config);
     std::lock_guard<std::mutex> lock(impl_->mu);
+    auto sched = impl_->buildScheduleState(config);
     impl_->jobs[config.id] = std::move(snap);
     impl_->schedules[config.id] = std::move(sched);
     impl_->sched_cv.notify_one();
@@ -2235,6 +2411,7 @@ void JobEngine::upsertJob(JobConfig config) {
 
 bool JobEngine::removeJob(const std::string& job_id, bool cancel_active) {
     std::vector<std::shared_ptr<AttemptControl>> to_cancel;
+    std::vector<std::tuple<std::shared_ptr<RunEntry>, JobRunRecord, std::uint64_t>> cancelled_pending;
     bool existed = false;
     {
         std::lock_guard<std::mutex> lock(impl_->mu);
@@ -2242,16 +2419,44 @@ bool JobEngine::removeJob(const std::string& job_id, bool cancel_active) {
         impl_->schedules.erase(job_id);
         impl_->debounce_timers.erase(job_id);
         if (cancel_active) {
+            for (auto qit = impl_->queue.begin(); qit != impl_->queue.end();) {
+                const auto rit = impl_->runs.find(*qit);
+                if (rit != impl_->runs.end() && rit->second->record.job_id == job_id) {
+                    qit = impl_->queue.erase(qit);
+                    if (impl_->pending_by_job[job_id] > 0) --impl_->pending_by_job[job_id];
+                } else {
+                    ++qit;
+                }
+            }
+            for (auto dit = impl_->delayed_retries.begin(); dit != impl_->delayed_retries.end();) {
+                const auto rit = impl_->runs.find(dit->run_id);
+                if (rit != impl_->runs.end() && rit->second->record.job_id == job_id) {
+                    dit = impl_->delayed_retries.erase(dit);
+                } else {
+                    ++dit;
+                }
+            }
+            impl_->coalesced_next_by_job.erase(job_id);
             for (auto& [rid, entry] : impl_->runs) {
                 if (entry->record.job_id == job_id &&
                     (entry->record.status == JobRunStatus::Running || entry->record.status == JobRunStatus::Queued)) {
                     entry->explicitly_cancelled = true;
                     if (entry->attempt_ctrl) {
                         to_cancel.push_back(entry->attempt_ctrl);
+                    } else if (entry->record.status == JobRunStatus::Queued) {
+                        entry->record.status = JobRunStatus::Cancelled;
+                        entry->record.finished_at_ms = nowWallMs();
+                        entry->record.next_attempt_at_ms = 0;
+                        entry->record.error_message = "job removed";
+                        const auto seq = ++entry->state_seq;
+                        cancelled_pending.emplace_back(entry, entry->record, seq);
                     }
                 }
             }
         }
+    }
+    for (const auto& [entry, rec, seq] : cancelled_pending) {
+        impl_->persistRunOrderedBestEffort(entry, rec, seq);
     }
     for (auto& ctrl : to_cancel) {
         ctrl->triggerCancel(/*is_timeout=*/false);
@@ -2282,9 +2487,19 @@ bool JobEngine::hasActiveRuns(const std::string& job_id) const {
     std::lock_guard<std::mutex> lock(impl_->mu);
     const auto ait = impl_->active_by_job.find(job_id);
     const auto pit = impl_->pending_by_job.find(job_id);
-    return (ait != impl_->active_by_job.end() && ait->second > 0) ||
-           (pit != impl_->pending_by_job.end() && pit->second > 0) ||
-           impl_->coalesced_next_by_job.count(job_id) != 0;
+    if ((ait != impl_->active_by_job.end() && ait->second > 0) ||
+        (pit != impl_->pending_by_job.end() && pit->second > 0) ||
+        impl_->coalesced_next_by_job.count(job_id) != 0 ||
+        impl_->job_reserving.count(job_id) != 0) {
+        return true;
+    }
+    for (const auto& dr : impl_->delayed_retries) {
+        const auto rit = impl_->runs.find(dr.run_id);
+        if (rit != impl_->runs.end() && rit->second->record.job_id == job_id) {
+            return true;
+        }
+    }
+    return false;
 }
 
 JobTriggerResult JobEngine::triggerJob(const std::string& job_id,
@@ -2312,8 +2527,10 @@ void JobEngine::notifyDataEvent(const std::string& table_ref,
 
 bool JobEngine::cancelRun(const std::string& run_id) {
     std::shared_ptr<AttemptControl> ctrl;
+    std::shared_ptr<RunEntry> entry_ref;
     bool cancelled_queued = false;
     JobRunRecord updated;
+    std::uint64_t updated_seq = 0;
     std::string job_id;
     {
         std::lock_guard<std::mutex> lock(impl_->mu);
@@ -2327,6 +2544,7 @@ bool JobEngine::cancelRun(const std::string& run_id) {
         }
         entry->explicitly_cancelled = true;
         job_id = entry->record.job_id;
+        entry_ref = entry;
         if (entry->attempt_ctrl) {
             ctrl = entry->attempt_ctrl;
         } else {
@@ -2354,6 +2572,7 @@ bool JobEngine::cancelRun(const std::string& run_id) {
             entry->record.finished_at_ms = nowWallMs();
             entry->record.next_attempt_at_ms = 0;
             entry->record.error_message = "cancelled";
+            updated_seq = ++entry->state_seq;
             updated = entry->record;
             cancelled_queued = true;
         }
@@ -2363,7 +2582,8 @@ bool JobEngine::cancelRun(const std::string& run_id) {
         return true;
     }
     if (cancelled_queued) {
-        impl_->persistRunBestEffort(updated);
+        impl_->persistRunOrderedBestEffort(entry_ref, updated, updated_seq);
+        impl_->promoteCoalesced(job_id);
     }
     return true;
 }
