@@ -383,6 +383,7 @@ add_library(flapi-lib STATIC
     src/endpoint_config_parser.cpp
     src/extended_yaml_parser.cpp
     src/heartbeat_worker.cpp
+    src/job_engine.cpp
     src/macho_bundle.cpp
     src/open_api_doc_generator.cpp
     src/pack.cpp

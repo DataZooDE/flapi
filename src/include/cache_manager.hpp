@@ -25,7 +25,63 @@ struct CacheRefreshRequest {
     /// Rebuild from scratch: render with the watermark erased (the template's
     /// full-load branch) and drop the table first, in the same transaction.
     bool full = false;
+    /// Propagated to CacheRefreshCompletedCallback for event-chain cycle protection.
+    std::string chain_id;
+    int chain_depth = 0;
+    /// Optional cooperative cancel flag and lifetime-safe preemptive DuckDB interrupt hook.
+    const std::atomic<bool>* cancelled = nullptr;
+    std::function<void(std::function<void()>)> set_interrupt;
 };
+
+struct CacheMaintenanceRequest {
+    const std::atomic<bool>* cancelled = nullptr;
+    std::function<void(std::function<void()>)> set_interrupt;
+};
+
+struct CacheTableStatus {
+    std::string catalog;
+    std::string schema;
+    std::string table;
+    std::vector<std::string> endpoints;      // REST urlPath or MCP tool names
+    std::string mode;                        // "full" | "append" | "merge"
+    std::string readiness;                   // "starting" | "ready" | "stale" | "failed" | "unbuilt"
+    std::optional<std::string> schedule;
+    std::optional<std::string> cursor_column;
+    std::optional<std::string> watermark;
+    std::optional<std::int64_t> row_count;
+    std::optional<std::int64_t> snapshot_count;
+    std::optional<std::chrono::system_clock::time_point> last_refresh_at;
+    std::optional<std::chrono::system_clock::time_point> last_success_at;
+    std::optional<std::chrono::system_clock::time_point> next_scheduled_at;
+    std::optional<std::int64_t> last_duration_ms;
+    std::optional<std::int64_t> last_rows_affected;
+    std::string last_status;                 // "success" | "error" | ""
+    std::string last_warning;
+    std::int64_t total_refreshes = 0;
+    std::int64_t total_failures = 0;
+};
+
+struct CacheRefreshTriggerResult {
+    bool ok = false;
+    bool in_progress = false;
+    std::string catalog;
+    std::string schema;
+    std::string table;
+    bool full = false;
+    std::int64_t duration_ms = 0;
+    std::optional<std::int64_t> rows_affected;
+    std::string status;         // "refreshed" | "in_progress" | "not_found" | "refused" | "cancelled" | "error"
+    std::string message;
+    std::string warning;
+};
+
+using CacheRefreshCompletedCallback = std::function<void(const std::string& catalog,
+                                                         const std::string& schema,
+                                                         const std::string& table,
+                                                         bool full,
+                                                         std::optional<std::int64_t> rows_affected,
+                                                         const std::string& chain_id,
+                                                         int chain_depth)>;
 
 class CacheManager {
 public:
@@ -43,7 +99,14 @@ public:
     using RefreshOptions = CacheRefreshRequest;
 
     void setRefreshHook(CacheRefreshHook hook);
+    void setRefreshCompletedCallback(CacheRefreshCompletedCallback cb);
     void setCatalogWriteMutex(std::shared_ptr<std::mutex> mutex);
+
+    std::vector<CacheTableStatus> listCacheTablesStatus(std::shared_ptr<ConfigManager> config_manager);
+    CacheRefreshTriggerResult triggerCacheRefresh(std::shared_ptr<ConfigManager> config_manager,
+                                                  const std::string& schema,
+                                                  const std::string& table,
+                                                  const RefreshOptions& options = {});
 
     bool refreshCache(std::shared_ptr<ConfigManager> config_manager, const EndpointConfig& endpoint, std::map<std::string, std::string>& params, const RefreshOptions& options = {});
     void refreshDuckLakeCache(std::shared_ptr<ConfigManager> config_manager, const EndpointConfig& endpoint, std::map<std::string, std::string> params, const RefreshOptions& options = {});
@@ -93,6 +156,10 @@ public:
     /// call (POST /api/v1/_config/cache/compact) is the operator asking.
     CompactionResult performCompaction(std::shared_ptr<ConfigManager> config_manager,
                                        const std::string& schema = "", const std::string& table = "");
+    CompactionResult triggerCompaction(std::shared_ptr<ConfigManager> config_manager,
+                                       const std::string& schema = "",
+                                       const std::string& table = "",
+                                       const CacheMaintenanceRequest& cancel = {});
     /// When compaction last ran, from the audit log.
     std::optional<std::chrono::system_clock::time_point> lastCompactionTime(std::shared_ptr<ConfigManager> config_manager);
     /// cache.ducklake.compaction is enabled and its schedule has elapsed since the last run.
@@ -158,6 +225,9 @@ public:
     GarbageCollectionResult dropObsoleteCacheTable(std::shared_ptr<ConfigManager> config_manager,
                                                    const std::string& schema, const std::string& table);
     GarbageCollectionResult performGarbageCollection(std::shared_ptr<ConfigManager> config_manager, const EndpointConfig& endpoint, const std::vector<std::string> previousTableNames);
+    GarbageCollectionResult triggerGc(std::shared_ptr<ConfigManager> config_manager,
+                                      const std::string& schema,
+                                      const std::string& table);
 
     enum class ReadinessState {
         Starting,
@@ -540,8 +610,15 @@ private:
     mutable std::mutex catalog_write_mutex_guard_;
     std::shared_ptr<std::mutex> catalog_write_mutex_ = std::make_shared<std::mutex>();
 
+    void refreshDuckLakeCacheImpl(std::shared_ptr<ConfigManager> config_manager, const EndpointConfig& endpoint,
+                                  std::map<std::string, std::string> params, const RefreshOptions& options,
+                                  std::optional<std::int64_t>* rows_affected_out);
+
     mutable std::mutex refresh_hook_mutex_;
     CacheRefreshHook refresh_hook_;
+
+    mutable std::mutex refresh_completed_cb_mutex_;
+    CacheRefreshCompletedCallback refresh_completed_cb_;
 };
 
 } // namespace flapi

@@ -43,6 +43,7 @@ struct Embedder::Impl {
     std::shared_ptr<ConfigManager> config_manager;
     std::shared_ptr<DatabaseManager> db_manager;
     std::shared_ptr<APIServer> server;
+    std::shared_ptr<JobEngine> job_engine;
     std::atomic<bool> serve_called{false};
     std::shared_ptr<ServeState> serve_state = std::make_shared<ServeState>();
     /// Options::mcp_only as an admission check: applied at build and on every reload.
@@ -149,6 +150,39 @@ void Embedder::Impl::build(duckdb::DuckDB& db, const Options& options) {
         database->reset();
         throw;
     }
+    // Build JobEngine before serving, wire host runners/initial jobs and cache completion hook.
+    job_engine = std::make_shared<JobEngine>(
+        options.job_engine_options,
+        options.job_store_sql_exec,
+        config,
+        database,
+        database->getCacheManager(),
+        options.sql_transform_executor,
+        options.job_pre_attempt_guard);
+    for (const auto& [type, runner] : options.job_runners) {
+        job_engine->registerRunner(type, runner);
+    }
+    for (const auto& job_cfg : options.initial_jobs) {
+        job_engine->upsertJob(job_cfg);
+    }
+    if (auto cache_manager = database->getCacheManager()) {
+        std::weak_ptr<JobEngine> weak_engine = job_engine;
+        cache_manager->setRefreshCompletedCallback(
+            [weak_engine](const std::string& catalog,
+                          const std::string& schema,
+                          const std::string& table,
+                          bool /*full*/,
+                          std::optional<std::int64_t> /*rows_affected*/,
+                          const std::string& chain_id,
+                          int chain_depth) {
+                if (auto je = weak_engine.lock()) {
+                    je->notifyDataEvent(catalog + "." + schema + "." + table,
+                                        "cache_refreshed",
+                                        chain_id,
+                                        chain_depth + 1);
+                }
+            });
+    }
     config_manager = config;
     db_manager = database;
 }
@@ -183,16 +217,38 @@ Embedder::Embedder(duckdb::DuckDB& db, Options options) {
 }
 
 Embedder::~Embedder() {
+    // Strict teardown order:
+    // 1. Close job admission immediately
+    // 2. Stop HTTP/MCP server
+    // 3. Unhook cache refresh completed callback
+    // 4. Cancel & join job workers
+    // 5. Detach catalogs via db_manager->reset()
+    if (impl_->job_engine) {
+        impl_->job_engine->closeAdmission();
+    }
     stop();
     {
         auto state = impl_->serve_state;
         std::unique_lock<std::mutex> lock(state->mutex);
         state->done.wait(lock, [&] { return !state->serving; });
     }
+    if (auto cache_manager = impl_->db_manager ? impl_->db_manager->getCacheManager() : nullptr) {
+        cache_manager->setRefreshCompletedCallback(nullptr);
+    }
+    bool all_joined = true;
+    if (impl_->job_engine) {
+        all_joined = impl_->job_engine->stop();
+        impl_->job_engine.reset();
+    }
     impl_->server.reset();
-    // DETACH what flAPI attached; the host's database stays open. reset(), not
-    // shutdown(): it also breaks the CacheManager -> DatabaseManager cycle.
-    impl_->db_manager->reset();
+    // Safe overrun guard: ONLY call db_manager->reset() when every job worker
+    // thread joined cleanly; otherwise a hung custom runner could still touch
+    // the shared DuckDB instance.
+    if (all_joined) {
+        impl_->db_manager->reset();
+    } else {
+        CROW_LOG_ERROR << "Embedder: JobEngine worker(s) overran shutdown_timeout; skipping db_manager->reset()";
+    }
     impl_.reset();
     g_embedder_live.store(false);
 }
@@ -215,6 +271,9 @@ void Embedder::serve() {
     if (auto cache_manager = database->getCacheManager()) {
         warmup = cache_manager->warmUpCachesAsync(config);
     }
+    if (auto je = impl_->job_engine) {
+        je->start();
+    }
     std::string failure;
     try {
         server->run(config->getHttpPort());
@@ -222,9 +281,18 @@ void Embedder::serve() {
         failure = e.what();
     }
     // Drains the handler pool and interrupts cache refreshes, so the warm-up ends.
+    if (auto je = impl_->job_engine) {
+        je->closeAdmission();
+    }
     server->stop();
     if (warmup.joinable()) {
         warmup.join();
+    }
+    if (auto cache_manager = database->getCacheManager()) {
+        cache_manager->setRefreshCompletedCallback(nullptr);
+    }
+    if (auto je = impl_->job_engine) {
+        je->stop();
     }
     server.reset();
     config.reset();
@@ -240,6 +308,9 @@ void Embedder::serve() {
 }
 
 void Embedder::stop() {
+    if (impl_->job_engine) {
+        impl_->job_engine->closeAdmission();
+    }
     impl_->server->stop();
 }
 
@@ -249,6 +320,56 @@ EndpointsReloadResult Embedder::reloadEndpoints() {
 
 std::string Embedder::generateOpenAPIDoc(bool describe_sql) const {
     return impl_->server->generateOpenAPIDocYaml(describe_sql);
+}
+
+std::vector<CacheTableStatus> Embedder::listCacheTablesStatus() const {
+    if (auto cache_manager = impl_->db_manager ? impl_->db_manager->getCacheManager() : nullptr) {
+        return cache_manager->listCacheTablesStatus(impl_->config_manager);
+    }
+    return {};
+}
+
+CacheRefreshTriggerResult Embedder::triggerCacheRefresh(const std::string& schema,
+                                                         const std::string& table,
+                                                         bool full) {
+    if (auto cache_manager = impl_->db_manager ? impl_->db_manager->getCacheManager() : nullptr) {
+        CacheRefreshRequest req;
+        req.full = full;
+        return cache_manager->triggerCacheRefresh(impl_->config_manager, schema, table, req);
+    }
+    CacheRefreshTriggerResult res;
+    res.schema = schema;
+    res.table = table;
+    res.full = full;
+    res.status = "error";
+    res.message = "cache manager is not initialized";
+    return res;
+}
+
+CacheManager::CompactionResult Embedder::triggerCompaction(const std::string& schema,
+                                                           const std::string& table) {
+    if (auto cache_manager = impl_->db_manager ? impl_->db_manager->getCacheManager() : nullptr) {
+        return cache_manager->triggerCompaction(impl_->config_manager, schema, table);
+    }
+    CacheManager::CompactionResult res;
+    res.status = "error";
+    res.message = "cache manager is not initialized";
+    return res;
+}
+
+CacheManager::GarbageCollectionResult Embedder::triggerGc(const std::string& schema,
+                                                          const std::string& table) {
+    if (auto cache_manager = impl_->db_manager ? impl_->db_manager->getCacheManager() : nullptr) {
+        return cache_manager->triggerGc(impl_->config_manager, schema, table);
+    }
+    CacheManager::GarbageCollectionResult res;
+    res.status = "error";
+    res.message = "cache manager is not initialized";
+    return res;
+}
+
+std::shared_ptr<JobEngine> Embedder::jobEngine() const {
+    return impl_->job_engine;
 }
 
 }  // namespace flapi

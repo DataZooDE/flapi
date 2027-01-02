@@ -186,70 +186,96 @@ void CacheManager::setCatalogWriteMutex(std::shared_ptr<std::mutex> mutex) {
     catalog_write_mutex_ = std::move(mutex);
 }
 
+void CacheManager::setRefreshCompletedCallback(CacheRefreshCompletedCallback cb) {
+    std::lock_guard<std::mutex> lock(refresh_completed_cb_mutex_);
+    refresh_completed_cb_ = std::move(cb);
+}
+
 bool CacheManager::refreshCache(std::shared_ptr<ConfigManager> config_manager, const EndpointConfig& endpoint, std::map<std::string, std::string>& params, const RefreshOptions& options) {
     const CacheKey key = cacheKeyForEndpoint(config_manager, endpoint);
-    if (!enterRefresh(key)) {
-        CROW_LOG_INFO << "Skipping duplicate in-flight cache refresh for " << key.schema << "." << key.table;
-        return false;
-    }
-    struct InflightGuard {
-        CacheManager& self;
-        const CacheKey& key;
-        ~InflightGuard() { self.leaveRefresh(key); }
-    } inflight_guard{*this, key};
-
-    try {
-        CacheRefreshHook hook;
-        {
-            std::lock_guard<std::mutex> lock(refresh_hook_mutex_);
-            hook = refresh_hook_;
+    std::optional<std::int64_t> rows_affected;
+    {
+        if (!enterRefresh(key)) {
+            CROW_LOG_INFO << "Skipping duplicate in-flight cache refresh for " << key.schema << "." << key.table;
+            return false;
         }
+        struct InflightGuard {
+            CacheManager& self;
+            const CacheKey& key;
+            ~InflightGuard() { self.leaveRefresh(key); }
+        } inflight_guard{*this, key};
 
-        bool ran_populate = false;
-        std::exception_ptr populate_error;
-        auto run_populate = [&]() {
-            if (ran_populate) {
-                return;
+        try {
+            CacheRefreshHook hook;
+            {
+                std::lock_guard<std::mutex> lock(refresh_hook_mutex_);
+                hook = refresh_hook_;
             }
-            ran_populate = true;
-            try {
-                // After the duplicate check, so a second request for the SAME table is
-                // coalesced rather than queued; a refresh of another table waits here.
-                auto catalog_lock = lockCatalogWrites();
-                refreshDuckLakeCache(config_manager, endpoint, params, options);
-            } catch (...) {
-                populate_error = std::current_exception();
-                throw;
-            }
-        };
 
-        if (hook) {
-            const CacheRefreshContext ctx{endpoint, key.catalog, key.schema, key.table, options.full};
-            const auto refusal = hook(ctx, run_populate);
-            if (populate_error) {
-                std::rethrow_exception(populate_error);
+            bool ran_populate = false;
+            std::exception_ptr populate_error;
+            auto run_populate = [&]() {
+                if (ran_populate) {
+                    return;
+                }
+                ran_populate = true;
+                try {
+                    // After the duplicate check, so a second request for the SAME table is
+                    // coalesced rather than queued; a refresh of another table waits here.
+                    auto catalog_lock = lockCatalogWrites();
+                    refreshDuckLakeCacheImpl(config_manager, endpoint, params, options, &rows_affected);
+                } catch (...) {
+                    populate_error = std::current_exception();
+                    throw;
+                }
+            };
+
+            if (hook) {
+                const CacheRefreshContext ctx{endpoint, key.catalog, key.schema, key.table, options.full};
+                const auto refusal = hook(ctx, run_populate);
+                if (populate_error) {
+                    std::rethrow_exception(populate_error);
+                }
+                if (refusal) {
+                    const std::string msg = refusal->reason.empty()
+                                                ? "cache refresh refused by host"
+                                                : "cache refresh refused by host: " + refusal->reason;
+                    throw std::runtime_error(msg);
+                }
+                if (!ran_populate) {
+                    throw std::runtime_error("cache refresh refused by host: refresh hook did not invoke run()");
+                }
+            } else {
+                run_populate();
             }
-            if (refusal) {
-                const std::string msg = refusal->reason.empty()
-                                            ? "cache refresh refused by host"
-                                            : "cache refresh refused by host: " + refusal->reason;
-                throw std::runtime_error(msg);
-            }
-            if (!ran_populate) {
-                throw std::runtime_error("cache refresh refused by host: refresh hook did not invoke run()");
-            }
-        } else {
-            run_populate();
+            markCacheReady(config_manager, endpoint);
+        } catch (const std::exception& ex) {
+            markCacheFailed(config_manager, endpoint, ex.what());
+            throw;
+        } catch (...) {
+            markCacheFailed(config_manager, endpoint, "unknown error");
+            throw;
         }
-        markCacheReady(config_manager, endpoint);
-        return true;
-    } catch (const std::exception& ex) {
-        markCacheFailed(config_manager, endpoint, ex.what());
-        throw;
-    } catch (...) {
-        markCacheFailed(config_manager, endpoint, "unknown error");
-        throw;
+    } // inflight_guard & CatalogWriteLock both released before firing completion callback
+
+    CacheRefreshCompletedCallback completed_cb;
+    {
+        std::lock_guard<std::mutex> lock(refresh_completed_cb_mutex_);
+        completed_cb = refresh_completed_cb_;
     }
+    if (completed_cb) {
+        try {
+            completed_cb(key.catalog, key.schema, key.table, options.full, rows_affected,
+                         options.chain_id, options.chain_depth);
+        } catch (const std::exception& ex) {
+            CROW_LOG_WARNING << "Cache refresh completed callback threw for " << key.schema << "." << key.table
+                             << ": " << ex.what();
+        } catch (...) {
+            CROW_LOG_WARNING << "Cache refresh completed callback threw unknown exception for "
+                             << key.schema << "." << key.table;
+        }
+    }
+    return true;
 }
 
 CacheManager::CacheKey CacheManager::cacheKeyForEndpoint(std::shared_ptr<ConfigManager> config_manager, const EndpointConfig& endpoint) {
@@ -792,6 +818,10 @@ std::string CacheManager::renderRefreshTemplate(std::shared_ptr<ConfigManager> c
 }
 
 void CacheManager::refreshDuckLakeCache(std::shared_ptr<ConfigManager> config_manager, const EndpointConfig& endpoint, std::map<std::string, std::string> params, const RefreshOptions& options) {
+    refreshDuckLakeCacheImpl(config_manager, endpoint, std::move(params), options, nullptr);
+}
+
+void CacheManager::refreshDuckLakeCacheImpl(std::shared_ptr<ConfigManager> config_manager, const EndpointConfig& endpoint, std::map<std::string, std::string> params, const RefreshOptions& options, std::optional<std::int64_t>* rows_affected_out) {
     const auto& cacheConfig = endpoint.cache;
     if (endpoint.operation.type == OperationConfig::Write &&
         (!cacheConfig.template_file || cacheConfig.template_file->empty())) {
@@ -880,7 +910,22 @@ void CacheManager::refreshDuckLakeCache(std::shared_ptr<ConfigManager> config_ma
             // Published for the duration of the populate script, so a shutdown can
             // interrupt it instead of waiting minutes for a warm-up query to end.
             ActiveRefreshGuard active(*this);
+            const auto tid = std::this_thread::get_id();
+            if (options.set_interrupt) {
+                options.set_interrupt([tid]() { interruptActiveExecutor(tid); });
+            }
+            struct InterruptClearGuard {
+                const std::function<void(std::function<void()>)>& set_interrupt;
+                ~InterruptClearGuard() {
+                    if (set_interrupt) {
+                        set_interrupt(nullptr);
+                    }
+                }
+            } clear_guard{options.set_interrupt};
             details.rows_affected = db_adapter_->executePopulateScript(rendered, target, options.full);
+            if (rows_affected_out) {
+                *rows_affected_out = details.rows_affected;
+            }
         }
         if (!snapshots) {
             updateRefreshStats(key, endpoint.urlPath, sync_type, "success", details);
@@ -2704,6 +2749,292 @@ bool CacheManager::compactionDue(std::shared_ptr<ConfigManager> config_manager,
     }
     const auto last = lastCompactionTime(config_manager);
     return !last || now - *last >= *interval;
+}
+
+namespace {
+bool iequalsAscii(const std::string& a, const std::string& b) {
+    if (a.size() != b.size()) return false;
+    return std::equal(a.begin(), a.end(), b.begin(), [](unsigned char x, unsigned char y) {
+        return std::tolower(x) == std::tolower(y);
+    });
+}
+
+std::string lowerAsciiCopy(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return s;
+}
+
+std::optional<std::int64_t> extractInt64Json(const crow::json::rvalue& v) {
+    if (v.t() != crow::json::type::Number) return std::nullopt;
+    return static_cast<std::int64_t>(v.d());
+}
+}  // namespace
+
+std::vector<CacheTableStatus> CacheManager::listCacheTablesStatus(std::shared_ptr<ConfigManager> config_manager) {
+    std::vector<CacheTableStatus> out;
+    if (!config_manager) {
+        return out;
+    }
+    const std::string catalog = config_manager->getCacheCatalog();
+    const bool uses_ducklake = config_manager->usesDuckLake();
+    const auto endpoints = config_manager->getEndpoints();
+
+    struct Group {
+        CacheKey key;
+        EndpointConfig primary;
+        bool has_template = false;
+        std::vector<std::string> names;
+        std::optional<std::string> schedule;
+    };
+    std::map<std::tuple<std::string, std::string, std::string>, Group> groups;
+    if (endpoints) {
+        for (const auto& ep : *endpoints) {
+            if (!ep.cache.enabled || ep.cache.table.empty()) {
+                continue;
+            }
+            const std::string schema = ep.cache.schema.empty() ? "main" : ep.cache.schema;
+            const auto norm_key = std::make_tuple(lowerAsciiCopy(catalog), lowerAsciiCopy(schema), lowerAsciiCopy(ep.cache.table));
+            auto& g = groups[norm_key];
+            if (g.names.empty()) {
+                g.key = CacheKey{catalog, schema, ep.cache.table};
+                g.primary = ep;
+                g.has_template = ep.cache.hasTemplate();
+            } else if (!g.has_template && ep.cache.hasTemplate()) {
+                g.primary = ep;
+                g.has_template = true;
+            }
+            const std::string label = ep.urlPath.empty() ? ep.getName() : ep.urlPath;
+            if (!label.empty() && std::find(g.names.begin(), g.names.end(), label) == g.names.end()) {
+                g.names.push_back(label);
+            }
+            if (!g.schedule && ep.cache.schedule) {
+                g.schedule = ep.cache.schedule;
+            }
+        }
+    }
+
+    const auto readiness_states = getReadinessStates();
+    std::map<std::tuple<std::string, std::string, std::string>, CacheRefreshStats> stats_by_key;
+    for (const auto& st : getRefreshStats()) {
+        stats_by_key[std::make_tuple(lowerAsciiCopy(st.catalog), lowerAsciiCopy(st.schema), lowerAsciiCopy(st.table))] = st;
+    }
+    const auto now = std::chrono::system_clock::now();
+
+    out.reserve(groups.size());
+    for (const auto& [norm_key, g] : groups) {
+        CacheTableStatus s;
+        s.catalog = g.key.catalog;
+        s.schema = g.key.schema;
+        s.table = g.key.table;
+        s.endpoints = g.names;
+        s.mode = determineCacheMode(g.primary.cache);
+        s.schedule = g.schedule;
+        if (g.primary.cache.cursor) {
+            s.cursor_column = g.primary.cache.cursor->column;
+        }
+        const std::string rkey = g.key.catalog + "." + g.key.schema + "." + g.key.table;
+        if (const auto rit = readiness_states.find(rkey); rit != readiness_states.end()) {
+            s.readiness = rit->second;
+        } else {
+            s.readiness = "unbuilt";
+        }
+        if (const auto sit = stats_by_key.find(norm_key); sit != stats_by_key.end()) {
+            const auto& st = sit->second;
+            s.last_refresh_at = st.last_completed_at;
+            s.last_success_at = st.last_success_at;
+            s.last_duration_ms = st.last_duration_ms;
+            s.last_rows_affected = st.last_rows_affected;
+            s.last_status = st.last_status;
+            s.last_warning = st.last_warning.value_or("");
+            s.total_refreshes = st.refreshes;
+            s.total_failures = st.failures;
+        }
+        if (s.schedule) {
+            if (const auto interval = TimeInterval::parseInterval(*s.schedule)) {
+                s.next_scheduled_at = s.last_refresh_at.value_or(now) + *interval;
+            }
+        }
+        if (db_adapter_) {
+            const std::string full_name =
+                quoteIdentifier(s.catalog) + "." + quoteIdentifier(s.schema) + "." + quoteIdentifier(s.table);
+            try {
+                const auto res = db_adapter_->executeDuckLakeQueryWithResult(
+                    "SELECT COUNT(*) AS cnt FROM " + full_name);
+                const auto rows = crow::json::load(res.data.dump());
+                if (rows && rows.t() == crow::json::type::List && rows.size() > 0 && rows[0].has("cnt")) {
+                    s.row_count = extractInt64Json(rows[0]["cnt"]);
+                }
+            } catch (...) {
+            }
+            if (uses_ducklake) {
+                try {
+                    const auto keys = tableChangeKeys(s.catalog, s.schema, s.table, false);
+                    if (!keys.empty()) {
+                        const auto res = db_adapter_->executeDuckLakeQueryWithResult(
+                            "SELECT COUNT(*) AS cnt FROM ducklake_snapshots('" + escapeSqlLiteral(s.catalog) +
+                            "') WHERE " + tableSnapshotPredicate(keys));
+                        const auto rows = crow::json::load(res.data.dump());
+                        if (rows && rows.t() == crow::json::type::List && rows.size() > 0 && rows[0].has("cnt")) {
+                            s.snapshot_count = extractInt64Json(rows[0]["cnt"]);
+                        }
+                    }
+                } catch (...) {
+                }
+            }
+            if (g.primary.cache.cursor) {
+                try {
+                    const auto wm = fetchCursorWatermark(s.catalog, s.schema, s.table,
+                                                         g.primary.cache.cursor->column,
+                                                         g.primary.cache.cursor->type);
+                    if (!wm.empty()) {
+                        s.watermark = wm;
+                    }
+                } catch (...) {
+                }
+            }
+        }
+        out.push_back(std::move(s));
+    }
+    return out;
+}
+
+CacheRefreshTriggerResult CacheManager::triggerCacheRefresh(std::shared_ptr<ConfigManager> config_manager,
+                                                            const std::string& schema,
+                                                            const std::string& table,
+                                                            const RefreshOptions& options) {
+    CacheRefreshTriggerResult res;
+    res.schema = schema.empty() ? "main" : schema;
+    res.table = table;
+    res.full = options.full;
+    if (!config_manager) {
+        res.status = "error";
+        res.message = "ConfigManager is null";
+        return res;
+    }
+    res.catalog = config_manager->getCacheCatalog();
+
+    std::optional<EndpointConfig> matched;
+    for (const auto& ep : warmupEndpoints(config_manager)) {
+        const std::string ep_schema = ep.cache.schema.empty() ? "main" : ep.cache.schema;
+        if (iequalsAscii(ep_schema, res.schema) && iequalsAscii(ep.cache.table, res.table)) {
+            matched = ep;
+            res.schema = ep_schema;
+            res.table = ep.cache.table;
+            break;
+        }
+    }
+    if (!matched) {
+        res.status = "not_found";
+        res.message = "no cached endpoint found for " + res.schema + "." + res.table;
+        return res;
+    }
+
+    if (options.cancelled && options.cancelled->load()) {
+        res.ok = false;
+        res.status = "cancelled";
+        res.message = "cache refresh cancelled before start";
+        return res;
+    }
+
+    const auto start = std::chrono::steady_clock::now();
+    try {
+        std::map<std::string, std::string> params;
+        const bool started = refreshCache(config_manager, *matched, params, options);
+        res.duration_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - start)
+                              .count();
+        if (options.cancelled && options.cancelled->load()) {
+            res.ok = false;
+            res.status = "cancelled";
+            res.message = "cache refresh cancelled";
+            return res;
+        }
+        if (!started) {
+            res.ok = false;
+            res.in_progress = true;
+            res.status = "in_progress";
+            res.message = "refresh already in progress for " + res.schema + "." + res.table;
+            return res;
+        }
+        res.ok = true;
+        res.status = "refreshed";
+        for (const auto& st : getRefreshStats()) {
+            if (iequalsAscii(st.catalog, res.catalog) && iequalsAscii(st.schema, res.schema) &&
+                iequalsAscii(st.table, res.table)) {
+                res.rows_affected = st.last_rows_affected;
+                if (st.last_warning) {
+                    res.warning = *st.last_warning;
+                }
+                break;
+            }
+        }
+        res.message = "refreshed " + res.schema + "." + res.table;
+        return res;
+    } catch (const std::exception& ex) {
+        res.duration_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - start)
+                              .count();
+        const std::string err = ex.what();
+        res.ok = false;
+        if (options.cancelled && options.cancelled->load()) {
+            res.status = "cancelled";
+        } else if (err.find("cache refresh refused by host") != std::string::npos) {
+            res.status = "refused";
+        } else {
+            res.status = "error";
+        }
+        res.message = err;
+        return res;
+    }
+}
+
+CacheManager::CompactionResult CacheManager::triggerCompaction(std::shared_ptr<ConfigManager> config_manager,
+                                                               const std::string& schema,
+                                                               const std::string& table,
+                                                               const CacheMaintenanceRequest& cancel) {
+    if (cancel.cancelled && cancel.cancelled->load()) {
+        return CompactionResult{.status = "cancelled", .files_rewritten = std::nullopt, .duration_ms = 0,
+                                .message = "compaction cancelled before start"};
+    }
+    const auto tid = std::this_thread::get_id();
+    if (cancel.set_interrupt) {
+        cancel.set_interrupt([tid]() { interruptActiveExecutor(tid); });
+    }
+    struct InterruptClearGuard {
+        const std::function<void(std::function<void()>)>& set_interrupt;
+        ~InterruptClearGuard() {
+            if (set_interrupt) {
+                set_interrupt(nullptr);
+            }
+        }
+    } clear_guard{cancel.set_interrupt};
+    auto res = performCompaction(std::move(config_manager), schema, table);
+    if (cancel.cancelled && cancel.cancelled->load()) {
+        res.status = "cancelled";
+    }
+    return res;
+}
+
+CacheManager::GarbageCollectionResult CacheManager::triggerGc(std::shared_ptr<ConfigManager> config_manager,
+                                                              const std::string& schema,
+                                                              const std::string& table) {
+    GarbageCollectionResult err;
+    err.status = "error";
+    if (!config_manager) {
+        err.message = "ConfigManager is null";
+        return err;
+    }
+    const std::string target_schema = schema.empty() ? "main" : schema;
+    for (const auto& ep : warmupEndpoints(config_manager)) {
+        const std::string ep_schema = ep.cache.schema.empty() ? "main" : ep.cache.schema;
+        if (iequalsAscii(ep_schema, target_schema) && iequalsAscii(ep.cache.table, table)) {
+            return performGarbageCollection(config_manager, ep, {});
+        }
+    }
+    err.message = "no cached endpoint found for " + target_schema + "." + table;
+    return err;
 }
 
 std::optional<std::chrono::seconds> TimeInterval::parseInterval(const std::string& interval) {
